@@ -14,6 +14,7 @@ enum Glyphs {
         "arrow-right": 0xE06C,
         "arrow-square-out": 0xE5DE,
         "arrows-clockwise": 0xE094,
+        "arrows-left-right": 0xE0A0,
         "article": 0xE0A8,
         "bank": 0xE0B4,
         "boat": 0xE786,

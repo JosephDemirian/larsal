@@ -18,7 +18,11 @@ let package = Package(
             name: "LarsalCore",
             dependencies: ["LarsalFFI"],
             path: "Generated/Swift",
-            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags(["-O"])]
+            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags(["-O"])],
+            // larsal-platform reads a socket peer's audit token through
+            // libbsm (E24-S3b); a static library brings no link lines of its
+            // own, so the app and its tests link libbsm from here.
+            linkerSettings: [.linkedLibrary("bsm")]
         ),
     ]
 )

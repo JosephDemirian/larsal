@@ -196,7 +196,7 @@ struct LarsalSettingsBrowserPage: View {
 /// forwarded, and copies added to other agents earlier stay there (LD-385).
 /// The page shows the socket and the line with `~` for the home folder, as
 /// the frame does (`shown(_:)`); the copied line holds the full path. Review
-/// Program Approvals… waits for E24-S3b.
+/// Program Approvals… shows the approvals (E24-S3b, `SshApprovalsSheet`).
 struct LarsalSettingsSshPage: View {
     let model: LarsalSettingsModel
 
@@ -237,9 +237,8 @@ struct LarsalSettingsSshPage: View {
                     .disabled(!model.flag("ssh.enabled"))
             }
             LarsalSettingsRow("Program approvals") {
-                Button("Review Program Approvals…") {}
+                Button("Review Program Approvals…") { model.reviewApprovals() }
                     .buttonStyle(Btn(size: .small))
-                    .later(LarsalSettingsWaits.approvals)
             }
         }
         Text(verbatim: Self.disclosure)

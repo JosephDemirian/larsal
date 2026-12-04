@@ -33,9 +33,10 @@ final class MainWindowModel {
     /// The welcome screen's recent vaults, newest first (APP-01.14). Empty
     /// until the recent list is kept (E5-S9).
     var recents: [Recent] = []
-    /// The question of Larsal's SSH agent while it waits (INT-06.34,
+    /// The question of Larsal's SSH agent while it waits (INT-06.E24.19,
     /// SshKeyUse.swift).
     var sshAsk: SshAsk?
+    var sshNotice: SshQuestion?  // the ssh-unknown notice until it is closed (INT-06.E24.09)
     var browserAsk: BrowserQuestion?  // the bridge's dialog (INT-02.15, BrowserAsk.swift)
     var files: FileFlow?  // Encrypt File and Decrypt File (FIL-02, FileFlow.swift)
     /// The View menu's settings (APP-08.8, ViewOptions.swift).

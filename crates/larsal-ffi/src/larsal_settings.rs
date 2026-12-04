@@ -2085,11 +2085,7 @@ mod tests {
     fn s_ssh_01_ok_turns_apps_agent_on_and_off() {
         let dir = folder("sshon");
         let s = session_in(&dir);
-        s.set_ssh_options(
-            dir.join("agent.sock"),
-            dir.join("known_hosts"),
-            std::time::Duration::from_secs(1),
-        );
+        s.set_ssh_options(dir.join("agent.sock"), std::time::Duration::from_secs(1));
         s.save_settings(vec![flag("ssh.enabled", true)]).unwrap();
         assert!(s.ssh_agent_info().running);
         s.save_settings(vec![flag("ssh.enabled", false)]).unwrap();

@@ -14,8 +14,9 @@ use larsal_crypto::ssh::{NewKeyKind, new_key};
 use larsal_model::{Attachment, Entry, Field, Group, Time, Uuid, Vault};
 use larsal_sshagent::messages::Names;
 use larsal_sshagent::{
-    AgentKey, Asker, EntryKey, Error, Keyring, Options, OwnAgent, Question, SETTINGS_NAME, Session,
-    Settings, Source, SshKey, has_ssh_key, key_path, new_key_files, unlock_plan,
+    AgentKey, Asker, Decision, EntryKey, Error, Keyring, Kind, Options, OwnAgent, QUESTION_TIME,
+    Question, SETTINGS_NAME, Session, Settings, Source, SshKey, has_ssh_key, key_path,
+    new_key_files, unlock_plan,
 };
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -31,13 +32,31 @@ use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- helpers
 
-/// A scripted question: each `ask` takes the next answer; `None` never
-/// answers and, once cancelled, says Allow (a late answer Larsal must ignore).
-#[derive(Default)]
+/// A scripted question. A key that asks first takes the next scripted
+/// answer: `Some(true)` Allow Once, `Some(false)` Deny, `None` never answers
+/// and, once cancelled, says Allow Once (a late answer Larsal must ignore).
+/// E24-S3b: an ordinary key's first use asks too; those questions are kept
+/// apart in `ordinary` and answered at once with `ordinary_answer` (Allow
+/// Once unless a test sets it), so the scripted answers stay the ask-first
+/// key's.
 struct Script {
     answers: Mutex<VecDeque<Option<bool>>>,
     asked: Mutex<Vec<(Question, Instant)>>,
+    ordinary: Mutex<Vec<Question>>,
+    ordinary_answer: Mutex<Decision>,
     cancelled: Mutex<Vec<(u64, Instant)>>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            answers: Mutex::default(),
+            asked: Mutex::default(),
+            ordinary: Mutex::default(),
+            ordinary_answer: Mutex::new(Decision::AllowOnce),
+            cancelled: Mutex::default(),
+        }
+    }
 }
 
 impl Script {
@@ -52,6 +71,9 @@ impl Script {
             .map(|(q, _)| q.clone())
             .collect()
     }
+    fn ordinary(&self) -> Vec<Question> {
+        self.ordinary.lock().unwrap().clone()
+    }
     fn wait_asked(&self, n: usize) {
         let t0 = Instant::now();
         while self.asked.lock().unwrap().len() < n {
@@ -62,7 +84,11 @@ impl Script {
 }
 
 impl Asker for Script {
-    fn ask(&self, q: &Question) -> bool {
+    fn ask(&self, q: &Question) -> Decision {
+        if !q.asks_first {
+            self.ordinary.lock().unwrap().push(q.clone());
+            return *self.ordinary_answer.lock().unwrap();
+        }
         self.asked.lock().unwrap().push((q.clone(), Instant::now()));
         let next = self
             .answers
@@ -71,7 +97,8 @@ impl Asker for Script {
             .pop_front()
             .unwrap_or(Some(false));
         match next {
-            Some(a) => a,
+            Some(true) => Decision::AllowOnce,
+            Some(false) => Decision::Deny,
             None => {
                 let t0 = Instant::now();
                 while !self
@@ -84,7 +111,7 @@ impl Asker for Script {
                 {
                     thread::sleep(Duration::from_millis(5));
                 }
-                true
+                Decision::AllowOnce
             }
         }
     }
@@ -102,13 +129,19 @@ struct Larsal {
     sock: PathBuf,
 }
 
+/// Larsal's agent for a test; each request's deadline is `question_time`.
+/// Only tests of a deadline pass a short one. The others pass the
+/// product's [`QUESTION_TIME`]: the agent reads the program on the
+/// connection again for each request, after the answer and before release
+/// (INT-06.E24.09), and with the whole program running at once on a busy
+/// Mac one such read took about a second, enough to lose a race against a
+/// five-second deadline (E24-S3b round 2, ruling (H)).
 fn app(question_time: Duration) -> Larsal {
     let dir = Dir::new("o");
     let keyring = Arc::new(Keyring::new());
     let asker = Arc::new(Script::default());
     let options = Options {
         socket: dir.join("Larsal/agent.sock"),
-        known_hosts: dir.join("known_hosts"),
         question_time,
     };
     let sock = options.socket.clone();
@@ -156,7 +189,7 @@ struct Client(UnixStream);
 impl Client {
     fn at(path: &Path) -> Self {
         let s = UnixStream::connect(path).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_read_timeout(Some(REPLY_WAIT)).unwrap();
         Self(s)
     }
     /// Sends one message body, returns the reply body.
@@ -456,7 +489,7 @@ fn t14_t15_attachment_and_file_errors() {
 
 #[test]
 fn t19_t39_unlock_adds_in_tree_order() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let k = &app.keyring;
     // K1 with its comment removed, as `ssh-keygen -c -C ""` leaves it.
     let d = Dir::new("t39");
@@ -608,7 +641,7 @@ fn ld207_either_flag_masks_the_title_and_the_question_names_the_comment() {
 /// with neither flag the card's `alex@id_plain` stays.
 #[test]
 fn ld213_a_protected_user_name_never_reaches_a_key_comment() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     // K1 with its comment removed, as in T19.
     let d = Dir::new("ld213");
     fs::write(d.join("k1"), K1).unwrap();
@@ -687,7 +720,7 @@ fn t40_t41_other_vault_refused_then_free_after_lock() {
 /// 1-second bound.
 #[test]
 fn t42_t74_e24_s15_lock_removes_every_key_at_once() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -738,7 +771,7 @@ fn t42_t74_e24_s15_lock_removes_every_key_at_once() {
 /// never touched: Larsal does not reach them (LD-385, the decoy test).
 #[test]
 fn t46_turn_off_empties_larsals_agent() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -766,7 +799,7 @@ fn t46_turn_off_empties_larsals_agent() {
 #[test]
 fn t50_t71_lifetimes_end_in_larsals_agent() {
     let _timed = timed();
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let lifetime = |s: Settings| Settings {
         use_lifetime: true,
         lifetime: 2,
@@ -806,7 +839,7 @@ fn t50_t71_lifetimes_end_in_larsals_agent() {
 /// and only it.
 #[test]
 fn t70_ld390_remove_all_empties_larsals_agent() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -838,7 +871,7 @@ fn t70_ld390_remove_all_empties_larsals_agent() {
 /// first wins in either order (signatures with it ask).
 #[test]
 fn t51_r06_5_asking_entry_wins_either_order() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let asks = Settings {
         confirm: true,
         ..s_att("id_ed25519")
@@ -886,7 +919,7 @@ fn t51_r06_5_asking_entry_wins_either_order() {
 
 #[test]
 fn t52_socket_modes_and_what_is_in_the_way() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&app.sock), 0o600);
     assert_eq!(mode(app.sock.parent().unwrap()), 0o700);
@@ -897,7 +930,6 @@ fn t52_socket_modes_and_what_is_in_the_way() {
     drop(UnixListener::bind(&stale).unwrap());
     let opts = |socket: PathBuf| Options {
         socket,
-        known_hosts: d.join("kh"),
         question_time: Duration::from_secs(1),
     };
     let keyring = Arc::new(Keyring::new());
@@ -941,10 +973,9 @@ fn t52_socket_modes_and_what_is_in_the_way() {
 
 /// Starts Larsal's agent at `socket` with an empty keyring (questions never
 /// answered).
-fn start_at(socket: PathBuf, d: &Dir) -> std::io::Result<OwnAgent> {
+fn start_at(socket: PathBuf) -> std::io::Result<OwnAgent> {
     let options = Options {
         socket,
-        known_hosts: d.join("kh"),
         question_time: Duration::from_secs(1),
     };
     OwnAgent::start(
@@ -965,7 +996,7 @@ fn e24_s08_a_link_to_a_socket_of_the_user_is_refused_and_kept() {
     fs::create_dir_all(d.join("L")).unwrap();
     let link = d.join("L/agent.sock");
     std::os::unix::fs::symlink(&other, &link).unwrap();
-    let kind = start_at(link.clone(), &d).err().map(|e| e.kind());
+    let kind = start_at(link.clone()).err().map(|e| e.kind());
     assert_eq!(kind, Some(ErrorKind::AlreadyExists));
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 }
@@ -977,7 +1008,7 @@ fn e24_s08_a_linked_folder_is_refused_and_its_target_stays_empty() {
     let d = Dir::new("t52");
     fs::create_dir_all(d.join("real")).unwrap();
     std::os::unix::fs::symlink(d.join("real"), d.join("L")).unwrap();
-    let kind = start_at(d.join("L/agent.sock"), &d).err().map(|e| e.kind());
+    let kind = start_at(d.join("L/agent.sock")).err().map(|e| e.kind());
     assert_eq!(kind, Some(ErrorKind::PermissionDenied));
     assert_eq!(fs::read_dir(d.join("real")).unwrap().count(), 0);
 }
@@ -987,9 +1018,8 @@ fn e24_s08_a_linked_folder_is_refused_and_its_target_stays_empty() {
 /// is made there.
 #[test]
 fn e24_s08_a_folder_of_another_user_is_refused() {
-    let d = Dir::new("t52");
     let path = PathBuf::from(format!("/private/tmp/e24s08-{}.sock", std::process::id()));
-    let kind = start_at(path.clone(), &d).err().map(|e| e.kind());
+    let kind = start_at(path.clone()).err().map(|e| e.kind());
     assert_eq!(kind, Some(ErrorKind::PermissionDenied));
     assert!(fs::symlink_metadata(&path).is_err());
 }
@@ -1052,7 +1082,7 @@ fn keygen_verify(app: &Larsal, file: &str, who: &str) -> bool {
 
 #[test]
 fn t53_sign_asks_allow_signs_deny_fails() {
-    let app = app(Duration::from_secs(10));
+    let app = app(QUESTION_TIME);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1074,7 +1104,14 @@ fn t53_sign_asks_allow_signs_deny_fails() {
     assert_eq!(asked[0].title, "Server root · web-01");
     assert_eq!(asked[0].comment, "demo@app");
     assert_eq!(asked[0].fingerprint, K1_FINGERPRINT);
-    assert_eq!(asked[0].host, None);
+    assert_eq!(asked[0].kind, Kind::Once, "the key asks before each use");
+    assert_eq!(asked[0].program, "ssh-keygen", "the verified program");
+    assert!(asked[0].path.ends_with("/ssh-keygen"), "{}", asked[0].path);
+    assert_eq!(
+        asked[0].purpose, "Unknown purpose",
+        "namespace file is not git"
+    );
+    assert_eq!(asked[0].destination, "Unknown");
     assert_ne!(asked[0].id, asked[1].id);
 }
 
@@ -1084,7 +1121,7 @@ fn t53_sign_asks_allow_signs_deny_fails() {
 /// the hash `ssh-keygen -Y sign` asks for).
 #[test]
 fn t54_e24_s17_p256_and_rsa_sign_after_allow_once() {
-    let app = app(Duration::from_secs(10));
+    let app = app(QUESTION_TIME);
     let asks = |name: &str| Settings {
         confirm: true,
         ..s_att(name)
@@ -1118,7 +1155,7 @@ fn t54_e24_s17_p256_and_rsa_sign_after_allow_once() {
 /// Larsal's keys.
 #[test]
 fn t55_e24_s18_add_through_larsals_socket_is_refused() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1145,7 +1182,7 @@ fn t55_e24_s18_add_through_larsals_socket_is_refused() {
 /// nothing (the vault lock is Larsal's own).
 #[test]
 fn r06_3_e24_s18_remove_lock_and_unlock_on_larsals_socket() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -1200,6 +1237,18 @@ fn binding(host: &AgentKey, host_key: &[u8], id: &[u8], forwarded: bool) -> Vec<
     } else {
         0
     };
+    binding_flags(host, host_key, id, forwarded, flags)
+}
+
+/// [`binding`] with the signature's flags (2: rsa-sha2-256, 4:
+/// rsa-sha2-512).
+fn binding_flags(
+    host: &AgentKey,
+    host_key: &[u8],
+    id: &[u8],
+    forwarded: bool,
+    flags: u32,
+) -> Vec<u8> {
     let sig = host.sign(id, flags).unwrap();
     [
         &[27u8][..],
@@ -1218,28 +1267,22 @@ fn host_key(bytes: &[u8]) -> (AgentKey, Vec<u8>) {
     (key.unlock(&pass("")).unwrap(), key.public_blob().to_vec())
 }
 
-/// T57 and E24-S18 (INT-06.E24.18): a session binding is checked by Larsal
-/// and kept on its connection, never passed on. Ed25519 and P-256 host keys
-/// name the host; a bad signature is refused; an RSA host key, which Larsal
-/// does not check, gets failure and leaves the host unknown.
+/// T57, E24-S13 and C1-07 (INT-06.E24.13, INT-06.E24.18): a session binding
+/// is checked by Larsal and kept on its connection, never passed on, for
+/// host keys of each type `ssh` uses (Ed25519, ECDSA P-256, P-384, P-521,
+/// RSA with rsa-sha2-256 and rsa-sha2-512); a changed signature byte is
+/// refused. A binding proves the session, never a host name: the question
+/// says the host key was checked and the hostname is unknown. On a
+/// forwarded chain the program is the local relay, the request is asked
+/// once with no grant offered, and a sign-in to the session bound for
+/// forwarding is refused without a question.
 #[test]
-fn t57_session_binding_names_the_host() {
-    // Host keys: Ed25519 (`kh`, made here), P-256 (`k2`), RSA (`kr`).
+fn t57_e24_s13_session_binding_is_checked_and_never_names_a_host() {
     let d = Dir::new("t57");
     assert!(run(
         tool("ssh-keygen", &d.0).args(["-q", "-t", "ed25519", "-N", "", "-f", "kh"])
     ));
-    let (kh_key, kh) = host_key(&fs::read(d.join("kh")).unwrap());
-    let (k2_key, k2) = host_key(&keys().bytes("k2"));
-    let (kr_key, kr) = host_key(&keys().bytes("kr"));
-    let app = app(Duration::from_secs(10));
-    let kh_line = fs::read_to_string(d.join("kh.pub")).unwrap();
-    let k2_line = fs::read_to_string(keys().path("k2.pub")).unwrap();
-    fs::write(
-        app.dir.join("known_hosts"),
-        format!("|1|aGFzaA==|aGFzaA== {kh_line}web01.example {kh_line}db.example {k2_line}"),
-    )
-    .unwrap();
+    let app = app(QUESTION_TIME);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1249,54 +1292,72 @@ fn t57_session_binding_names_the_host() {
     );
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
     let k1 = blob("k1");
+    let hosts = [
+        (host_key(&fs::read(d.join("kh")).unwrap()), 0u32),
+        (host_key(&keys().bytes("k2")), 0),
+        (host_key(&keys().bytes("k384")), 0),
+        (host_key(&keys().bytes("k521")), 0),
+        (host_key(&keys().bytes("kr")), 2),
+        (host_key(&keys().bytes("kr")), 4),
+    ];
+    for (n, ((key, public), flags)) in hosts.iter().enumerate() {
+        let id = format!("session-{n}");
+        let mut c = app.client();
+        let mut bad = binding_flags(key, public, id.as_bytes(), false, *flags);
+        let at = bad.len() - 2;
+        bad[at] ^= 1;
+        assert_eq!(c.call(&bad), [5], "{n}: a changed signature byte");
+        let good = binding_flags(key, public, id.as_bytes(), false, *flags);
+        assert_eq!(c.call(&good), [6], "{n}: checked and kept");
+        app.asker.answer(Some(false));
+        let sign = sign_request(&k1, &userauth(id.as_bytes(), &k1, None));
+        assert_eq!(c.call(&sign), [5], "{n}: Deny (Escape) is failure");
+        let q = app.asker.asked().pop().unwrap();
+        assert_eq!(q.kind, Kind::Once, "{n}");
+        assert_eq!(q.purpose, "SSH authentication · checked session");
+        assert_eq!(q.destination, "Host key checked · hostname unknown");
+        assert!(!q.forwarded);
+    }
 
-    // Ed25519 host key: bound and checked by Larsal.
+    // A forwarded chain: hop 1 bound for forwarding, then hop 2's sign-in.
+    let ((h1, p1), _) = &hosts[0];
+    let ((h2, p2), _) = &hosts[1];
     let mut c = app.client();
-    assert_eq!(c.call(&binding(&kh_key, &kh, b"session-1", false)), [6]);
-    app.asker.answer(Some(false));
-    let sign = sign_request(&k1, &userauth(b"session-1", &k1, None));
-    assert_eq!(c.call(&sign), [5], "Deny (Escape) is failure");
-    let q = app.asker.asked().pop().unwrap();
-    assert_eq!(q.host.as_deref(), Some("web01.example"));
+    assert_eq!(c.call(&binding(h1, p1, b"hop-1", true)), [6]);
+    let asked = app.asker.asked().len();
+    let to_hop1 = sign_request(&k1, &userauth(b"hop-1", &k1, None));
     assert_eq!(
-        q.heading(),
-        "Allow a program to use “Server root · web-01”?"
+        c.call(&to_hop1),
+        [5],
+        "a sign-in to a session bound for forwarding"
     );
     assert_eq!(
-        q.text(),
-        "A program wants to sign in to web01.example with this key."
+        app.asker.asked().len(),
+        asked,
+        "is refused without a question"
     );
-
-    // P-256 host key, forwarded.
-    let mut c = app.client();
-    assert_eq!(c.call(&binding(&k2_key, &k2, b"session-2", true)), [6]);
+    assert_eq!(c.call(&binding(h2, p2, b"hop-2", false)), [6]);
     app.asker.answer(Some(true));
-    let data = userauth(b"session-2", &k1, Some(&k2));
+    let data = userauth(b"hop-2", &k1, Some(p2));
     let reply = c.call(&sign_request(&k1, &data));
     assert_eq!(reply[0], 14, "Allow Once signs");
     let sig = &reply[5..];
     assert_eq!(larsal_crypto::ssh::verify(&k1, &data, sig), Some(true));
     let q = app.asker.asked().pop().unwrap();
-    assert_eq!(q.host.as_deref(), Some("db.example"));
-    assert!(q.forwarded);
+    assert_eq!(q.kind, Kind::Forwarded);
+    assert!(q.forwarded && !q.until_lock);
+    assert_eq!(q.heading(), "Allow this forwarded request?");
     assert_eq!(
         q.text(),
-        "A program wants to sign in to db.example through a forwarded connection."
+        format!(
+            "{} is the local relay. The remote program is unknown.",
+            q.program
+        )
     );
-
-    // A bad signature is refused; an RSA host key gets failure (nothing
-    // else is asked) and leaves the host unknown.
-    let mut c = app.client();
-    let mut bad = binding(&kh_key, &kh, b"session-3", false);
-    let n = bad.len();
-    bad[n - 2] ^= 1;
-    assert_eq!(c.call(&bad), [5]);
-    let mut c = app.client();
-    assert_eq!(c.call(&binding(&kr_key, &kr, b"session-4", false)), [5]);
-    app.asker.answer(Some(false));
-    let sign = sign_request(&k1, &userauth(b"session-4", &k1, None));
-    assert_eq!(c.call(&sign), [5]);
-    assert_eq!(app.asker.asked().pop().unwrap().host, None);
+    assert_eq!(q.purpose, "SSH authentication · checked host-key chain");
+    assert_eq!(q.destination, "Unknown");
+    // Nothing binds after a binding for authentication.
+    assert_eq!(c.call(&binding(h1, p1, b"hop-3", false)), [5]);
 }
 
 /// The data `ssh` signs to sign in (RFC 4252 section 7): session ID, 50,
@@ -1321,23 +1382,19 @@ fn userauth(session: &[u8], key: &[u8], hostbound: Option<&[u8]>) -> Vec<u8> {
     .concat()
 }
 
-/// LD-203 (2): a bound session names the host only for a sign-in request
-/// that carries that session ID (and, host-bound, that host key) for the
-/// key being used; any other data leaves the host unknown (MI06-31).
+/// E24-S12 (INT-06.E24.12; replaces LD-203 (2)): on a bound connection a
+/// request is checked SSH authentication only when its whole payload is a
+/// sign-in for that session (and, host-bound, that host key) with the key
+/// being used. A sign-in to another session or host key is refused with no
+/// question; any other data is an unknown purpose.
 #[test]
-fn t57_ld203_2_other_data_on_a_bound_session_names_no_host() {
+fn t57_e24_s12_other_data_on_a_bound_session_is_unknown_or_refused() {
     let d = Dir::new("ld203");
     assert!(run(
         tool("ssh-keygen", &d.0).args(["-q", "-t", "ed25519", "-N", "", "-f", "kh"])
     ));
     let (kh_key, kh) = host_key(&fs::read(d.join("kh")).unwrap());
-    let app = app(Duration::from_secs(10));
-    let kh_line = fs::read_to_string(d.join("kh.pub")).unwrap();
-    fs::write(
-        app.dir.join("known_hosts"),
-        format!("web01.example {kh_line}"),
-    )
-    .unwrap();
+    let app = app(QUESTION_TIME);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1351,17 +1408,23 @@ fn t57_ld203_2_other_data_on_a_bound_session_names_no_host() {
     assert_eq!(c.call(&binding(&kh_key, &kh, b"session-1", false)), [6]);
     let other_key = blob("k2");
     for data in [
-        b"some other data".to_vec(),
         userauth(b"session-0", &k1, None),
-        userauth(b"session-1", &other_key, None),
         userauth(b"session-1", &k1, Some(&other_key)),
+    ] {
+        let before = app.asker.asked().len();
+        assert_eq!(c.call(&sign_request(&k1, &data)), [5]);
+        assert_eq!(app.asker.asked().len(), before, "no question: {data:?}");
+    }
+    for data in [
+        b"some other data".to_vec(),
+        userauth(b"session-1", &other_key, None),
         [userauth(b"session-1", &k1, None), vec![0]].concat(),
     ] {
         app.asker.answer(Some(false));
         assert_eq!(c.call(&sign_request(&k1, &data)), [5]);
         let q = app.asker.asked().pop().unwrap();
-        assert_eq!(q.host, None, "{data:?}");
-        assert_eq!(q.text(), "A program wants to sign with this key.");
+        assert_eq!(q.purpose, "Unknown purpose", "{data:?}");
+        assert_eq!(q.destination, "Unknown");
     }
     for data in [
         userauth(b"session-1", &k1, None),
@@ -1370,7 +1433,7 @@ fn t57_ld203_2_other_data_on_a_bound_session_names_no_host() {
         app.asker.answer(Some(false));
         assert_eq!(c.call(&sign_request(&k1, &data)), [5]);
         let q = app.asker.asked().pop().unwrap();
-        assert_eq!(q.host.as_deref(), Some("web01.example"));
+        assert_eq!(q.purpose, "SSH authentication · checked session");
     }
 }
 
@@ -1395,10 +1458,15 @@ fn ld203_5_hidden_otp_field_as_passphrase_is_mi06_14() {
     assert_eq!(err.id(), "MI06-14");
 }
 
+/// T58 amended by E24-S19 (INT-06.E24.19): one question at a time; no
+/// answer by the request's deadline is Deny and a late Allow is ignored. The
+/// deadline counts from receipt: a request that waited behind another is
+/// shown, if at all, with only what is left of its own time.
 #[test]
-fn t58_one_question_at_a_time_and_no_answer_is_deny() {
+fn t58_e24_s19_one_question_at_a_time_and_the_deadline_counts_from_receipt() {
     let _timed = timed();
-    let app = app(Duration::from_secs(1));
+    let time = Duration::from_secs(4);
+    let app = app(time);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1411,33 +1479,35 @@ fn t58_one_question_at_a_time_and_no_answer_is_deny() {
     app.asker.answer(None);
     let t0 = Instant::now();
     let sock = app.sock.clone();
-    let both: Vec<_> = (0..2)
-        .map(|_| {
-            let sock = sock.clone();
-            thread::spawn(move || Client::at(&sock).call(&sign_request(&blob("k1"), b"x")))
-        })
-        .collect();
-    for h in both {
+    let sign = move || {
+        let sock = sock.clone();
+        thread::spawn(move || Client::at(&sock).call(&sign_request(&blob("k1"), b"x")))
+    };
+    let first = sign();
+    app.asker.wait_asked(1);
+    let second = sign();
+    for h in [first, second] {
         assert_eq!(
             h.join().unwrap(),
             [5],
             "no answer within the time is Deny, a late Allow is ignored"
         );
     }
-    let took = t0.elapsed();
     let asked = app.asker.asked.lock().unwrap().clone();
     let cancelled = app.asker.cancelled.lock().unwrap().clone();
-    assert_eq!(asked.len(), 2);
-    assert_eq!(cancelled.len(), 2);
+    assert!(!asked.is_empty() && asked.len() <= 2, "{}", asked.len());
+    assert_eq!(cancelled.len(), asked.len());
     assert_eq!(cancelled[0].0, asked[0].0.id);
-    assert!(
-        asked[1].1 >= cancelled[0].1,
-        "the second question shows after the first ended"
-    );
-    assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_secs(4),
-        "{took:?}"
-    );
+    // What is left of the second deadline when it shows is checked in
+    // server.rs (e24_s19_queuing_never_extends_the_deadline), which sees the
+    // queue; here only bounds that no busy Mac can break.
+    if let Some((_, at)) = asked.get(1) {
+        assert!(
+            *at >= cancelled[0].1,
+            "the second question shows after the first ended"
+        );
+    }
+    assert!(t0.elapsed() >= time);
 }
 
 #[test]
@@ -1560,8 +1630,12 @@ fn hostile_clients_never_hang_or_panic() {
         c.0.write_all(&len.to_be_bytes()).unwrap();
         assert!(c.closed(), "{len}");
     }
-    // A message that never completes: closed within the 2 s bound.
+    // A message that never completes: closed within the 2 s bound, which
+    // counts from its first byte. A list answered first on the same
+    // connection means Larsal has read the program on it (INT-06.E24.09),
+    // so that read is not in the bound: on a busy Mac it took a second.
     let mut c = app.client();
+    assert_eq!(c.call(&[11])[0], 12, "a list first");
     c.0.write_all(&[0, 0]).unwrap();
     let t0 = Instant::now();
     assert!(c.closed());
@@ -1653,15 +1727,36 @@ struct Sshd {
     child: std::process::Child,
     port: u16,
     host_key_line: String,
+    /// Every host key's public line, `host_key_line` first.
+    host_lines: Vec<String>,
     dir: Dir,
 }
 
 impl Sshd {
     fn start(authorized: &str) -> Self {
+        Self::start_with(authorized, false)
+    }
+
+    /// With `every_type`, sshd also has ECDSA P-256, P-384, P-521 and RSA
+    /// host keys (E24-S13, C1-07); `ssh -o HostKeyAlgorithms=` picks one.
+    fn start_with(authorized: &str, every_type: bool) -> Self {
         let dir = Dir::new("sshd");
         assert!(run(
             tool("ssh-keygen", &dir.0).args(["-q", "-t", "ed25519", "-N", "", "-f", "hk"])
         ));
+        let mut names = vec!["hk"];
+        if every_type {
+            for (name, kind, bits) in [
+                ("hk256", "ecdsa", "256"),
+                ("hk384", "ecdsa", "384"),
+                ("hk521", "ecdsa", "521"),
+                ("hkrsa", "rsa", "3072"),
+            ] {
+                assert!(run(tool("ssh-keygen", &dir.0)
+                    .args(["-q", "-t", kind, "-b", bits, "-N", "", "-f", name])));
+                names.push(name);
+            }
+        }
         fs::write(dir.join("authorized_keys"), authorized).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1669,8 +1764,9 @@ impl Sshd {
             .unwrap()
             .port();
         let d = dir.0.display();
+        let host_keys: String = names.iter().map(|n| format!("HostKey {d}/{n}\n")).collect();
         let cfg = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hk\nPidFile {d}/pid\nUsePAM no\n\
+            "Port {port}\nListenAddress 127.0.0.1\n{host_keys}PidFile {d}/pid\nUsePAM no\n\
              StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
              AuthorizedKeysFile {d}/authorized_keys\nPerSourcePenalties no\n\
              PermitUserRC no\nForceCommand internal-sftp\nSubsystem sftp internal-sftp\n"
@@ -1712,12 +1808,17 @@ impl Sshd {
             .spawn()
             .unwrap();
         let host_key_line = fs::read_to_string(dir.join("hk.pub")).unwrap();
+        let host_lines = names
+            .iter()
+            .map(|n| fs::read_to_string(dir.join(&format!("{n}.pub"))).unwrap())
+            .collect();
         // Built before the wait, so a failed start drops it and kills sshd
         // (F-132): a test run never leaves a process behind (rule 11).
         let sshd = Self {
             child,
             port,
             host_key_line,
+            host_lines,
             dir,
         };
         let t0 = Instant::now();
@@ -1793,7 +1894,7 @@ impl Drop for Sshd {
 
 #[test]
 fn t53_t57_ssh_signs_in_through_apps_socket() {
-    let app = app(Duration::from_secs(20));
+    let app = app(QUESTION_TIME);
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1805,15 +1906,10 @@ fn t53_t57_ssh_signs_in_through_apps_socket() {
     let sshd = Sshd::start(&fs::read_to_string(keys().path("k1.pub")).unwrap());
     let mut key = sshd.host_key_line.split(' ');
     let (kind, b64) = (key.next().unwrap(), key.next().unwrap());
-    // ssh's own file names the host by address; Larsal's names it web01.example.
+    // ssh's own file names the host by address; Larsal reads no such file.
     fs::write(
         app.dir.join("ssh_known"),
         format!("[127.0.0.1]:{} {kind} {b64}\n", sshd.port),
-    )
-    .unwrap();
-    fs::write(
-        app.dir.join("known_hosts"),
-        format!("web01.example {kind} {b64}\n"),
     )
     .unwrap();
     // LD-203 (6): a throwaway config and no identity files, so ssh never
@@ -1849,16 +1945,1002 @@ fn t53_t57_ssh_signs_in_through_apps_socket() {
     );
     let q = app.asker.asked().pop().unwrap();
     assert_eq!(
-        q.host.as_deref(),
-        Some("web01.example"),
+        q.purpose, "SSH authentication · checked session",
         "ssh sent a session binding Larsal checked"
     );
+    assert_eq!(q.destination, "Host key checked · hostname unknown");
+    assert_eq!(q.program, "ssh", "the verified program");
     assert!(!q.forwarded);
     assert_eq!(q.fingerprint, K1_FINGERPRINT);
     app.asker.answer(Some(false));
     let (got, log) = sshd.sign_in(ssh(), K1_FINGERPRINT);
     assert_eq!(got, Some(false), "Deny: no sign-in\n{log}");
     assert_eq!(app.asker.asked().len(), 2);
+}
+
+/// A relay between `ssh` and Larsal's socket that keeps every message
+/// `ssh` sent (E24-S13 interop: the real session bindings and sign-ins of
+/// a loopback `sshd`). One connection at a time; stopped on drop. Larsal
+/// sees this test process as the program.
+struct Relay {
+    path: PathBuf,
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start(path: PathBuf, to: PathBuf) -> Self {
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (kept, end) = (Arc::clone(&sent), Arc::clone(&stop));
+        let server = thread::spawn(move || {
+            while !end.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut from, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = from.set_nonblocking(false);
+                let mut larsal = Client::at(&to);
+                loop {
+                    let mut len = [0; 4];
+                    if from.read_exact(&mut len).is_err() {
+                        break;
+                    }
+                    let mut msg = vec![0; u32::from_be_bytes(len) as usize];
+                    if from.read_exact(&mut msg).is_err() {
+                        break;
+                    }
+                    kept.lock().unwrap().push(msg.clone());
+                    let reply = larsal.call(&msg);
+                    let framed = [&(reply.len() as u32).to_be_bytes()[..], &reply].concat();
+                    if from.write_all(&framed).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            path,
+            sent,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// The whole messages `ssh` sent so far that start with `head`.
+    fn sent(&self, head: &[u8]) -> Vec<Vec<u8>> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.starts_with(head))
+            .cloned()
+            .collect()
+    }
+
+    fn bindings(&self) -> Vec<Vec<u8>> {
+        self.sent(&[&[27u8][..], &s(b"session-bind@openssh.com")].concat())
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+/// A session binding message's parts: host key, session ID, signature,
+/// flag.
+fn binding_parts(m: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
+    let mut rest = &m[1..];
+    assert_eq!(take(&mut rest), b"session-bind@openssh.com");
+    let host = take(&mut rest);
+    let id = take(&mut rest);
+    let sig = take(&mut rest);
+    assert_eq!(rest.len(), 1, "a flag and nothing after");
+    (host, id, sig, rest[0])
+}
+
+fn binding_of(host: &[u8], id: &[u8], sig: &[u8], forwarded: u8) -> Vec<u8> {
+    [
+        &[27u8][..],
+        &s(b"session-bind@openssh.com"),
+        &s(host),
+        &s(id),
+        &s(sig),
+        &[forwarded],
+    ]
+    .concat()
+}
+
+/// E24-S13 and C1-07 (INT-06.E24.13; interop, AT-KEY-11): `ssh` signs in
+/// to a loopback `sshd` through a relay to Larsal's socket, twice for each
+/// host key algorithm (Ed25519, ECDSA P-256, P-384, P-521, RSA with
+/// rsa-sha2-256 and rsa-sha2-512). Each sign-in passes only because Larsal
+/// checked its real binding: the first is approved Until Lock for SSH, and
+/// a sign-in Larsal could not tie to a checked session would be an unknown
+/// purpose, which that answer never signs. Replayed on new connections, a
+/// real binding is success, with its flag set for forwarding success, with
+/// the other sign-in's session ID failure, with one signature byte changed
+/// failure. Then the chain a forwarded agent makes, from real bindings on
+/// one connection (hop 1 bound for forwarding, hop 2's binding and its real
+/// sign-in): asked once as a forwarded request although this program holds
+/// an SSH grant, and signed. `ssh -A` itself is never used: sshd would make
+/// its socket under the account's `~/.ssh`.
+#[test]
+fn e24_s13_c1_07_real_bindings_of_each_host_key_type_check_and_replay() {
+    let app = app(QUESTION_TIME);
+    *app.asker.ordinary_answer.lock().unwrap() = Decision::AllowUntilLock;
+    let plain = entry(
+        3,
+        "Plain",
+        "",
+        "",
+        vec![att("k1", plain_k1()), settings_att(&s_att("k1"))],
+    );
+    let v = vault(vec![plain], vec![]);
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    let relay_dir = Dir::new("t57");
+    let relay = Relay::start(relay_dir.join("relay.sock"), app.sock.clone());
+    let sshd = Sshd::start_with(&fs::read_to_string(keys().path("k1.pub")).unwrap(), true);
+    let known: String = sshd
+        .host_lines
+        .iter()
+        .map(|l| {
+            let mut p = l.split(' ');
+            format!(
+                "[127.0.0.1]:{} {} {}\n",
+                sshd.port,
+                p.next().unwrap(),
+                p.next().unwrap()
+            )
+        })
+        .collect();
+    fs::write(app.dir.join("ssh_known"), known).unwrap();
+    fs::write(
+        app.dir.join("ssh_config"),
+        format!(
+            "Host *\n  BatchMode yes\n  UserKnownHostsFile {d}/ssh_known\n  \
+             GlobalKnownHostsFile /dev/null\n  IdentityAgent \"{sock}\"\n",
+            d = app.dir.0.display(),
+            sock = relay.path.display()
+        ),
+    )
+    .unwrap();
+    let mut chain = Vec::new();
+    for alg in [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-256",
+        "rsa-sha2-512",
+    ] {
+        let before = relay.bindings().len();
+        for _ in 0..2 {
+            let mut ssh = tool("ssh", &app.dir.0);
+            let pick = format!("HostKeyAlgorithms={alg}");
+            ssh.args(["-F", "ssh_config", "-o", "IdentityFile=none", "-o", &pick]);
+            let (got, log) = sshd.sign_in(ssh, K1_FINGERPRINT);
+            assert_eq!(got, Some(true), "{alg}: signed in\n{log}");
+        }
+        let binds = relay.bindings().split_off(before);
+        assert_eq!(binds.len(), 2, "{alg}: one binding per sign-in");
+        let (host, id1, sig1, flag) = binding_parts(&binds[0]);
+        let (_, id2, _, _) = binding_parts(&binds[1]);
+        assert_eq!(flag, 0);
+        assert_ne!(id1, id2);
+        let kind = String::from_utf8(take(&mut &host[..])).unwrap();
+        let want = if alg.starts_with("rsa") {
+            "ssh-rsa"
+        } else {
+            alg
+        };
+        assert_eq!(kind, want, "the host key sshd used");
+        let call = |m: &[u8]| app.client().call(m);
+        assert_eq!(call(&binds[0]), [6], "{alg}: the real binding");
+        assert_eq!(
+            call(&binding_of(&host, &id1, &sig1, 1)),
+            [6],
+            "{alg}: forwarded"
+        );
+        assert_eq!(
+            call(&binding_of(&host, &id2, &sig1, 0)),
+            [5],
+            "{alg}: another session's ID"
+        );
+        let mut bad = sig1.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert_eq!(
+            call(&binding_of(&host, &id1, &bad, 0)),
+            [5],
+            "{alg}: tampered"
+        );
+        chain.push(binds);
+    }
+    let asked = app.asker.ordinary();
+    assert_eq!(asked.len(), 1, "one question, then the grant");
+    assert_eq!(asked[0].kind, Kind::Approval);
+    assert_eq!(asked[0].purpose, "SSH authentication · checked session");
+    assert_eq!(app.keyring.grants().len(), 1);
+
+    // Two hops from real bindings on one connection.
+    *app.asker.ordinary_answer.lock().unwrap() = Decision::AllowOnce;
+    let (h1, id1, sig1, _) = binding_parts(&chain[0][0]);
+    let hop2 = &chain[1][1];
+    let (_, id2, _, _) = binding_parts(hop2);
+    let signs = relay.sent(&[13]);
+    let hop2_sign = signs
+        .iter()
+        .find(|m| m.windows(id2.len() + 4).any(|w| w == s(&id2)))
+        .expect("hop 2's sign-in");
+    let mut c = app.client();
+    assert_eq!(
+        c.call(&binding_of(&h1, &id1, &sig1, 1)),
+        [6],
+        "hop 1, for forwarding"
+    );
+    assert_eq!(c.call(hop2), [6], "hop 2");
+    let reply = c.call(hop2_sign);
+    assert_eq!(reply[0], 14, "asked once and signed");
+    let mut rest = &hop2_sign[1..];
+    let (key, data) = (take(&mut rest), take(&mut rest));
+    assert_eq!(
+        larsal_crypto::ssh::verify(&key, &data, &take(&mut &reply[1..])),
+        Some(true)
+    );
+    let asked = app.asker.ordinary();
+    assert_eq!(
+        asked.len(),
+        2,
+        "the SSH grant does not cover a forwarded request"
+    );
+    let q = &asked[1];
+    assert_eq!(q.kind, Kind::Forwarded);
+    assert!(q.forwarded && !q.until_lock);
+    assert_eq!(q.purpose, "SSH authentication · checked host-key chain");
+    assert_eq!(q.destination, "Unknown");
+}
+
+// ------------------------------------------- real programs (E24-S09, E24-S10)
+
+/// Data a git signature signs (SSHSIG, namespace git): a purpose that may
+/// be remembered without a session binding.
+fn git_data(n: u8) -> Vec<u8> {
+    [
+        b"SSHSIG".to_vec(),
+        s(b"git"),
+        s(b""),
+        s(b"sha512"),
+        s(&[n; 64]),
+    ]
+    .concat()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// One role of a real program for the tests below, run as a copy of this
+/// test binary with only this test (`--exact`). It signs [`git_data`] with
+/// the key `LARSAL_E24_KEY` on Larsal's socket `LARSAL_E24_SOCK` and prints
+/// `reply <first byte>` for each answer:
+/// - `twice`: on one connection, then on a new one;
+/// - `hold`: once, then after a line on stdin again on the same connection;
+/// - `exec`: twice on one connection, then execs this binary as
+///   `after-exec` with that connection as its stdin;
+/// - `after-exec`: on a new connection, then on the one it was given;
+/// - `lend`: once, then starts the program `LARSAL_E24_OTHER` as `inherited`
+///   with that connection as its stdin, and waits for it to end;
+/// - `inherited`: twice on the connection it was given;
+/// - `hold-new`: once, then after a line on stdin on a new connection.
+#[test]
+fn e24_s09_child_program_role() {
+    let Ok(role) = std::env::var("LARSAL_E24_ROLE") else {
+        return;
+    };
+    let sock = PathBuf::from(std::env::var("LARSAL_E24_SOCK").unwrap());
+    let key = unhex(&std::env::var("LARSAL_E24_KEY").unwrap());
+    let request = sign_request(&key, &git_data(1));
+    let say = |c: &mut Client| {
+        let reply = c.call(&request);
+        println!("reply {}", reply[0]);
+        std::io::stdout().flush().unwrap();
+    };
+    match role.as_str() {
+        "twice" => {
+            say(&mut Client::at(&sock));
+            say(&mut Client::at(&sock));
+        }
+        "hold" => {
+            let mut c = Client::at(&sock);
+            say(&mut c);
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            say(&mut c);
+        }
+        "exec" => {
+            use std::os::unix::process::CommandExt;
+            let mut c = Client::at(&sock);
+            say(&mut c);
+            say(&mut c);
+            let err = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(std::env::args_os().skip(1))
+                .env("LARSAL_E24_ROLE", "after-exec")
+                .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(c.0)))
+                .exec();
+            panic!("exec: {err}");
+        }
+        "after-exec" => {
+            use std::os::fd::AsFd;
+            let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let mut c = Client(UnixStream::from(fd));
+            c.0.set_read_timeout(Some(REPLY_WAIT)).unwrap();
+            say(&mut Client::at(&sock));
+            say(&mut c);
+        }
+        "lend" => {
+            let mut c = Client::at(&sock);
+            say(&mut c);
+            let lent = c.0.try_clone().unwrap();
+            let status = std::process::Command::new(std::env::var("LARSAL_E24_OTHER").unwrap())
+                .args(std::env::args_os().skip(1))
+                .env("LARSAL_E24_ROLE", "inherited")
+                .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(lent)))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        "inherited" => {
+            use std::os::fd::AsFd;
+            let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let mut c = Client(UnixStream::from(fd));
+            c.0.set_read_timeout(Some(REPLY_WAIT)).unwrap();
+            say(&mut c);
+            say(&mut c);
+        }
+        "hold-new" => {
+            say(&mut Client::at(&sock));
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            say(&mut Client::at(&sock));
+        }
+        other => panic!("role {other}"),
+    }
+}
+
+/// A copy of this test binary at `dir/name`; with `identifier`, re-signed
+/// ad hoc with that signing identifier: other code, so another code
+/// directory hash.
+fn program_copy(dir: &Path, name: &str, identifier: Option<&str>) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+    if let Some(id) = identifier {
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "-s", "-", "--identifier", id])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(signed.status.success(), "{signed:?}");
+    }
+    path
+}
+
+/// Starts `program` in `role` against `app`'s socket with key `key`, its
+/// stdin and stdout piped.
+fn start_program(program: &Path, role: &str, app: &Larsal, key: &[u8]) -> std::process::Child {
+    std::process::Command::new(program)
+        .args([
+            "--exact",
+            "e24_s09_child_program_role",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LARSAL_E24_ROLE", role)
+        .env("LARSAL_E24_SOCK", &app.sock)
+        .env("LARSAL_E24_KEY", hex(key))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The reply on a line the program printed. The test harness of the copy
+/// prints its `test e24_s09_child_program_role ... ` first, without a line
+/// end, so the first reply shares that line.
+fn reply_in(line: &str) -> Option<u8> {
+    let at = line.find("reply ")?;
+    Some(line[at + "reply ".len()..].trim_end().parse().unwrap())
+}
+
+/// The next reply `program` printed.
+fn next_reply(out: &mut impl std::io::BufRead) -> u8 {
+    loop {
+        let mut line = String::new();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the program ended");
+        if let Some(n) = reply_in(&line) {
+            return n;
+        }
+    }
+}
+
+/// Every reply a program printed, once it ended.
+fn replies(child: std::process::Child) -> Vec<u8> {
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(reply_in)
+        .collect()
+}
+
+/// Larsal's agent with an ordinary key approved Until Lock at each
+/// question, and the folder for program copies.
+fn identity_app(tag: &str) -> (Larsal, Vec<u8>, PathBuf) {
+    let app = app(QUESTION_TIME);
+    *app.asker.ordinary_answer.lock().unwrap() = Decision::AllowUntilLock;
+    let plain = entry(
+        3,
+        "Plain",
+        "",
+        "",
+        vec![att("k1", plain_k1()), settings_att(&s_att("k1"))],
+    );
+    let v = vault(vec![plain], vec![]);
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("e24s09-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    (app, blob("k1"), root)
+}
+
+/// E24-S09 and E24-S10 (INT-06.E24.09, INT-06.E24.10, AT-KEY-09): two real
+/// programs with one name, copies of this test binary with different code
+/// (one re-signed ad hoc with another identifier), are asked apart. Allow
+/// Until Lock for the first covers its own reconnect without a question and
+/// never the other, whose question names the same program with other code.
+/// The first program started again, while its old grant is still held, is
+/// a new instance and is asked again; once all ended, their grants are
+/// gone.
+#[test]
+fn e24_s09_s10_two_programs_with_one_name_and_a_restart_are_asked_apart() {
+    let (app, k1, root) = identity_app("names");
+    let a = program_copy(&root.join("a"), "prog", None);
+    let b = program_copy(&root.join("b"), "prog", Some("app.larsal.test.other"));
+    assert_eq!(
+        replies(start_program(&a, "twice", &app, &k1)),
+        [14, 14],
+        "asked once, then its reconnect signs under the grant"
+    );
+    assert_eq!(app.asker.ordinary().len(), 1);
+    assert_eq!(replies(start_program(&b, "twice", &app, &k1)), [14, 14]);
+    let asked = app.asker.ordinary();
+    assert_eq!(asked.len(), 2, "the other code is asked anew");
+    assert_eq!((&*asked[0].program, &*asked[1].program), ("prog", "prog"));
+    assert_ne!(
+        asked[0].code, asked[1].code,
+        "the code hint tells them apart"
+    );
+    assert!(
+        asked[1]
+            .code
+            .starts_with("app.larsal.test.other · no team · code "),
+        "{}",
+        asked[1].code
+    );
+    assert_eq!(asked[0].kind, Kind::Approval);
+    assert!(asked[0].until_lock);
+    // Started again while the first instance's grant is still held: same
+    // name, same code, another instance.
+    assert_eq!(replies(start_program(&a, "twice", &app, &k1)), [14, 14]);
+    assert_eq!(
+        app.asker.ordinary().len(),
+        3,
+        "a restarted program is asked again"
+    );
+    assert!(
+        app.keyring.grants().is_empty(),
+        "ended instances keep no grant"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 (INT-06.E24.09, AT-KEY-09): a program that execs keeps its
+/// process ID but is a new instance. Its grant signed twice on its
+/// connection; after the exec, while that grant is still held, the new
+/// image's own connection is asked anew, and the connection it was given
+/// signs nothing and asks nothing.
+#[test]
+fn e24_s09_an_exec_ends_the_grant_and_the_new_image_is_asked_again() {
+    let (app, k1, root) = identity_app("exec");
+    let p = program_copy(&root.join("x"), "prog", None);
+    assert_eq!(
+        replies(start_program(&p, "exec", &app, &k1)),
+        [14, 14, 14, 5]
+    );
+    assert_eq!(
+        app.asker.ordinary().len(),
+        2,
+        "asked before the exec and after"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 (INT-06.E24.09, AT-KEY-09): a running program whose binary is
+/// replaced on disk (another ad hoc signed copy renamed over it) no longer
+/// has a verified identity. Its next request on the same connection signs
+/// nothing and asks nothing, and its grant is gone; the replaced program
+/// is asked anew.
+#[test]
+fn e24_s09_a_binary_replaced_on_disk_ends_the_grant() {
+    let (app, k1, root) = identity_app("replaced");
+    let p = program_copy(&root.join("r"), "prog", None);
+    let other = program_copy(&root.join("r2"), "prog", Some("app.larsal.test.replaced"));
+    let mut child = start_program(&p, "hold", &app, &k1);
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(next_reply(&mut out), 14);
+    assert_eq!(app.keyring.grants().len(), 1);
+    fs::rename(&other, &p).unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    assert_eq!(next_reply(&mut out), 5, "the replaced code signs nothing");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(app.asker.ordinary().len(), 1, "and asks nothing");
+    assert!(app.keyring.grants().is_empty());
+    assert_eq!(replies(start_program(&p, "twice", &app, &k1)), [14, 14]);
+    let asked = app.asker.ordinary();
+    assert_eq!(asked.len(), 2, "the new code is asked anew");
+    assert!(asked[1].code.starts_with("app.larsal.test.replaced"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 (INT-06.E24.09, AT-KEY-09, lead ruling (A); Checker 1's probe
+/// `c1_probe_lent_connection_to_another_program`): an approved program A
+/// hands its open connection to another program C (other code, another
+/// process) and stays alive while C signs twice on it. macOS names C, the
+/// last process to enter a call on the connection, so C signs nothing and
+/// is asked nothing: one question, A's. With Allow Until Lock (the probe) C
+/// never signs under A's grant; with Allow Once C is never shown to the
+/// user as A.
+#[test]
+fn e24_s09_a_connection_lent_to_another_program_is_refused() {
+    let (app, k1, root) = identity_app("lent");
+    let a = program_copy(&root.join("a"), "prog", None);
+    let c = program_copy(&root.join("c"), "prog", Some("app.larsal.test.borrower"));
+    for (round, answer) in [Decision::AllowUntilLock, Decision::AllowOnce]
+        .into_iter()
+        .enumerate()
+    {
+        *app.asker.ordinary_answer.lock().unwrap() = answer;
+        let lender = std::process::Command::new(&a)
+            .args([
+                "--exact",
+                "e24_s09_child_program_role",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LARSAL_E24_ROLE", "lend")
+            .env("LARSAL_E24_SOCK", &app.sock)
+            .env("LARSAL_E24_KEY", hex(&k1))
+            .env("LARSAL_E24_OTHER", &c)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = lender.wait_with_output().unwrap();
+        assert!(out.status.success(), "{answer:?}: A and C ended well");
+        let got: Vec<u8> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(reply_in)
+            .collect();
+        assert_eq!(
+            got,
+            [14, 5, 5],
+            "{answer:?}: A signs; C on A's connection never"
+        );
+        assert_eq!(
+            app.asker.ordinary().len(),
+            round + 1,
+            "{answer:?}: only A was asked"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 (INT-06.E24.09, lead rulings (1) and (B); Checker 1's probe
+/// `c1_probe_replaced_then_new_connection`): a running program whose file
+/// is replaced on disk by other signed code asks again on a new connection.
+/// macOS's dynamic validity check fails for the running code, so it signs
+/// nothing and is asked nothing: never shown as the code now on disk.
+#[test]
+fn e24_s09_a_replaced_binary_on_a_new_connection_signs_nothing() {
+    let (app, k1, root) = identity_app("replnew");
+    let p = program_copy(&root.join("r"), "prog", None);
+    let other = program_copy(&root.join("r2"), "prog", Some("app.larsal.test.replaced"));
+    let mut child = start_program(&p, "hold-new", &app, &k1);
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(next_reply(&mut out), 14);
+    fs::rename(&other, &p).unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    assert_eq!(next_reply(&mut out), 5, "the replaced code signs nothing");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(app.asker.ordinary().len(), 1, "and is asked nothing");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ------------------- E24-S3b round 3: one connection, more than one process
+
+/// What a role got next on `s`: `<who> reply <first byte>`, `<who> closed`
+/// at the end of the connection, or `<who> open` when nothing came in time.
+fn got(who: &str, s: &mut UnixStream) -> String {
+    let mut len = [0u8; 4];
+    match s.read_exact(&mut len) {
+        Ok(()) => {
+            let mut msg = vec![0; u32::from_be_bytes(len) as usize];
+            s.read_exact(&mut msg).unwrap();
+            format!("{who} reply {}", msg[0])
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ) =>
+        {
+            format!("{who} closed")
+        }
+        Err(_) => format!("{who} open"),
+    }
+}
+
+/// The roles of the tests below (lead ruling R3-5, Checker 1's round 2
+/// probes), each run as a copy of this test binary with only this test
+/// (`--exact`), against Larsal's socket `LARSAL_E24_SOCK` with the key
+/// `LARSAL_E24_KEY` and the folder `LARSAL_E24_FLAGS`, where a file marks a
+/// step. Each prints what it got ([`got`]). A copy of a connection goes to
+/// another process only as its stdin (never stdout, where the harness
+/// prints: a send on the socket).
+/// - `partial`: A signs, then starts `LARSAL_E24_OTHER` as `partial-c` with
+///   its connection, waits for its mark, sends its next whole request
+///   (whose first byte completes C's), waits for C to end (`A done`) and
+///   reads on;
+/// - `partial-c`: writes its own sign request one byte short, marks
+///   `partial` and reads its reply;
+/// - `spawn` and `sandwich`: A writes R1 and, once its question shows
+///   (`asked1`), starts itself as `writer-b` with the connection, which
+///   writes a whole R2 (`bwrote`) and stays; with `sandwich` A then writes
+///   R3; A answers the question (`go1`), reads R1's reply and reads on (10
+///   s), then lets B go (`bgo`);
+/// - `exec`: A writes R1 and, once its question shows, execs this binary as
+///   `after-exec` with the connection as its stdin, which answers the
+///   question (`go1`) and reads R1's reply.
+#[test]
+fn e24_s09_holder_role() {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::process::{Command, Stdio};
+    let Ok(role) = std::env::var("LARSAL_E24_HOLDER") else {
+        return;
+    };
+    let sock = PathBuf::from(std::env::var("LARSAL_E24_SOCK").unwrap());
+    let key = unhex(&std::env::var("LARSAL_E24_KEY").unwrap());
+    let flags = PathBuf::from(std::env::var("LARSAL_E24_FLAGS").unwrap());
+    let framed = |n: u8| {
+        let body = sign_request(&key, &git_data(n));
+        [&(body.len() as u32).to_be_bytes()[..], &body].concat()
+    };
+    let mark = |name: &str| fs::write(flags.join(name), b"").unwrap();
+    let wait = |name: &str| {
+        let t0 = Instant::now();
+        while !flags.join(name).exists() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "no {name}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let given = || {
+        let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+        let s = UnixStream::from(fd);
+        s.set_read_timeout(Some(REPLY_WAIT)).unwrap();
+        s
+    };
+    let start_as = |as_role: &str, program: &Path, s: &UnixStream, out: Stdio| {
+        Command::new(program)
+            .args(std::env::args_os().skip(1))
+            .env("LARSAL_E24_HOLDER", as_role)
+            .stdin(Stdio::from(OwnedFd::from(s.try_clone().unwrap())))
+            .stdout(out)
+            .spawn()
+            .unwrap()
+    };
+    let say = |line: String| {
+        println!("{line}");
+        std::io::stdout().flush().unwrap();
+    };
+    let me = std::env::current_exe().unwrap();
+    match role.as_str() {
+        "partial" => {
+            let mut c = Client::at(&sock);
+            say(format!(
+                "A reply {}",
+                c.call(&sign_request(&key, &git_data(1)))[0]
+            ));
+            let other = PathBuf::from(std::env::var("LARSAL_E24_OTHER").unwrap());
+            let mut borrower = start_as("partial-c", other.as_path(), &c.0, Stdio::inherit());
+            wait("partial");
+            c.0.write_all(&framed(3)).unwrap();
+            assert!(borrower.wait().unwrap().success());
+            say("A done".to_owned());
+            // macOS refuses a new timeout (EINVAL) on a socket whose peer
+            // shut it down; the read then ends at once.
+            let _ = c.0.set_read_timeout(Some(Duration::from_secs(10)));
+            say(got("A", &mut c.0));
+        }
+        "partial-c" => {
+            let mut s = given();
+            let msg = framed(9);
+            s.write_all(&msg[..msg.len() - 1]).unwrap();
+            mark("partial");
+            say(got("C", &mut s));
+        }
+        "spawn" | "sandwich" => {
+            let mut c = Client::at(&sock);
+            c.0.write_all(&framed(1)).unwrap();
+            wait("asked1");
+            let mut b = start_as("writer-b", me.as_path(), &c.0, Stdio::null());
+            wait("bwrote");
+            if role == "sandwich" {
+                c.0.write_all(&framed(3)).unwrap();
+            }
+            mark("go1");
+            say(got("A R1", &mut c.0));
+            // macOS refuses a new timeout (EINVAL) on a socket whose peer
+            // shut it down; the read then ends at once.
+            let _ = c.0.set_read_timeout(Some(Duration::from_secs(10)));
+            say(got("A", &mut c.0));
+            mark("bgo");
+            assert!(b.wait().unwrap().success());
+        }
+        "writer-b" => {
+            let mut s = given();
+            s.write_all(&framed(2)).unwrap();
+            mark("bwrote");
+            wait("bgo");
+        }
+        "exec" => {
+            use std::os::unix::process::CommandExt;
+            let mut c = Client::at(&sock);
+            c.0.write_all(&framed(1)).unwrap();
+            wait("asked1");
+            let err = Command::new(&me)
+                .args(std::env::args_os().skip(1))
+                .env("LARSAL_E24_HOLDER", "after-exec")
+                .stdin(Stdio::from(OwnedFd::from(c.0)))
+                .exec();
+            panic!("exec: {err}");
+        }
+        "after-exec" => {
+            let mut s = given();
+            mark("go1");
+            say(got("A R1 after exec", &mut s));
+        }
+        other => panic!("role {other}"),
+    }
+}
+
+/// Runs `program` as [`e24_s09_holder_role`]'s `role` against `sock` with
+/// `key`, the folder `flags` and, for `partial`, the other program `other`:
+/// the lines that say what each process got, in order.
+fn holder(
+    program: &Path,
+    role: &str,
+    sock: &Path,
+    key: &[u8],
+    flags: &Path,
+    other: Option<&Path>,
+) -> Vec<String> {
+    fs::create_dir_all(flags).unwrap();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args([
+        "--exact",
+        "e24_s09_holder_role",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ])
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .env("LARSAL_E24_HOLDER", role)
+    .env("LARSAL_E24_SOCK", sock)
+    .env("LARSAL_E24_KEY", hex(key))
+    .env("LARSAL_E24_FLAGS", flags)
+    .stdin(std::process::Stdio::null());
+    if let Some(other) = other {
+        cmd.env("LARSAL_E24_OTHER", other);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{role}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim_start_matches("test e24_s09_holder_role ... "))
+        .filter(|l| {
+            [" reply ", " closed", " open", " done"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A question that marks each time it is asked in `flags` (`asked<n>`) and
+/// answers Allow Until Lock once `go<n>` is there (50 s at most). Its
+/// cancel is ignored, so the late answer of a withdrawn question is too.
+struct Gate {
+    flags: PathBuf,
+    asked: Mutex<usize>,
+}
+
+impl Asker for Gate {
+    fn ask(&self, _q: &Question) -> Decision {
+        let n = {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 1;
+            *asked
+        };
+        fs::write(self.flags.join(format!("asked{n}")), b"").unwrap();
+        let go = self.flags.join(format!("go{n}"));
+        let t0 = Instant::now();
+        while !go.exists() && t0.elapsed() < Duration::from_secs(50) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Decision::AllowUntilLock
+    }
+    fn cancel(&self, _id: u64) {}
+}
+
+/// Larsal's agent with key k1 (an ordinary key) and a [`Gate`] in `flags`;
+/// returns the socket, the keyring and the gate.
+fn gated(flags: &Path) -> (Dir, OwnAgent, PathBuf, Arc<Keyring>, Arc<Gate>) {
+    fs::create_dir_all(flags).unwrap();
+    let dir = Dir::new("o");
+    let keyring = Arc::new(Keyring::new());
+    let gate = Arc::new(Gate {
+        flags: flags.to_path_buf(),
+        asked: Mutex::new(0),
+    });
+    let options = Options {
+        socket: dir.join("Larsal/agent.sock"),
+        question_time: QUESTION_TIME,
+    };
+    let sock = options.socket.clone();
+    let agent = OwnAgent::start(options, Arc::clone(&keyring), gate.clone()).unwrap();
+    let plain = entry(
+        3,
+        "Plain",
+        "",
+        "",
+        vec![att("k1", plain_k1()), settings_att(&s_att("k1"))],
+    );
+    load(&keyring, &session(1, "V"), &vault(vec![plain], vec![]), 3).unwrap();
+    (dir, agent, sock, keyring, gate)
+}
+
+/// E24-S09 (INT-06.E24.09, lead rulings R3-2, R3-3 and R3-5; Checker 1's
+/// "partial" row): an approved program A (Allow Until Lock) hands its open
+/// connection to C (other code, another process), which writes its own git
+/// sign request one byte short and reads; A then sends its next whole
+/// request, whose first byte completes C's. In round 2 C's request signed on
+/// A's grant (5 of 5). Now the token read alone at C's first byte names C
+/// (R3-2), and A's other bytes wait while C's request is in flight (R3-3):
+/// C gets 5, A's request is never answered and the connection closes. One
+/// question in all, A's. 5 times.
+#[test]
+fn e24_s09_a_message_completed_by_the_lender_is_refused() {
+    let (app, k1, root) = identity_app("partial");
+    let a = program_copy(&root.join("a"), "prog", None);
+    let c = program_copy(&root.join("c"), "prog", Some("app.larsal.test.borrower"));
+    for round in 0..5 {
+        let before = app.asker.ordinary().len();
+        let flags = root.join(format!("flags{round}"));
+        assert_eq!(
+            holder(&a, "partial", &app.sock, &k1, &flags, Some(&c)),
+            ["A reply 14", "C reply 5", "A done", "A closed"],
+            "round {round}"
+        );
+        assert_eq!(
+            app.asker.ordinary().len(),
+            before + 1,
+            "round {round}: A's question only"
+        );
+        app.keyring.revoke_all();
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 and E24-S19 (INT-06.E24.09, INT-06.E24.19, lead rulings R3-3 and
+/// R3-5; Checker 1's "spawn-pending" and "spawn-sandwich" rows): A writes R1
+/// and, while its question shows, another process of the same program (as a
+/// fork is) writes a whole R2 on A's connection and stays; in the sandwich A
+/// then writes R3. In round 2 B's R2 signed on A's grant (4 of 5). Now a
+/// byte waits while R1 is in flight: R1 gets 5 and the connection closes;
+/// R2 and R3 are never answered. One question: it is answered (the gate
+/// answers about 2 to 6 ms after B's write) or withdrawn (when Larsal's 50
+/// ms tick comes first); both end in R1 5 and a close. 5 times each.
+#[test]
+fn e24_s09_another_process_writing_while_the_question_shows_ends_the_connection() {
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("e24s09-{}-spawn", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let a = program_copy(&root.join("a"), "prog", None);
+    for role in ["spawn", "sandwich"] {
+        for round in 0..5 {
+            let flags = root.join(format!("{role}{round}"));
+            let (_dir, agent, sock, _keyring, gate) = gated(&flags);
+            assert_eq!(
+                holder(&a, role, &sock, &blob("k1"), &flags, None),
+                ["A R1 reply 5", "A closed"],
+                "{role} {round}"
+            );
+            assert_eq!(
+                *gate.asked.lock().unwrap(),
+                1,
+                "{role} {round}: one question"
+            );
+            agent.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// E24-S09 (INT-06.E24.09, lead ruling R3-5; Checker 1's "exec-pending"
+/// row): A writes R1 and, while its question shows, execs itself (the same
+/// process id, another process id version); the new image answers the
+/// question (Allow Until Lock) and reads. The read after the answer names
+/// the new image: 5, one question. 5 times.
+#[test]
+fn e24_s09_an_exec_while_the_question_shows_signs_nothing() {
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("e24s09-{}-xpend", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let a = program_copy(&root.join("a"), "prog", None);
+    for round in 0..5 {
+        let flags = root.join(format!("exec{round}"));
+        let (_dir, agent, sock, _keyring, gate) = gated(&flags);
+        assert_eq!(
+            holder(&a, "exec", &sock, &blob("k1"), &flags, None),
+            ["A R1 after exec reply 5"],
+            "round {round}"
+        );
+        assert_eq!(
+            *gate.asked.lock().unwrap(),
+            1,
+            "round {round}: one question"
+        );
+        agent.stop();
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 /// LD-209: OpenSSH stores K2s's private scalar in 31 bytes. Larsal reads the
@@ -1893,7 +2975,7 @@ fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
     );
 
     // The plain key through an entry: Larsal's agent holds and lists it.
-    let app = app(Duration::from_secs(10));
+    let app = app(QUESTION_TIME);
     let plain = entry(
         2,
         "Short",
@@ -1945,10 +3027,15 @@ fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
 /// pipe reports mode 0660: "bad permissions"), so the key goes through a
 /// named pipe (`mkfifo -m 600` in this test's own 0700 folder) that a writer
 /// thread serves on each open: `ssh-keygen` opens it as it would a file
-/// (several times for `-l`), and nothing on disk ever holds the key. A reader
-/// still open when the writer comes round again gets the key once more
-/// before its end of file; `ssh-keygen` reads the first key block. Returns
-/// (the `/dev/stdin` refusal, the `-y` line, the `-l` line).
+/// (several times for `-l`), and nothing on disk ever holds the key. Each
+/// open gets a pipe of its own: once a reader is there, and before the key
+/// goes out, a new named pipe takes the name, so that reader is the only one
+/// its pipe ever has and it reads one whole key, then the end of file. A
+/// pipe served again while its reader was still open took a second key, and
+/// what a reader that stopped early left in it went to the next open, which
+/// then began inside a key: `-l`'s open that reads the comment met that once
+/// in 20 runs and printed "no comment" (E24-S3b round 2, ruling (H)).
+/// Returns (the `/dev/stdin` refusal, the `-y` line, the `-l` line).
 fn keygen_reads(private: &[u8]) -> (String, String, String) {
     let dir = Dir::new("w");
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1980,17 +3067,21 @@ fn keygen_reads(private: &[u8]) -> (String, String, String) {
     assert!(made.unwrap().success());
     let fifo = dir.join("k");
     let stop = AtomicBool::new(false);
-    let (y, l, opens) = thread::scope(|s| {
+    let (y, l, (opens, fresh)) = thread::scope(|s| {
         let writer = s.spawn(|| {
-            let mut opens = 0;
+            let (mut opens, mut fresh) = (0, true);
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 // Waits for a reader; a reader that stops early is fine.
                 if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&fifo) {
+                    // The next open meets a new pipe, never this one.
+                    let next = tool("mkfifo", &dir.0).args(["-m", "600", "n"]).status();
+                    fresh &=
+                        next.is_ok_and(|x| x.success()) && fs::rename(dir.join("n"), &fifo).is_ok();
                     let _ = f.write_all(private);
                     opens += 1;
                 }
             }
-            opens
+            (opens, fresh)
         });
         let y = keygen(&["-y", "-f", "k"], None);
         let l = keygen(&["-l", "-f", "k"], None);
@@ -2010,8 +3101,9 @@ fn keygen_reads(private: &[u8]) -> (String, String, String) {
         fs::read_dir(&dir.0).unwrap().next().is_none(),
         "nothing else"
     );
+    assert!(fresh, "a new named pipe for each open");
     assert!(y.0 && l.0, "{y:?} {l:?}");
-    eprintln!("  named pipe k: {opens} opens served, then removed");
+    eprintln!("  named pipe k: {opens} opens served, each by a pipe of its own, then removed");
     let refused = refused.lines().last().unwrap_or_default().to_owned();
     (refused, y.1, l.1)
 }
@@ -2063,7 +3155,7 @@ fn e24_s06_each_new_key_signs_in_to_a_loopback_sshd_through_the_agent() {
             })
             .collect();
         let v = vault(vec![e], vec![]);
-        let app = app(Duration::from_secs(5));
+        let app = app(QUESTION_TIME);
         let sshd = Sshd::start(&format!("{line}\n"));
         let dir = &app.dir;
         let mut host = sshd.host_key_line.split(' ');
@@ -2198,7 +3290,7 @@ fn refused_messages() -> Vec<(u8, Vec<u8>)> {
 /// only (a key Larsal does not hold: failure).
 #[test]
 fn e24_s18_at_key_12_management_messages_fail_with_no_side_effect() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -2241,7 +3333,7 @@ fn e24_s18_at_key_12_management_messages_fail_with_no_side_effect() {
 /// failure; the other types take no flag.
 #[test]
 fn e24_s17_at_key_12_rsa_flags_through_larsals_socket() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e = |n: u8, f: &str| {
         entry(
             n,
@@ -2285,7 +3377,7 @@ fn e24_s17_at_key_12_rsa_flags_through_larsals_socket() {
 /// key held, no library loaded, and a sign request for it gets failure.
 #[test]
 fn e24_s17_a_security_key_needs_a_reviewed_backend() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     for (n, bytes) in [(5u8, sk_ed25519()), (6, sk_ecdsa())] {
         let e = entry(
             n,
@@ -2314,7 +3406,7 @@ fn e24_s17_a_security_key_needs_a_reviewed_backend() {
 /// key asks again.
 #[test]
 fn e24_s08_s15_a_locked_vault_lists_nothing_signs_nothing_and_asks_nothing() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let e3 = entry(
         3,
         "File key",
@@ -2407,8 +3499,7 @@ fn e24_s07_s18_child_serves_every_key_with_a_decoy_as_ssh_auth_sock() {
     let sock = dir.join("Larsal/agent.sock");
     let options = Options {
         socket: sock.clone(),
-        known_hosts: dir.join("known_hosts"),
-        question_time: Duration::from_secs(10),
+        question_time: QUESTION_TIME,
     };
     let agent = OwnAgent::start(options, Arc::clone(&keyring), asker.clone()).unwrap();
     // K1 asks first; one ordinary key of each other kind New SSH Key makes.
@@ -2541,7 +3632,7 @@ fn openssl_verifies(dir: &Path, hash: &str, pem: &str, sig: &[u8], data: &[u8]) 
 /// 3.3.6 has no Ed25519: `ssh-keygen -e` refuses the type).
 #[test]
 fn e24_s17_at_key_12_each_type_and_size_signs_in_and_checks_independently() {
-    let app = app(Duration::from_secs(5));
+    let app = app(QUESTION_TIME);
     let decoy = Decoy::start(&app.dir.join("decoy.sock"));
     let mut made: Vec<(String, Vec<u8>, String)> = Vec::new();
     for kind in NewKeyKind::ALL {

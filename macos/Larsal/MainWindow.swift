@@ -28,6 +28,8 @@ struct MainWindow: View {
         .overlay(alignment: .top) {
             if let ask = model.sshAsk {
                 SshKeyUseSheet(window: model, ask: ask)
+            } else if let notice = model.sshNotice {
+                SshNoticeSheet(window: model, notice: notice)
             } else if let ask = model.browserAsk {
                 BrowserAskSheet(window: model, ask: ask)
             } else if let flow = model.files {

@@ -146,7 +146,16 @@ struct LarsalSettingsParityTests {
         #expect(screen.node(socket) != nil, "the Socket row")
         #expect(screen.node("IdentityAgent \"\(socket)\"") != nil, "the setup line")
         #expect(screen.node(LarsalSettingsSshPage.disclosure) != nil, "MI06-39")
-        #expect(screen.enabled("Review Program Approvals…") == false, "E24-S3b")
+        // E24-S3b: Review Program Approvals… shows frame ssh-revocation;
+        // Done closes it.
+        #expect(screen.enabled("Review Program Approvals…") == true)
+        try await screen.press("Review Program Approvals…")
+        #expect(model.approvals == [], "no program has an approval")
+        await screen.settle()
+        #expect(screen.node("Temporary approvals in this unlocked vault.") != nil)
+        try await screen.press("Done")
+        #expect(model.approvals == nil)
+        await screen.settle()
         // The retired system-agent rows are gone (LD-385).
         #expect(screen.node("Status") == nil && screen.node("Security key provider") == nil)
         try await screen.press("Copy Setup Line")

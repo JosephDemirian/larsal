@@ -4,8 +4,15 @@
 //! off the caller's thread (INT-06.22); a lock, close or lock-all drops and
 //! wipes them before it waits for anything else (INT-06.E24.15); Larsal's
 //! agent runs while the feature is on (INT-06.32) and asks through the
-//! window, one question at a time, before each use of a key that asks
-//! first (INT-06.34).
+//! window, one question at a time (INT-06.E24.19).
+//!
+//! E24-S3b (LD-386, LD-388): every Allow needs a fresh check of the vault
+//! password, in Rust, through the unlock's own key derivation
+//! ([`Session::answer_ssh_question`]); unlocking never approves a program.
+//! The window lists the program approvals and revokes them; sleep, a user
+//! switch and quit end them ([`Session::ssh_event`]). Each loaded key
+//! revision is checked against its entry before it is used
+//! (INT-06.E24.16).
 //!
 //! Guarantees: Larsal never connects to another agent, whatever
 //! `SSH_AUTH_SOCK` names: it adds no key there, forwards nothing there and
@@ -13,7 +20,9 @@
 //! opened (INT-06.21); the vault is held only to plan and to resolve one
 //! passphrase at a time, never while a key is decrypted or loaded; Swift
 //! gets a question's words and an error's message only, never a key, a
-//! passphrase or the data to sign (AGENTS rule 4).
+//! passphrase or the data to sign (AGENTS rule 4); the vault password the
+//! user types for a fresh check goes into a wiped buffer at once and is
+//! never kept.
 
 use crate::session::{self, LarsalError, Session};
 use crate::views::Copied;
@@ -21,7 +30,8 @@ use larsal_crypto::secret::SecretString;
 use larsal_model::{Uuid, Vault};
 use larsal_sshagent::messages::{Names, text};
 use larsal_sshagent::{
-    Asker, EntryKey, Keyring, Options, OwnAgent, Question, Settings, Source, key_path, unlock_plan,
+    Asker, Decision, EntryKey, Keyring, Kind, Options, OwnAgent, Question, Settings, Source,
+    current_stamp, key_path, unlock_plan,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -30,16 +40,92 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// A question of Larsal's agent (INT-06.34, frame `dialogs-ssh-key-use`): its
-/// words only.
+/// Which frame a question of Larsal's agent is (INT-06.E24.19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshQuestionKind {
+    /// ssh-approval: Deny, Allow Once, Allow Until Lock.
+    Approval,
+    /// ssh-once: the key asks before each use: Deny, Verify and Allow Once.
+    Once,
+    /// ssh-forwarded: Deny, Verify and Allow Once.
+    Forwarded,
+    /// An unknown purpose: Deny, Allow Once.
+    Unknown,
+    /// ssh-unknown: Larsal did not sign; Deny only.
+    Unverified,
+}
+
+/// A question of Larsal's agent (INT-06.E24.19, frames `ssh-approval`,
+/// `ssh-once`, `ssh-forwarded`, `ssh-unknown`): its words and public facts
+/// only.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SshQuestion {
     /// For [`Session::answer_ssh_question`].
     pub id: u64,
-    /// The title, MI06-29.
+    /// Which frame.
+    pub kind: SshQuestionKind,
+    /// The title.
     pub heading: String,
-    /// The text, MI06-30, MI06-31 or MI06-37.
+    /// The line under the title.
     pub text: String,
+    /// The panel's lines.
+    pub panel: Vec<String>,
+    /// The key's full `SHA256:` fingerprint.
+    pub fingerprint: String,
+    /// The note under the fingerprint.
+    pub note: String,
+    /// The verified program's name (a hint).
+    pub program: String,
+    /// The verified code: signing identifier, team, code hash.
+    pub code: String,
+    /// The executable path (a hint); empty when unknown.
+    pub path: String,
+    /// Git: the signed message's digest, labelled.
+    pub digest: Option<String>,
+    /// Allow Until Lock is offered.
+    pub until_lock: bool,
+    /// Milliseconds left until the request's deadline when it showed.
+    pub expires_in_ms: u64,
+}
+
+/// The window's answer (INT-06.E24.10, INT-06.E24.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshChoice {
+    /// Nothing is signed.
+    Deny,
+    /// This request only.
+    AllowOnce,
+    /// Until the vault locks, for this program instance, key and purpose.
+    AllowUntilLock,
+}
+
+/// A program approval as Settings lists it (frame `ssh-revocation`,
+/// INT-06.E24.16): public metadata only.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshGrant {
+    /// For [`Session::revoke_ssh_grant`].
+    pub id: u64,
+    /// The key's name.
+    pub title: String,
+    /// The key's full `SHA256:` fingerprint.
+    pub fingerprint: String,
+    /// The verified program (a hint).
+    pub program: String,
+    /// "SSH authentication" or "Git signing".
+    pub purpose: String,
+    /// "Until lock".
+    pub duration: String,
+}
+
+/// The app's events that end every program approval (INT-06.E24.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshEvent {
+    /// The Mac goes to sleep.
+    Sleep,
+    /// Another user takes the screen (fast user switching).
+    UserSwitch,
+    /// Larsal quits.
+    Quit,
 }
 
 /// A key that was not added when its vault unlocked: the "Details" of
@@ -81,7 +167,7 @@ struct Open {
 struct State {
     /// S-SSH-01.
     on: bool,
-    /// Tests: a throwaway socket and `known_hosts`; else the card's places.
+    /// Tests: a throwaway socket and question time; else the card's.
     options: Option<Options>,
     agent: Option<OwnAgent>,
     agent_error: Option<String>,
@@ -110,8 +196,14 @@ impl Ssh {
 /// The open question and the window's answer to it.
 #[derive(Default)]
 struct Ask {
-    now: Mutex<Option<(SshQuestion, Option<bool>)>>,
+    now: Mutex<Option<(SshQuestion, Option<Decision>, u64)>>,
     answered: Condvar,
+    /// The last ssh-unknown notice, until the window closes it.
+    notice: Mutex<Option<SshQuestion>>,
+    /// The vault password as typed into the open question's field, with
+    /// that question's id (ruling (3) of E24-S3b: Swift keeps no copy).
+    /// Wiped when the question ends or is answered.
+    typed: Mutex<Option<(u64, SecretString)>>,
     /// The ids cancelled before their question showed, read and changed
     /// only under `now`'s lock: such a question is Deny at once and never
     /// shows; `ask` removes its id. Exact ids, not the highest: a request
@@ -124,8 +216,16 @@ struct Ask {
 }
 
 impl Ask {
-    fn now(&self) -> MutexGuard<'_, Option<(SshQuestion, Option<bool>)>> {
+    fn now(&self) -> MutexGuard<'_, Option<(SshQuestion, Option<Decision>, u64)>> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notice(&self) -> MutexGuard<'_, Option<SshQuestion>> {
+        self.notice.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn typed(&self) -> MutexGuard<'_, Option<(u64, SecretString)>> {
+        self.typed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Take it only while holding `now`'s lock.
@@ -136,34 +236,53 @@ impl Ask {
     }
 }
 
+fn shown(question: &Question) -> SshQuestion {
+    SshQuestion {
+        id: question.id,
+        kind: match question.kind {
+            Kind::Approval => SshQuestionKind::Approval,
+            Kind::Once => SshQuestionKind::Once,
+            Kind::Forwarded => SshQuestionKind::Forwarded,
+            Kind::Unknown => SshQuestionKind::Unknown,
+            Kind::Unverified => SshQuestionKind::Unverified,
+        },
+        heading: question.heading(),
+        text: question.text(),
+        panel: question.panel(),
+        fingerprint: question.fingerprint.clone(),
+        note: question.note(),
+        program: question.program.clone(),
+        code: question.code.clone(),
+        path: question.path.clone(),
+        digest: question.digest.clone(),
+        until_lock: question.until_lock,
+        expires_in_ms: u64::try_from(question.expires_in.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
 impl Asker for Ask {
     /// Shows the question in the window and waits for its answer; a cancel
-    /// or a newer question ends the wait as Deny. Larsal comes to the front
-    /// (INT-06.34); the window keeps Return and Space from Allow Once for
-    /// the first second (R06-6).
-    fn ask(&self, question: &Question) -> bool {
+    /// or a newer question ends the wait as Deny. Larsal comes to the front;
+    /// the window focuses Deny, denies on Escape and takes an allow only
+    /// from a deliberate click after the key-up and one second
+    /// (INT-06.E24.19). An Allow arrives only after the vault password
+    /// checked ([`Session::answer_ssh_question`]).
+    fn ask(&self, question: &Question) -> Decision {
         let id = question.id;
         let mut now = self.now();
         if self.cancelled().remove(&id) {
-            return false;
+            return Decision::Deny;
         }
-        *now = Some((
-            SshQuestion {
-                id,
-                heading: question.heading(),
-                text: question.text(),
-            },
-            None,
-        ));
+        *now = Some((shown(question), None, question.session));
         drop(now);
         session::changed();
         session::front();
         now = self.now();
-        let yes = loop {
+        let answer = loop {
             match now.as_ref() {
-                Some((q, Some(yes))) if q.id == id => break *yes,
-                Some((q, None)) if q.id == id => {}
-                _ => return false,
+                Some((q, Some(a), _)) if q.id == id => break *a,
+                Some((q, None, _)) if q.id == id => {}
+                _ => return Decision::Deny,
             }
             now = self
                 .answered
@@ -172,18 +291,29 @@ impl Asker for Ask {
         };
         *now = None;
         drop(now);
+        *self.typed() = None;
         session::changed();
-        yes
+        answer
+    }
+
+    fn notice(&self, question: &Question) {
+        *self.notice() = Some(shown(question));
+        session::changed();
     }
 
     fn cancel(&self, id: u64) {
         let mut now = self.now();
-        if now.as_ref().is_some_and(|(q, _)| q.id == id) {
+        if now.as_ref().is_some_and(|(q, _, _)| q.id == id) {
             *now = None;
         } else {
             self.cancelled().insert(id);
         }
         drop(now);
+        let mut typed = self.typed();
+        if typed.as_ref().is_some_and(|(t, _)| *t == id) {
+            *typed = None;
+        }
+        drop(typed);
         self.answered.notify_all();
         session::changed();
     }
@@ -335,16 +465,83 @@ impl Session {
             .extend(gone.into_iter().filter_map(|open| open.worker));
     }
 
-    /// Tests: the agent socket, `known_hosts` and question time Larsal's own
-    /// agent uses from the next turn-on (a throwaway place, never the
-    /// user's files).
+    /// Tests: the agent socket and question time Larsal's own agent uses
+    /// from the next turn-on (a throwaway place, never the user's files).
     #[doc(hidden)]
-    pub fn set_ssh_options(&self, socket: PathBuf, known_hosts: PathBuf, question_time: Duration) {
+    pub fn set_ssh_options(&self, socket: PathBuf, question_time: Duration) {
         self.ssh.state().options = Some(Options {
             socket,
-            known_hosts,
             question_time,
         });
+    }
+
+    /// INT-06.E24.11's fresh check: `typed` is the password of the vault
+    /// whose keyring session is `who`, through the unlock's own key
+    /// derivation with the vault's other key parts (APP-06's path,
+    /// `larsal_core::retired::Record::matches`). Runs the KDF: off the main
+    /// thread. False for a wrong password, a locked or unknown vault, and a
+    /// vault without a password.
+    fn vault_password_ok(&self, who: u64, typed: &SecretString) -> bool {
+        let vault = self
+            .ssh
+            .state()
+            .open
+            .iter()
+            .find(|o| o.session.id == who)
+            .map(|o| o.vault);
+        let Some(vault) = vault else {
+            return false;
+        };
+        let Some(saver) = self.with_edit_state(vault, |e| e.saver.clone()) else {
+            return false;
+        };
+        let sv = saver.lock().unwrap_or_else(PoisonError::into_inner);
+        if sv.password.is_none() {
+            return false;
+        }
+        let part = sv.hardware.map(crate::hwkey::Choice::part);
+        let credentials = larsal_format::keys::Credentials {
+            password: Some(typed),
+            key_file: sv.key_file.as_ref(),
+            hardware_key: part.as_deref(),
+        };
+        let Ok(record) = larsal_core::retired::Record::new(&sv.key) else {
+            return false;
+        };
+        let mut host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        record
+            .matches(
+                &credentials,
+                &mut host,
+                &larsal_format::limits::Limits::DEFAULT,
+            )
+            .unwrap_or(false)
+    }
+
+    /// INT-06.E24.16: the check of a loaded revision against its vault now,
+    /// for Larsal's agent ([`Keyring::set_current`]).
+    fn revision_check(&self) -> Arc<larsal_sshagent::Current> {
+        let me = self.me.clone();
+        Arc::new(move |who: u64, entry: Uuid, stamp: &[u8; 32]| {
+            let Some(session) = me.upgrade() else {
+                return false;
+            };
+            let vault = session
+                .ssh
+                .state()
+                .open
+                .iter()
+                .find(|o| o.session.id == who)
+                .map(|o| o.vault);
+            let Some(vault) = vault else {
+                return false;
+            };
+            session
+                .with_open(vault, |v, path, _| {
+                    Ok(current_stamp(v, entry, folder(path)).as_ref() == Some(stamp))
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// Tests: waits until the adds of every unlocked vault and the adds a
@@ -382,6 +579,7 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| Options::for_home(&home()));
             let ask: Arc<dyn Asker> = self.ssh.ask.clone();
+            self.ssh.keyring.set_current(self.revision_check());
             match OwnAgent::start(options, Arc::clone(&self.ssh.keyring), ask) {
                 Ok(agent) => {
                     s.agent = Some(agent);
@@ -418,28 +616,139 @@ impl Session {
         }
     }
 
-    /// The question Larsal's agent asks now (INT-06.34), if any.
+    /// The question Larsal's agent asks now (INT-06.E24.19), if any.
     #[must_use]
     pub fn ssh_question(&self) -> Option<SshQuestion> {
         self.ssh
             .ask
             .now()
             .as_ref()
-            .filter(|(_, answer)| answer.is_none())
-            .map(|(q, _)| q.clone())
+            .filter(|(_, answer, _)| answer.is_none())
+            .map(|(q, _, _)| q.clone())
     }
 
-    /// The window's answer to question `id`: `true` is Allow Once. A
-    /// question that ended meanwhile ignores it.
-    pub fn answer_ssh_question(&self, id: u64, allow: bool) {
+    /// The window's answer to question `id` (INT-06.E24.11,
+    /// INT-06.E24.14). An allow needs `password`, the vault password the
+    /// user just typed: it is checked in Rust through the unlock's key
+    /// derivation and wiped; a wrong or missing one, and Allow Until Lock
+    /// where it is not offered, answer Deny. Only the first answer to a
+    /// question counts; an answer for a question that ended is ignored.
+    /// Runs the key derivation: call it off the main thread. `true` when an
+    /// allow was taken.
+    pub fn answer_ssh_question(
+        &self,
+        id: u64,
+        choice: SshChoice,
+        password: Option<String>,
+    ) -> bool {
+        let typed = self.ssh.ask.typed().take().filter(|(t, _)| *t == id);
+        let password = password
+            .map(SecretString::new)
+            .or_else(|| typed.map(|(_, p)| p));
+        let pending = self
+            .ssh
+            .ask
+            .now()
+            .as_ref()
+            .filter(|(q, a, _)| q.id == id && a.is_none())
+            .map(|(q, _, who)| (q.until_lock, *who));
+        let Some((until_lock, who)) = pending else {
+            return false;
+        };
+        let decision = match choice {
+            SshChoice::Deny => Decision::Deny,
+            SshChoice::AllowOnce => Decision::AllowOnce,
+            SshChoice::AllowUntilLock if until_lock => Decision::AllowUntilLock,
+            SshChoice::AllowUntilLock => Decision::Deny,
+        };
+        let decision = match (decision, password) {
+            (Decision::Deny, _) | (_, None) => Decision::Deny,
+            (d, Some(p)) if self.vault_password_ok(who, &p) => d,
+            _ => Decision::Deny,
+        };
         let mut now = self.ssh.ask.now();
-        if let Some((q, answer)) = now.as_mut()
+        let mut taken = false;
+        if let Some((q, answer, _)) = now.as_mut()
             && q.id == id
+            && answer.is_none()
         {
-            *answer = Some(allow);
+            *answer = Some(decision);
+            taken = decision != Decision::Deny;
         }
         drop(now);
         self.ssh.ask.answered.notify_all();
+        taken
+    }
+
+    /// The question `id`'s password field changed: Rust keeps what was
+    /// typed for that question only (wiped when it ends), and an allow with
+    /// no `password` uses it. Swift keeps no copy (ruling (3) of E24-S3b).
+    pub fn ssh_password_typed(&self, id: u64, text: String) {
+        let open = self
+            .ssh
+            .ask
+            .now()
+            .as_ref()
+            .is_some_and(|(q, a, _)| q.id == id && a.is_none());
+        if open {
+            *self.ssh.ask.typed() = Some((id, SecretString::new(text)));
+        }
+    }
+
+    /// The ssh-unknown notice (INT-06.E24.29: "Program identity could not be
+    /// checked"), until [`Session::close_ssh_notice`].
+    #[must_use]
+    pub fn ssh_notice(&self) -> Option<SshQuestion> {
+        self.ssh.ask.notice().clone()
+    }
+
+    /// The window closed the notice `id`.
+    pub fn close_ssh_notice(&self, id: u64) {
+        let mut n = self.ssh.ask.notice();
+        if n.as_ref().is_some_and(|q| q.id == id) {
+            *n = None;
+        }
+    }
+
+    /// Program approvals (frame `ssh-revocation`, INT-06.E24.16): the
+    /// grants Larsal holds in memory now. Public metadata only.
+    #[must_use]
+    pub fn ssh_grants(&self) -> Vec<SshGrant> {
+        self.ssh
+            .keyring
+            .grants()
+            .into_iter()
+            .map(|g| SshGrant {
+                id: g.id,
+                title: g.title,
+                fingerprint: g.fingerprint,
+                program: g.program,
+                purpose: larsal_sshagent::scope_name(g.scope).to_owned(),
+                duration: "Until lock".to_owned(),
+            })
+            .collect()
+    }
+
+    /// Revoke: the grant ends at once, and a request waiting to complete
+    /// under it signs nothing. `true` when it was there.
+    pub fn revoke_ssh_grant(&self, id: u64) -> bool {
+        let was = self.ssh.keyring.revoke(id);
+        session::changed();
+        was
+    }
+
+    /// Revoke All: every grant ends at once.
+    pub fn revoke_all_ssh_grants(&self) {
+        self.ssh.keyring.revoke_all();
+        session::changed();
+    }
+
+    /// INT-06.E24.10: sleep, a user switch and quit end every program
+    /// approval at once.
+    pub fn ssh_event(&self, event: SshEvent) {
+        let _ = event;
+        self.ssh.keyring.revoke_all();
+        session::changed();
     }
 
     /// The keys that were not added when their vaults unlocked, once
@@ -490,17 +799,37 @@ mod tests {
     fn question(id: u64) -> Question {
         Question {
             id,
+            session: 0,
+            kind: Kind::Once,
             title: "Demo key".into(),
             comment: String::new(),
             fingerprint: String::new(),
-            program: None,
-            host: None,
+            program: "ssh".into(),
+            code: String::new(),
+            path: String::new(),
+            purpose: "Unknown purpose".into(),
+            destination: "Unknown".into(),
+            digest: None,
             forwarded: false,
+            asks_first: true,
+            until_lock: false,
+            expires_in: Duration::from_secs(60),
         }
     }
 
+    /// The window's answer straight into the open question (the fresh
+    /// password check is the integration tests' part).
+    fn answer_of(session: &Session, id: u64, d: Decision) {
+        if let Some((q, a, _)) = session.ssh.ask.now().as_mut()
+            && q.id == id
+        {
+            *a = Some(d);
+        }
+        session.ssh.ask.answered.notify_all();
+    }
+
     /// `ask` on its own thread; its answer arrives on the receiver.
-    fn ask_later(ask: &Arc<Ask>, id: u64) -> mpsc::Receiver<bool> {
+    fn ask_later(ask: &Arc<Ask>, id: u64) -> mpsc::Receiver<Decision> {
         let (tx, rx) = mpsc::channel();
         let ask = Arc::clone(ask);
         std::thread::spawn(move || {
@@ -520,7 +849,7 @@ mod tests {
         let answer = ask_later(&ask, 7).recv_timeout(Duration::from_secs(2));
         let shown = session.ssh_question();
         ask.cancel(7); // ends the wait of a build without the fix
-        assert_eq!(answer, Ok(false), "Deny at once");
+        assert_eq!(answer, Ok(Decision::Deny), "Deny at once");
         assert_eq!(shown, None, "a dead question on the window");
         let answer = ask_later(&ask, 8);
         let t0 = std::time::Instant::now();
@@ -529,8 +858,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(session.ssh_question().map(|q| q.id), Some(8));
-        session.answer_ssh_question(8, true);
-        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
+        answer_of(&session, 8, Decision::AllowOnce);
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(10)),
+            Ok(Decision::AllowOnce)
+        );
         assert_eq!(session.ssh_question(), None);
     }
 
@@ -551,16 +883,22 @@ mod tests {
         }
         assert_eq!(session.ssh_question().map(|q| q.id), Some(8));
         ask.cancel(8);
-        assert_eq!(eight.recv_timeout(Duration::from_secs(10)), Ok(false));
+        assert_eq!(
+            eight.recv_timeout(Duration::from_secs(10)),
+            Ok(Decision::Deny)
+        );
         let seven = ask_later(&ask, 7);
         let t0 = std::time::Instant::now();
         while session.ssh_question().is_none() && t0.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let showed = session.ssh_question().map(|q| q.id);
-        session.answer_ssh_question(7, true);
+        answer_of(&session, 7, Decision::AllowOnce);
         assert_eq!(showed, Some(7), "question 7 was denied unseen");
-        assert_eq!(seven.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert_eq!(
+            seven.recv_timeout(Duration::from_secs(10)),
+            Ok(Decision::AllowOnce)
+        );
         assert_eq!(session.ssh_question(), None);
     }
 

@@ -199,16 +199,47 @@ pub(crate) struct Unfailing<R> {
 }
 
 /// [`Unfailing`] over the OS source.
-pub(crate) fn os_unfailing() -> Unfailing<SysRng> {
-    Unfailing::new(SysRng)
+pub(crate) fn os_unfailing() -> Unfailing<OsSource> {
+    Unfailing::new(OsSource)
 }
+
+/// The OS source as [`os_unfailing`] draws from it: `SysRng` itself, except
+/// that the `test-random` seam ([`test_os_source_down`]) breaks it. The seam
+/// is checked here and nowhere else (E24-S3a Checker 2 C2-F2), so it never
+/// touches another source a caller hands to [`Unfailing`].
+pub(crate) struct OsSource;
+
+impl rand_core::TryRng for OsSource {
+    type Error = getrandom::Error;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        if os_source_down() {
+            return Err(getrandom::Error::UNSUPPORTED);
+        }
+        SysRng.try_next_u32()
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        if os_source_down() {
+            return Err(getrandom::Error::UNSUPPORTED);
+        }
+        SysRng.try_next_u64()
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        if os_source_down() {
+            return Err(getrandom::Error::UNSUPPORTED);
+        }
+        SysRng.try_fill_bytes(dst)
+    }
+}
+
+impl TryCryptoRng for OsSource {}
 
 #[cfg(feature = "test-random")]
 static OS_SOURCE_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Test seam for the callers' failure paths (E24-S2, Checker 1 C1-F4):
-/// while `down` is set, every draw an [`Unfailing`] makes from its source
-/// fails, as a broken OS source would. Returns the earlier state. Only the
+/// while `down` is set, every draw from the OS source behind
+/// [`os_unfailing`] fails, as a broken OS source would; a generator over any
+/// other source is untouched. Returns the earlier state. Only the
 /// `test-random` feature has it, which only dev-dependencies turn on: never
 /// a product build.
 #[cfg(feature = "test-random")]
@@ -254,7 +285,7 @@ impl<R: TryCryptoRng> rand_core::TryRng for Unfailing<R> {
         Ok(u64::from_le_bytes(b))
     }
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        if !self.failed && (os_source_down() || self.source.try_fill_bytes(dst).is_err()) {
+        if !self.failed && self.source.try_fill_bytes(dst).is_err() {
             self.failed = true;
         }
         if self.failed {

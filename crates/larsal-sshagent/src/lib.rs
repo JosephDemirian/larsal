@@ -4,9 +4,14 @@
 //! Larsal's keys are served from. [`SshKey`] reads an OpenSSH private key
 //! and decrypts it in memory; a [`Keyring`] holds the keys of the unlocked
 //! vaults and empties a vault's part at lock (LD-387); [`OwnAgent`] serves
-//! them on Larsal's socket and asks through an [`Asker`] before each use of
-//! a key that asks first. Larsal never connects to another agent: it adds no
+//! them on Larsal's socket. Larsal never connects to another agent: it adds no
 //! key there, forwards no message there and lists none of its keys.
+//!
+//! E24-S3b (LD-386, LD-388): a key signs only for a program whose identity
+//! macOS verified, after the user's answer through an [`Asker`] for that
+//! request ([`Decision`]), or under a grant for that very program instance,
+//! key revision, vault session and purpose ([`Scope`], [`GrantInfo`]),
+//! which lives in memory only and ends at lock, revoke and every change.
 //!
 //! E9-S2: [`Settings`] reads and writes an entry's SSH settings attachment;
 //! [`EntryKey`] finds an entry's key in an attachment or a file and unlocks
@@ -36,18 +41,20 @@ mod key;
 mod keyring;
 pub mod messages;
 mod new_key;
+mod purpose;
 mod server;
 mod settings;
 
 pub use agent::{MAX_LIFETIME, MAX_REPLY, MAX_SOCKET_PATH, TIMEOUT};
-pub use entry::{EntryKey, Step, has_ssh_key, key_path, unlock_plan};
+pub use entry::{EntryKey, Step, current_stamp, has_ssh_key, key_path, unlock_plan};
 pub use key::{MAX_KEY_SIZE, MAX_ROUNDS, SshKey};
-pub use keyring::{Keyring, Refused, Session};
+pub use keyring::{Current, GrantInfo, Keyring, Refused, Session};
 pub use larsal_crypto::ssh::AgentKey;
 pub use new_key::{new_key_blocked, new_key_files};
+pub use purpose::Scope;
 pub use server::{
-    Asker, IDLE, MAX_CLIENTS, Options, OwnAgent, QUESTION_TIME, Question, known_host_name,
-    setup_line,
+    Asker, Decision, IDLE, Kind, MAX_CLIENTS, MAX_PENDING, MAX_PENDING_PER_PEER, Options, OwnAgent,
+    QUESTION_TIME, Question, scope_name, setup_line,
 };
 pub use settings::{MAX_SETTINGS, SETTINGS_NAME, Settings, Source};
 

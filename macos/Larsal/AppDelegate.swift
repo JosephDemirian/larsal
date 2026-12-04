@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var icon: MenuBarIcon?
     /// INT-05.25: the global Auto-Type shortcut and its picker.
     private var autoType: AutoType?
+    /// E24-S3b: sleep and a user switch end the SSH program approvals.
+    private var sshEvents: SshEvents?
     /// LD-159 (9): Finder opens that come before the launch ends wait for
     /// it, so the reopened vaults come first (APP-09.20); `nil` after.
     private var early: [String]? = []
@@ -41,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Reset and Import apply them again (APP-01.3).
         lockSignals = LockSignals.app(session: session) { [window] in window.lockAll() }
         lockSignals?.watchInput()
+        sshEvents = SshEvents(session: session)
         Appearance.apply(settings)
         // E7-S6 (INT-01): the browser bridge's sockets follow S-BRW-01 and the
         // Safari switch; Larsal's setup files are written again at start (INT-01.11).
@@ -136,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Menu, ⌘Q and the quit signals all end here (APP-09.27).
     func applicationWillTerminate(_ notification: Notification) {
+        window.session.sshEvent(event: .quit)
         LarsalBrowsers.shared?.stop()
         window.quit()
     }

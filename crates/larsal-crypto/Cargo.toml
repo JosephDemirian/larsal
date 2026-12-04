@@ -37,8 +37,11 @@ bcrypt-pbkdf = { workspace = true, features = ["zeroize"] }
 # E24-S2 (INT-06.E24.01, .02): New SSH Key. ssh-key's `ed25519`, `p256`, `p384`, `p521`
 # and `rsa` features above make the keys with its own types; named here only to pin
 # them to the reviewed versions (ssh-key turns on what it needs).
-p384.workspace = true
-p521.workspace = true
+# E24-S3b ruling (9): session-bind host keys of P-384, P-521 and RSA
+# (rsa-sha2-256 and rsa-sha2-512 only) are checked with their verifying keys:
+# `ecdsa` below, and rsa's pkcs1v15 verifier. Nothing new signs with them.
+p384 = { workspace = true, features = ["ecdsa"] }
+p521 = { workspace = true, features = ["ecdsa"] }
 rsa.workspace = true
 # E9-S2: Larsal's own SSH agent (ssh.rs; INT-06.33) signs with Ed25519 and ECDSA
 # P-256 and checks session bindings with them. ssh-key never signs (LD-182 (2)).

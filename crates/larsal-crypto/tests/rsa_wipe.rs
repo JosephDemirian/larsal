@@ -215,9 +215,10 @@ fn e24_s02_rule4_larsal_rsa_key_values_drop_with_no_copy() {
 
 /// The rsa crate's own key value (rsa 0.10.0-rc.18): red while that version
 /// is shipped; it frees p and q (its Montgomery parameters) and qinv without
-/// wiping them. Larsal never keeps this value (New SSH Key builds none); the
-/// zeroing allocator wipes those blocks before the system gets them (LD-133,
-/// lead ruling (11) of round 3).
+/// wiping them. Larsal's agent builds one such value for each RSA signature
+/// and drops it at once (New SSH Key builds none); the zeroing allocator
+/// wipes those blocks before the system gets them (LD-133, lead ruling (11)
+/// of round 3).
 #[test]
 #[ignore = "a control of E24-S2 (rule 4): rsa 0.10.0-rc.18 frees p, q and qinv unwiped, and LD-133's zeroing allocator wipes them (the High row proposed closed in round 3); run with --ignored"]
 fn e24_s02_rule4_rsa_crate_key_value_drops_with_no_copy() {

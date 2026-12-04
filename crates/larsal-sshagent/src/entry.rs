@@ -12,6 +12,7 @@ use larsal_crypto::ssh::AgentKey;
 use larsal_model::{Entry, Time, Uuid, Vault};
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// INT-06.4 without the feature switch (the caller checks S-SSH-01): the
@@ -100,6 +101,54 @@ pub struct EntryKey {
     name: String,
     settings: Settings,
     key: SshKey,
+    /// INT-06.E24.16: what the loaded revision was read from ([`stamp`]).
+    stamp: [u8; 32],
+}
+
+/// INT-06.E24.16: a digest of everything a loaded key revision was read
+/// from: the entry id, its last-modification time (every entry edit moves
+/// it, a sync replacement too), the settings attachment's bytes, and the
+/// key's bytes, with the key file's device and inode for a file. Any
+/// change, a comment change too, gives another stamp. Public metadata in,
+/// a digest out.
+fn stamp(entry: &Entry, source: &[u8], file: Option<(u64, u64)>) -> [u8; 32] {
+    let settings = entry
+        .attachments
+        .iter()
+        .find(|a| a.name.as_bytes() == SETTINGS_NAME)
+        .map(|a| a.data.expose().to_vec())
+        .unwrap_or_default();
+    let (dev, ino) = file.unwrap_or_default();
+    let digest = larsal_crypto::hash::sha256(&[
+        b"larsal ssh key revision 1",
+        &entry.uuid.0,
+        &entry.times.last_modification.0.to_be_bytes(),
+        &u64::try_from(settings.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+        &settings,
+        &dev.to_be_bytes(),
+        &ino.to_be_bytes(),
+        source,
+    ]);
+    let mut out = [0u8; 32];
+    for (o, d) in out.iter_mut().zip(digest.expose()) {
+        *o = *d;
+    }
+    out
+}
+
+/// INT-06.E24.16: the stamp the key of `entry` in `vault` has now, read as
+/// an unlock reads it ([`EntryKey::read`]); `None` when the entry is gone,
+/// in the bin, no longer allows Larsal's agent, or its key cannot be read.
+/// A loaded key whose stamp differs is dropped with its grants.
+#[must_use]
+pub fn current_stamp(vault: &Vault, entry: Uuid, vault_dir: &Path) -> Option<[u8; 32]> {
+    let e = vault.root.all_entries().find(|e| e.uuid == entry)?;
+    let settings = has_ssh_key(vault, e)?;
+    EntryKey::read(vault, e, settings, vault_dir)
+        .ok()
+        .map(|k| k.stamp)
 }
 
 impl EntryKey {
@@ -135,7 +184,7 @@ impl EntryKey {
         vault_dir: &Path,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Result<Self, Error> {
-        let (bytes, name) = match settings.source {
+        let (bytes, name, stamp) = match settings.source {
             Source::Attachment => {
                 let wanted = settings.attachment_name.as_str();
                 let found = entry
@@ -147,14 +196,20 @@ impl EntryKey {
                 if data.len() > MAX_KEY_SIZE {
                     return Err(Error::TooLarge);
                 }
-                (SshKey::read(data)?, wanted.to_owned())
+                (
+                    SshKey::read(data)?,
+                    wanted.to_owned(),
+                    stamp(entry, data, None),
+                )
             }
             Source::File => {
                 let path = key_path(&settings.file_name, home, vault_dir, env);
                 let name = path
                     .file_name()
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                (SshKey::read(read_file(&path)?.expose())?, name)
+                let (data, id) = read_file(&path)?;
+                let s = stamp(entry, data.expose(), Some(id));
+                (SshKey::read(data.expose())?, name, s)
             }
         };
         Ok(Self {
@@ -169,7 +224,14 @@ impl EntryKey {
             name,
             settings,
             key: bytes,
+            stamp,
         })
+    }
+
+    /// INT-06.E24.16: the stamp of what this revision was read from.
+    #[must_use]
+    pub fn stamp(&self) -> [u8; 32] {
+        self.stamp
     }
 
     /// The key's public parts (type, fingerprint, public line, blob).
@@ -282,7 +344,8 @@ impl EntryKey {
 /// of the file's full size, reserved before the read (Rust rule 3); only a
 /// regular file (checked first, so a FIFO never blocks the open). A file
 /// that changes size while it is read cannot be opened.
-fn read_file(path: &Path) -> Result<SecretBytes, Error> {
+/// The file's bytes and its (device, inode).
+fn read_file(path: &Path) -> Result<(SecretBytes, (u64, u64)), Error> {
     let cannot = || Error::CannotOpen {
         path: path.to_path_buf(),
     };
@@ -304,7 +367,7 @@ fn read_file(path: &Path) -> Result<SecretBytes, Error> {
     if file.read(&mut more).map_err(|_| cannot())? != 0 {
         return Err(cannot());
     }
-    Ok(bytes)
+    Ok((bytes, (meta.dev(), meta.ino())))
 }
 
 /// The clock for `{DT_…}` placeholders, as the Copy of the window app reads it.

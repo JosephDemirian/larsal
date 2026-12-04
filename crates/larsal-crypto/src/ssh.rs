@@ -253,9 +253,13 @@ impl AgentKey {
     ///   [`Error::Unsupported`]; private fields that do not parse, or whose
     ///   public half does not match, are [`Error::KeyLength`].
     ///
-    /// The signing key lives in the signing crates' self-wiping types, made
-    /// and dropped on a short-lived worker thread whose stack is overwritten
-    /// before it ends: no key value is moved on the caller's stack.
+    /// The signing key is made and dropped on a short-lived worker thread
+    /// whose stack is overwritten before it ends: no key value is moved on
+    /// the caller's stack. The Ed25519 and ECDSA key types wipe themselves on
+    /// drop; the rsa crate's key value does not wipe all of its heap parts
+    /// (it frees p, q and qinv unwiped), so those bytes are wiped by the
+    /// zeroing allocator of LD-133 that every Larsal program installs, and
+    /// Larsal's RSA tests prove no copy stays (`tests/rsa_wipe.rs`).
     pub fn sign(&self, data: &[u8], flags: u32) -> Result<Vec<u8>, Error> {
         self.sign_with(data, flags, crate::random::os_unfailing())
     }
@@ -294,18 +298,25 @@ pub fn can_sign(algorithm: &str) -> bool {
 
 /// Checks an SSH signature (`string` algorithm, `string` blob) over `data`
 /// with a public key blob (RFC 4253 section 6.6), for the host key in a
-/// `session-bind@openssh.com` request (INT-06.33). `Some(true)` or
-/// `Some(false)` for Ed25519 and ECDSA P-256 keys; `None` for any other key
-/// type, which Larsal does not check. A signature of another algorithm than
-/// the key, or trailing bytes, is `Some(false)`. Public data only.
+/// `session-bind@openssh.com` request (INT-06.33, E24-S3b ruling (9)).
+/// `Some(true)` or `Some(false)` for Ed25519 (RFC 8709), ECDSA P-256, P-384
+/// and P-521 (RFC 5656: SHA-256, SHA-384 and SHA-512) and RSA with
+/// `rsa-sha2-256` or `rsa-sha2-512` (RFC 8332), never `ssh-rsa` (SHA-1): an
+/// RSA key with an `ssh-rsa` signature, a signature of another algorithm
+/// than the key, a key blob that does not parse, or trailing bytes is
+/// `Some(false)`. `None` for any other key type, which Larsal does not
+/// check. Public data only; nothing here signs.
 #[must_use]
 pub fn verify(public_blob: &[u8], data: &[u8], signature: &[u8]) -> Option<bool> {
-    use ed25519_dalek::Verifier as _;
     let mut key = public_blob;
     let kind = take(&mut key)?;
     let mut sig = signature;
     let kind_of_sig = take(&mut sig);
     let blob = take(&mut sig);
+    if kind == RSA.as_bytes() {
+        let blob = blob.filter(|_| sig.is_empty());
+        return Some(verify_rsa(public_blob, kind_of_sig, blob, data));
+    }
     let blob = blob.filter(|_| kind_of_sig == Some(kind) && sig.is_empty());
     if kind == ED25519.as_bytes() {
         let public: [u8; 32] = take(&mut key)?.try_into().ok()?;
@@ -321,30 +332,87 @@ pub fn verify(public_blob: &[u8], data: &[u8], signature: &[u8]) -> Option<bool>
         });
         return Some(ok);
     }
+    // RFC 5656 section 3.1.2: `mpint r`, `mpint s`; the curve's own hash.
+    macro_rules! ecdsa {
+        ($curve:ident, $id:literal, $size:literal) => {{
+            use $curve::ecdsa::signature::Verifier as _;
+            if take(&mut key)? != $id.as_slice() {
+                return Some(false);
+            }
+            let point = take(&mut key)?;
+            if !key.is_empty() {
+                return Some(false);
+            }
+            let Some(mut blob) = blob else {
+                return Some(false);
+            };
+            let (Some(r), Some(s)) = (
+                mpint_fixed::<$size>(take(&mut blob)),
+                mpint_fixed::<$size>(take(&mut blob)),
+            ) else {
+                return Some(false);
+            };
+            let ok = blob.is_empty()
+                && $curve::ecdsa::VerifyingKey::from_sec1_bytes(point).is_ok_and(|k| {
+                    $curve::ecdsa::Signature::from_scalars(r, s)
+                        .is_ok_and(|s| k.verify(data, &s).is_ok())
+                });
+            return Some(ok);
+        }};
+    }
     if kind == NISTP256.as_bytes() {
-        if take(&mut key)? != b"nistp256" {
-            return Some(false);
-        }
-        let point = take(&mut key)?;
-        if !key.is_empty() {
-            return Some(false);
-        }
-        let Some(mut blob) = blob else {
-            return Some(false);
-        };
-        let (Some(r), Some(s)) = (
-            mpint_fixed::<32>(take(&mut blob)),
-            mpint_fixed::<32>(take(&mut blob)),
-        ) else {
-            return Some(false);
-        };
-        let ok = blob.is_empty()
-            && p256::ecdsa::VerifyingKey::from_sec1_bytes(point).is_ok_and(|k| {
-                p256::ecdsa::Signature::from_scalars(r, s).is_ok_and(|s| k.verify(data, &s).is_ok())
-            });
-        return Some(ok);
+        ecdsa!(p256, b"nistp256", 32);
+    }
+    if kind == NISTP384.as_bytes() {
+        ecdsa!(p384, b"nistp384", 48);
+    }
+    if kind == NISTP521.as_bytes() {
+        ecdsa!(p521, b"nistp521", 66);
     }
     None
+}
+
+/// RSA host keys (RFC 8332): the key blob (`string "ssh-rsa"`, `mpint e`,
+/// `mpint n`) through ssh-key's parser and the rsa crate's checked public
+/// key, the signature as RSASSA-PKCS1-v1_5 with SHA-256 (`rsa-sha2-256`) or
+/// SHA-512 (`rsa-sha2-512`). A shorter signature is padded on the left with
+/// zero bytes to the modulus length, as OpenSSH reads it; a longer one fails.
+fn verify_rsa(public_blob: &[u8], name: Option<&[u8]>, blob: Option<&[u8]>, data: &[u8]) -> bool {
+    use rsa::signature::Verifier as _;
+    use rsa::traits::PublicKeyParts as _;
+    use ssh_key::encoding::Decode as _;
+    let (Some(name), Some(blob)) = (name, blob) else {
+        return false;
+    };
+    let mut rest = public_blob;
+    let Ok(ssh_key::public::KeyData::Rsa(public)) = ssh_key::public::KeyData::decode(&mut rest)
+    else {
+        return false;
+    };
+    if !rest.is_empty() {
+        return false;
+    }
+    let Ok(public) = rsa::RsaPublicKey::try_from(&public) else {
+        return false;
+    };
+    let size = public.size();
+    let Some(pad) = size.checked_sub(blob.len()) else {
+        return false;
+    };
+    let mut padded = vec![0u8; pad];
+    padded.extend_from_slice(blob);
+    let Ok(signature) = rsa::pkcs1v15::Signature::try_from(padded.as_slice()) else {
+        return false;
+    };
+    match name {
+        b"rsa-sha2-256" => rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(public)
+            .verify(data, &signature)
+            .is_ok(),
+        b"rsa-sha2-512" => rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::new(public)
+            .verify(data, &signature)
+            .is_ok(),
+        _ => false,
+    }
 }
 
 const ED25519: &str = "ssh-ed25519";
@@ -965,10 +1033,13 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         let mut dss = Vec::new();
         put(&mut dss, b"ssh-dss");
         assert_eq!(
-            agent_key(dss, "ssh-dss").sign(b"", 0),
+            agent_key(dss.clone(), "ssh-dss").sign(b"", 0),
             Err(Error::Unsupported)
         );
-        assert_eq!(verify(&rsa, b"", &sig), None);
+        // E24-S3b ruling (9): RSA host keys are checked now, and a blob with
+        // no e and n is a key that does not parse. DSA is never checked.
+        assert_eq!(verify(&rsa, b"", &sig), Some(false));
+        assert_eq!(verify(&dss, b"", &sig), None);
         // A public half that does not match the seed.
         let mut f = k1.fields().expose().to_vec();
         f[20] ^= 1;
@@ -1250,13 +1321,89 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         }
     }
 
+    /// E24-S3b ruling (9), C1-07: a session-bind host key of every type the
+    /// agent checks. A signature by the key over the session id passes; a
+    /// changed byte anywhere in the signature, the data or the key fails; a
+    /// signature named for another algorithm fails; an RSA signature only
+    /// passes as `rsa-sha2-256` or `rsa-sha2-512`, never as `ssh-rsa`.
+    /// (Independent signatures: the loopback sshd's own, in
+    /// larsal-sshagent's `e24_s13_c1_07_*` interop cases.)
+    #[test]
+    fn c1_07_each_host_key_type_checks_and_a_changed_byte_fails() {
+        let id = b"E24-S3b session id: 32 bytes...";
+        let cases = [
+            (NewKeyKind::Ed25519, 0),
+            (NewKeyKind::EcdsaP256, 0),
+            (NewKeyKind::EcdsaP384, 0),
+            (NewKeyKind::EcdsaP521, 0),
+            (NewKeyKind::Rsa3072, RSA_SHA2_256),
+            (NewKeyKind::Rsa3072, RSA_SHA2_512),
+        ];
+        for (kind, flags) in cases {
+            let (key, agent) = made(kind);
+            let host = key.public_blob().to_vec();
+            let sig = agent.sign(id, flags).unwrap();
+            assert_eq!(verify(&host, id, &sig), Some(true), "{kind:?} {flags}");
+            for i in 0..sig.len() {
+                let mut bad = sig.clone();
+                bad[i] ^= 0x01;
+                assert_ne!(verify(&host, id, &bad), Some(true), "{kind:?} sig byte {i}");
+            }
+            for i in 0..id.len() {
+                let mut bad = id.to_vec();
+                bad[i] ^= 0x80;
+                assert_eq!(
+                    verify(&host, &bad, &sig),
+                    Some(false),
+                    "{kind:?} data byte {i}"
+                );
+            }
+            // A changed byte in the key's public value (the last byte of its
+            // last field) fails too.
+            let mut other = host.clone();
+            *other.last_mut().unwrap() ^= 0x01;
+            assert_ne!(verify(&other, id, &sig), Some(true), "{kind:?} key");
+            let mut trailing = sig.clone();
+            trailing.push(0);
+            assert_ne!(
+                verify(&host, id, &trailing),
+                Some(true),
+                "{kind:?} trailing"
+            );
+        }
+        // RSA: the same blob under the name ssh-rsa (SHA-1) never passes, and
+        // a SHA-256 signature named rsa-sha2-512 fails.
+        let (key, agent) = made(NewKeyKind::Rsa3072);
+        let host = key.public_blob().to_vec();
+        let sig = agent.sign(id, RSA_SHA2_256).unwrap();
+        let mut rest = sig.as_slice();
+        take(&mut rest).unwrap();
+        let blob = take(&mut rest).unwrap().to_vec();
+        for name in [&b"ssh-rsa"[..], b"rsa-sha2-512", b"rsa-sha2-384", b""] {
+            let mut renamed = Vec::new();
+            put(&mut renamed, name);
+            put(&mut renamed, &blob);
+            assert_eq!(verify(&host, id, &renamed), Some(false), "{name:?}");
+        }
+        // An ECDSA signature checked against a key of another curve fails.
+        let (p384, _) = made(NewKeyKind::EcdsaP384);
+        let (_, p521) = made(NewKeyKind::EcdsaP521);
+        let sig = p521.sign(id, 0).unwrap();
+        assert_eq!(verify(p384.public_blob(), id, &sig), Some(false));
+        // Other key types stay unchecked: None, which the agent refuses.
+        let mut sk = Vec::new();
+        put(&mut sk, b"sk-ssh-ed25519@openssh.com");
+        assert_eq!(verify(&sk, id, &sig), None);
+    }
+
     proptest::proptest! {
         /// Hostile session bindings: any key and signature bytes give an
         /// answer, never a panic.
         #[test]
         fn hostile_verify_never_panics(key in proptest::collection::vec(0u8..=255, 0..200), sig in proptest::collection::vec(0u8..=255, 0..200)) {
             let mut blob = Vec::new();
-            put(&mut blob, if key.first() == Some(&0) { b"ssh-ed25519" } else { b"ecdsa-sha2-nistp256" });
+            let names: [&[u8]; 5] = [b"ssh-ed25519", b"ecdsa-sha2-nistp256", b"ecdsa-sha2-nistp384", b"ecdsa-sha2-nistp521", b"ssh-rsa"];
+            put(&mut blob, names[usize::from(key.first().copied().unwrap_or(0)) % 5]);
             blob.extend_from_slice(&key);
             let _ = verify(&blob, b"id", &sig);
             let _ = verify(&key, b"id", &sig);

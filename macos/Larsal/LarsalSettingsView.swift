@@ -22,7 +22,16 @@ struct LarsalSettingsView: View {
         .foregroundStyle(Tok.text)
         .frame(minWidth: 760, minHeight: 520)
         .background(Tok.ground)
+        .overlay(alignment: .top) {
+            if let grants = model.approvals {
+                SshApprovalsSheet(model: model, grants: grants)
+            }
+        }
         .onExitCommand {
+            guard model.approvals == nil else {
+                model.approvals = nil
+                return
+            }
             model.cancel()
             cancel()
         }
@@ -358,5 +367,4 @@ enum LarsalSettingsWaits {
     static let touchID = Later.touchID
     static let autoType = "Changing the shortcut comes with Auto-Type (E8)."
     static let opera = "Opera waits for a check of the folder it reads (V-INT01-1)."
-    static let approvals = "Program approvals come with E24-S3b."
 }

@@ -1,6 +1,6 @@
 //! E9-S2 and E24-S3a wiring: the session's SSH agent work (spec INT-06)
 //! through larsal-ffi's exports, on demo vaults made here, against Larsal's
-//! own agent on a /tmp socket with a throwaway `known_hosts`. Larsal is no
+//! own agent on a /tmp socket. Larsal is no
 //! other agent's client (LD-385): the one test that names another agent
 //! runs the session in a child process whose `SSH_AUTH_SOCK` is a decoy
 //! agent, and counts the decoy's connections. Never the user's own agent.
@@ -12,8 +12,9 @@ mod common;
 use common::{Decoy, Dir, K1, PASS, identities, read_msg, run, s, timed, tool, unrelated_blob};
 use larsal_crypto::kdf::Host;
 use larsal_crypto::secret::{SecretBytes, SecretString};
+use larsal_ffi::edit::EditText;
 use larsal_ffi::session::{Session, UnlockResult};
-use larsal_ffi::ssh::SshFailure;
+use larsal_ffi::ssh::{SshChoice, SshEvent, SshFailure, SshQuestionKind};
 use larsal_format::keys::Credentials;
 use larsal_format::limits::Limits;
 use larsal_format::{Saved, save};
@@ -156,14 +157,10 @@ fn vault_file_with(dir: &Dir, entries: Vec<Entry>, edit: impl FnOnce(&mut Vault)
 }
 
 /// A test session with the feature on: Larsal's own agent at
-/// `dir/Larsal/agent.sock` with a throwaway `known_hosts`.
+/// `dir/Larsal/agent.sock`.
 fn session(dir: &Dir, question_time: Duration) -> Arc<Session> {
     let session = Session::new();
-    session.set_ssh_options(
-        dir.join("Larsal/agent.sock"),
-        dir.join("known_hosts"),
-        question_time,
-    );
+    session.set_ssh_options(dir.join("Larsal/agent.sock"), question_time);
     session.set_ssh_agent(true);
     session
 }
@@ -442,11 +439,7 @@ fn int06_21_feature_off_opens_no_socket_and_loads_nothing() {
     let (k1e, _) = keys(&dir);
     let path = vault_file(&dir, vec![ssh_entry(1, E1, PASS, k1e, |_| {})]);
     let session = Session::new();
-    session.set_ssh_options(
-        dir.join("Larsal/agent.sock"),
-        dir.join("known_hosts"),
-        Duration::from_secs(60),
-    );
+    session.set_ssh_options(dir.join("Larsal/agent.sock"), Duration::from_secs(60));
     session.set_ssh_agent(false);
     let id = unlock(&session, &path);
     session.ssh_settled();
@@ -554,17 +547,19 @@ fn int06_34_the_window_answers_allow_once_signs_and_deny_refuses() {
     let (dir, session, _, key) = asking("a", Duration::from_secs(60));
     let reply = sign_later(&dir, &key);
     let q = question(&session);
-    assert_eq!(q.heading, format!("Allow a program to use “{E1}”?"));
-    assert_eq!(q.text, "A program wants to sign with this key.");
-    session.answer_ssh_question(q.id, true);
+    assert_eq!(q.heading, format!("Allow one use of {E1}?"));
+    assert_eq!(q.text, "Ask before each use is on.");
+    assert_eq!(q.kind, SshQuestionKind::Once);
+    assert!(!q.until_lock);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
     assert_eq!(reply.join().unwrap()[0], 14, "a signature");
     assert_eq!(session.ssh_question(), None, "the dialog closes");
     let reply = sign_later(&dir, &key);
     let q = question(&session);
-    session.answer_ssh_question(q.id, false);
+    session.answer_ssh_question(q.id, SshChoice::Deny, None);
     assert_eq!(reply.join().unwrap(), [5]);
     // A late or wrong answer is ignored.
-    session.answer_ssh_question(q.id, true);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
     assert_eq!(session.ssh_question(), None);
 }
 
@@ -601,7 +596,7 @@ fn int06_34_a_new_agent_asks_again_after_a_lock_ended_a_question() {
     session.ssh_settled();
     let reply = sign_later(&dir, &key);
     let q = question(&session);
-    session.answer_ssh_question(q.id, true);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
     assert_eq!(reply.join().unwrap()[0], 14, "a signature");
 }
 
@@ -615,7 +610,7 @@ fn int06_34_no_answer_within_the_question_time_is_deny() {
     assert_eq!(reply.join().unwrap(), [5]);
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     assert_eq!(session.ssh_question(), None);
-    session.answer_ssh_question(q.id, true);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
     assert_eq!(session.ssh_question(), None);
 }
 
@@ -741,8 +736,8 @@ fn protected_titles(tag: &str, own_flag: bool, edit_keys: impl FnOnce(&Dir)) {
     assert_eq!(own(&dir), [blob(&ask), blob(&file)]);
     let reply = sign_later(&dir, &blob(&ask));
     let q = question(&session);
-    assert_eq!(q.heading, format!("Allow a program to use “{name}”?"));
-    session.answer_ssh_question(q.id, false);
+    assert_eq!(q.heading, format!("Allow one use of {name}?"));
+    session.answer_ssh_question(q.id, SshChoice::Deny, None);
     assert_eq!(reply.join().unwrap(), [5]);
     session.lock(id).unwrap();
     session.ssh_settled();
@@ -869,10 +864,13 @@ fn e24_s07_ld385_child_runs_the_session_with_a_decoy_as_ssh_auth_sock() {
     assert_eq!(listed.lines().count(), 2, "{listed}");
     assert!(!listed.contains("unrelated@elsewhere"), "{listed}");
     let sock = dir.join("Larsal/agent.sock");
-    assert_eq!(common::call(&sock, &sign_request(&blob(&k2)))[0], 14);
+    let reply = sign_later(&dir, &blob(&k2));
+    let q = question(&session);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
+    assert_eq!(reply.join().unwrap()[0], 14);
     let reply = sign_later(&dir, &blob(&k1e));
     let q = question(&session);
-    session.answer_ssh_question(q.id, true);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
     assert_eq!(reply.join().unwrap()[0], 14);
     // An add (17) is refused; remove-all (19) empties Larsal's agent only.
     let add = [&[17u8][..], &s(b"ssh-ed25519")].concat();
@@ -898,4 +896,213 @@ fn e24_s07_ld385_child_runs_the_session_with_a_decoy_as_ssh_auth_sock() {
     session.lock_all();
     assert!(own(&dir).is_empty());
     session.stop_ssh_agent();
+}
+
+/// A git SSHSIG payload (PROTOCOL.sshsig) signed with `key`.
+fn git_request(key: &[u8], n: u8) -> Vec<u8> {
+    let mut data = b"SSHSIG".to_vec();
+    data.extend_from_slice(&s(b"git"));
+    data.extend_from_slice(&s(b""));
+    data.extend_from_slice(&s(b"sha512"));
+    data.extend_from_slice(&s(&[n; 64]));
+    [&[13u8][..], &s(key), &s(&data), &0u32.to_be_bytes()].concat()
+}
+
+fn git_later(dir: &Dir, key: &[u8], n: u8) -> thread::JoinHandle<Vec<u8>> {
+    let mut stream = UnixStream::connect(dir.join("Larsal/agent.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let body = git_request(key, n);
+    thread::spawn(move || call_on(&mut stream, &body))
+}
+
+/// E24-S11 (INT-06.E24.11): every Allow needs the vault password, checked
+/// in Rust through the unlock's key derivation: a wrong one and none are
+/// Deny and sign nothing, and a retry asks again; the right one signs that
+/// request only, and a second answer to the same question is ignored.
+#[test]
+fn e24_s11_an_allow_needs_the_vault_password_checked_in_rust() {
+    let _t = timed();
+    let (dir, session, _, key) = asking("a", Duration::from_secs(60));
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    assert!(!session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some("wrong".into())));
+    assert_eq!(reply.join().unwrap(), [5], "a wrong password signs nothing");
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    assert!(!session.answer_ssh_question(q.id, SshChoice::AllowOnce, None));
+    assert_eq!(reply.join().unwrap(), [5], "no password signs nothing");
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    assert!(session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into())));
+    assert!(
+        !session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into())),
+        "one answer per question"
+    );
+    assert_eq!(reply.join().unwrap()[0], 14);
+    // Allow Until Lock is not offered for a key that asks first: Deny.
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    assert!(!session.answer_ssh_question(q.id, SshChoice::AllowUntilLock, Some(VAULT_PASS.into())));
+    assert_eq!(reply.join().unwrap(), [5]);
+    assert!(session.ssh_grants().is_empty());
+    // The password as typed into the window's field, kept in Rust only for
+    // that question: the last value counts.
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    session.ssh_password_typed(q.id, "wrong".into());
+    session.ssh_password_typed(q.id, VAULT_PASS.into());
+    assert!(session.answer_ssh_question(q.id, SshChoice::AllowOnce, None));
+    assert_eq!(reply.join().unwrap()[0], 14);
+    let reply = sign_later(&dir, &key);
+    let q = question(&session);
+    session.ssh_password_typed(q.id + 1, VAULT_PASS.into());
+    assert!(
+        !session.answer_ssh_question(q.id, SshChoice::AllowOnce, None),
+        "another question's field"
+    );
+    assert_eq!(reply.join().unwrap(), [5]);
+}
+
+/// E24-S10 and E24-S16 through the session: Allow Until Lock for a git
+/// signature lists one grant with public metadata; the next request of
+/// this program signs without a question; Revoke ends it, and so do sleep,
+/// a user switch and quit (each one checked); the lock ends it too.
+#[test]
+fn e24_s10_s16_grants_are_listed_revoked_and_ended_by_events() {
+    let _t = timed();
+    let dir = Dir::new("a");
+    let (_, k2) = keys(&dir);
+    let path = vault_file(&dir, vec![ssh_entry(2, "File key", "", k2.clone(), |_| {})]);
+    let session = session(&dir, Duration::from_secs(60));
+    let id = unlock(&session, &path);
+    session.ssh_settled();
+    let key = blob(&k2);
+    let grant = |n: u8| {
+        let reply = git_later(&dir, &key, n);
+        let q = question(&session);
+        assert_eq!((q.kind, q.until_lock), (SshQuestionKind::Approval, true));
+        assert!(
+            q.digest
+                .as_deref()
+                .is_some_and(|d| d.starts_with("SHA-512 "))
+        );
+        assert!(session.answer_ssh_question(
+            q.id,
+            SshChoice::AllowUntilLock,
+            Some(VAULT_PASS.into())
+        ));
+        assert_eq!(reply.join().unwrap()[0], 14);
+    };
+    grant(1);
+    let grants = session.ssh_grants();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].purpose, "Git signing");
+    assert_eq!(grants[0].duration, "Until lock");
+    assert!(grants[0].fingerprint.starts_with("SHA256:"));
+    let seen = format!("{grants:?}");
+    assert!(!seen.contains("BEGIN"), "{seen}");
+    // Under the grant: no question.
+    assert_eq!(git_later(&dir, &key, 2).join().unwrap()[0], 14);
+    assert_eq!(session.ssh_question(), None);
+    assert!(session.revoke_ssh_grant(grants[0].id));
+    assert!(session.ssh_grants().is_empty(), "revoked");
+    for event in [SshEvent::Sleep, SshEvent::UserSwitch, SshEvent::Quit] {
+        grant(3);
+        assert_eq!(session.ssh_grants().len(), 1);
+        session.ssh_event(event);
+        assert!(session.ssh_grants().is_empty(), "{event:?} ends it");
+    }
+    grant(4);
+    session.lock(id).unwrap();
+    assert!(session.ssh_grants().is_empty(), "the lock ends it");
+}
+
+/// E24-S16 (INT-06.E24.16, lead ruling (G)) through the session: Revoke All
+/// while a question shows takes it off the screen with no answer (the
+/// window's next read finds none, and the request gets Deny), and an Allow
+/// with the right password that comes after it signs nothing.
+#[test]
+fn e24_s16_revoke_all_closes_the_shown_question_and_its_late_allow_signs_nothing() {
+    let _t = timed();
+    let dir = Dir::new("a");
+    let (_, k2) = keys(&dir);
+    let path = vault_file(&dir, vec![ssh_entry(2, "File key", "", k2.clone(), |_| {})]);
+    let session = session(&dir, Duration::from_secs(60));
+    unlock(&session, &path);
+    session.ssh_settled();
+    let reply = git_later(&dir, &blob(&k2), 1);
+    let q = question(&session);
+    session.revoke_all_ssh_grants();
+    let t0 = Instant::now();
+    while session.ssh_question().is_some() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "still on the screen"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reply.join().unwrap(), [5], "Deny");
+    assert!(
+        !session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into())),
+        "a late Allow is ignored"
+    );
+    assert!(session.ssh_grants().is_empty());
+}
+
+/// E24-S16 (INT-06.E24.16) through the session: an edit of an approved
+/// key's entry makes its loaded revision unusable at once: the next request
+/// signs nothing and asks nothing, the key leaves Larsal's agent, its grant
+/// ends, and the other entry's key stays. Once the vault locked and unlocked
+/// again, the loaded revision is asked anew.
+#[test]
+fn e24_s16_an_edit_of_the_entry_ends_its_revision_and_grant() {
+    let _t = timed();
+    let dir = Dir::new("a");
+    let (k1e, k2) = keys(&dir);
+    let path = vault_file(
+        &dir,
+        vec![
+            ssh_entry(1, E1, PASS, k1e.clone(), |s| s.confirm = true),
+            ssh_entry(2, "File key", "", k2.clone(), |_| {}),
+        ],
+    );
+    let session = session(&dir, Duration::from_secs(60));
+    let id = unlock(&session, &path);
+    session.ssh_settled();
+    let key = blob(&k2);
+    let reply = git_later(&dir, &key, 1);
+    let q = question(&session);
+    assert!(session.answer_ssh_question(q.id, SshChoice::AllowUntilLock, Some(VAULT_PASS.into())));
+    assert_eq!(reply.join().unwrap()[0], 14);
+    assert_eq!(session.ssh_grants().len(), 1);
+    session.begin_edit(id, "02".repeat(16)).unwrap();
+    session
+        .set_text(id, EditText::Title, "File key (renamed)".into())
+        .unwrap();
+    session.commit_edit(id).unwrap();
+    assert_eq!(
+        own(&dir),
+        [blob(&k1e)],
+        "the edited key left; the other stays"
+    );
+    assert_eq!(
+        git_later(&dir, &key, 2).join().unwrap(),
+        [5],
+        "the old revision signs nothing"
+    );
+    assert_eq!(session.ssh_question(), None, "and asks nothing");
+    assert!(session.ssh_grants().is_empty(), "its grant ended");
+    session.lock(id).unwrap();
+    assert_eq!(
+        session.unlock(id, Some(VAULT_PASS.into()), None),
+        Ok(UnlockResult::Unlocked)
+    );
+    session.ssh_settled();
+    let reply = git_later(&dir, &key, 3);
+    let q = question(&session);
+    assert_eq!(q.kind, SshQuestionKind::Approval, "asked anew");
+    assert!(!session.answer_ssh_question(q.id, SshChoice::Deny, None));
+    assert_eq!(reply.join().unwrap(), [5]);
 }

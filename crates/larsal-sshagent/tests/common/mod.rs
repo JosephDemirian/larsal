@@ -305,6 +305,13 @@ pub fn k1_unlocked() -> AgentKey {
         .unwrap()
 }
 
+/// How long a test waits for one reply: twice the product's question
+/// time (`QUESTION_TIME`, 60 s), so the answer Larsal gives when a
+/// question's time runs out always comes first. The 20 s before ran out
+/// once on a busy Mac while a second run of the whole program was going
+/// (E24-S3b round 2, ruling (H)).
+pub const REPLY_WAIT: Duration = Duration::from_secs(120);
+
 pub fn read_msg(stream: &mut UnixStream) -> Vec<u8> {
     let mut len = [0; 4];
     stream.read_exact(&mut len).unwrap();
@@ -316,7 +323,7 @@ pub fn read_msg(stream: &mut UnixStream) -> Vec<u8> {
 /// One request on a new connection to `sock`; the reply body.
 pub fn call(sock: &Path, body: &[u8]) -> Vec<u8> {
     let mut c = UnixStream::connect(sock).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.set_read_timeout(Some(REPLY_WAIT)).unwrap();
     c.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
     c.write_all(body).unwrap();
     read_msg(&mut c)

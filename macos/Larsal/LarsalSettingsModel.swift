@@ -32,6 +32,8 @@ final class LarsalSettingsModel {
     private(set) var sshInfo: SshAgentInfo
     /// MI06-32: the setup line was copied.
     private(set) var sshCopied = false
+    /// The program approvals sheet's rows while it shows (E24-S3b).
+    var approvals: [SshGrant]?
     /// Accessibility access for Auto-Type (INT-05.35): checked again when
     /// the Auto-Type page shows and when Larsal becomes active.
     var accessibility: Bool
@@ -352,4 +354,23 @@ final class LarsalSettingsModel {
 @MainActor
 enum LarsalBrowsers {
     static var shared: Browsers?
+}
+
+// Program approvals (E24-S3b, frame `ssh-revocation`).
+extension LarsalSettingsModel {
+    /// Review Program Approvals…: the approvals in Rust's memory while the
+    /// sheet shows, public data only.
+    func reviewApprovals() { approvals = session.sshGrants() }
+
+    /// Revoke: that approval ends, a request waiting under it too.
+    func revokeApproval(_ id: UInt64) {
+        _ = session.revokeSshGrant(id: id)
+        approvals = session.sshGrants()
+    }
+
+    /// Revoke All: every approval ends, and the open question closes.
+    func revokeAllApprovals() {
+        session.revokeAllSshGrants()
+        approvals = session.sshGrants()
+    }
 }

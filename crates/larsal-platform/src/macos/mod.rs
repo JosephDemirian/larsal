@@ -23,7 +23,10 @@ mod terminal;
 pub(crate) mod trust;
 
 #[cfg(feature = "code-sign")]
-pub use codesign::peer_meets;
+pub use codesign::{
+    Instance, PeerIdentity, Touch, Waiting, peer_hung_up, peer_identity, peer_meets, peer_waiting,
+    touch,
+};
 pub use folder::{
     NodeInfo, NodeType, case_sensitive, create_in, dataless, free_bytes, has_acl,
     ignores_ownership, info_in, info_of, is_file_in, keep_file_info, make_dir_in, names_in,

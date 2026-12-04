@@ -15,11 +15,16 @@ license-file.workspace = true
 larsal-core = { workspace = true }
 larsal-crypto = { workspace = true }
 larsal-model = { workspace = true }
-larsal-platform = { workspace = true }
+larsal-platform = { workspace = true, features = ["code-sign"] }
 quick-xml = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# E24-S3b ruling (10), Checker 2 of E24-S3a: C2-F1's probe allocator
+# (tests/agent_wipe.rs) and C2-F2's seam that breaks the OS random source
+# (tests/random_down.rs). Test builds only.
+larsal-crypto = { workspace = true, features = ["test-random"] }
+larsal-platform = { workspace = true, features = ["test-memory"] }
 
 [lints]
 workspace = true
