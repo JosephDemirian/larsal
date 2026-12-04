@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larsal icon · round 1</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font: 14px/1.4 var(--font-sans, -apple-system, system-ui, sans-serif); color: var(--foreground, #131416); }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.card { background: var(--card, #fff); border: 1px solid var(--border, #e2e5e6); border-radius: var(--radius, 12px); padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.hero { display: grid; place-items: center; padding: 2px 0 6px; }
+.hero svg { width: 100%; max-width: 176px; height: auto; filter: drop-shadow(0 8px 14px rgba(0, 0, 0, .22)); }
+.card b { font-size: 15px; font-weight: 600; }
+.say { font-size: 13px; }
+.why { font-size: 12px; color: var(--muted-foreground, #5d6062); }
+.sizes { display: flex; align-items: flex-end; gap: 10px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border, #e2e5e6); }
+.sizes small { white-space: nowrap; font-size: 11px; color: var(--muted-foreground, #5d6062); margin-left: auto; align-self: center; }
+h3 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; }
+.wall { border-radius: var(--radius, 12px); padding: 16px; display: grid; place-items: center; }
+.wall.l { background: linear-gradient(135deg, #8fb8e6, #c3b0ea 60%, #f3c7d6); }
+.wall.d { background: linear-gradient(135deg, #10172e, #2a1d4d 60%, #3b1f3a); margin-top: 8px; }
+.dock { display: flex; align-items: flex-end; gap: 10px; padding: 8px 12px; border-radius: 18px; background: rgba(255, 255, 255, .38); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .5); }
+.wall.d .dock { background: rgba(255, 255, 255, .12); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16); }
+.dock svg { width: 48px; height: 48px; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .25)); }
+.dock i { width: 1px; height: 40px; background: rgba(0, 0, 0, .2); margin: 0 2px; align-self: center; }
+.wall.d .dock i { background: rgba(255, 255, 255, .25); }
+.legend { font-size: 12px; color: var(--muted-foreground, #5d6062); margin-top: 8px; }
+@media (max-width: 560px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<svg id="lib" width="0" height="0" style="position:absolute" aria-hidden="true"></svg>
+<div class="grid" id="grid"></div>
+<h3>In the Dock, beside the usual password-app look</h3>
+<div class="wall l"><div class="dock" id="dock1"></div></div>
+<div class="wall d"><div class="dock" id="dock2"></div></div>
+<p class="legend">Left of the line: the category look (padlock, keyhole, plain blue or teal). Right: concepts A to F.</p>
+<script>
+// Every concept is drawn on the 1024 macOS icon canvas: tile 824 at 100, corner 186.
+const lg = (id, x1, y1, x2, y2, stops, user) => `<linearGradient id="${id}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"${user ? ' gradientUnits="userSpaceOnUse"' : ''}>${stops.map(([o, c, a]) => `<stop offset="${o}" stop-color="${c}"${a !== undefined ? ` stop-opacity="${a}"` : ''}/>`).join('')}</linearGradient>`;
+const tile = (g) => `<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#${g})"/>`;
+const gloss = (d) => `<path d="${d}" fill="url(#hl)"/><path d="${d}" fill="url(#shade)"/>`;
+const eye = (x, y, rx, ry, dx, dy, pr) => `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="#fff"/><circle cx="${x + dx}" cy="${y + dy}" r="${pr}" fill="#15112a"/><circle cx="${x + dx - pr * .35}" cy="${y + dy - pr * .42}" r="${pr * .34}" fill="#fff"/>`;
+const shadow = (cx, cy, rx, ry, o = .28) => `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="#000" opacity="${o}" filter="url(#soft)"/>`;
+const ln = (d, c, w, extra = '') => `<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" ${extra}/>`;
+
+const defs = `<defs>
+<clipPath id="tileclip"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+<radialGradient id="hl" cx=".32" cy=".18" r=".58"><stop offset="0" stop-color="#fff" stop-opacity=".5"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+${lg('shade', 0, 0, 0, 1, [[.5, '#1a0840', 0], [1, '#1a0840', .24]])}
+<filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="18"/></filter>
+${lg('gold', 0, 0, 0, 1, [[0, '#fff3a6'], [.5, '#ffc62e'], [1, '#e8920c']])}
+${lg('a-tile', 0, 0, 0, 1, [[0, '#fffdf5'], [1, '#ffe2ad']])}
+${lg('a-body', 250, 260, 820, 960, [[0, '#72f7e4'], [.5, '#22b6ff'], [1, '#4c5cff']], 1)}
+${lg('b-tile', 0, 0, 0, 1, [[0, '#147486'], [1, '#062a34']])}
+${lg('b-body', 320, 250, 760, 900, [[0, '#ffe24d'], [.55, '#ffa01f'], [1, '#ff5a1a']], 1)}
+${lg('lens', 0, 0, 0, 1, [[0, '#2c2c30'], [1, '#050506']])}
+${lg('c-tile', 0, 0, 0, 1, [[0, '#f7f3ff'], [1, '#d8cdff']])}
+${lg('c-body', 240, 240, 820, 960, [[0, '#b45bff'], [.5, '#706bff'], [1, '#2fd4ff']], 1)}
+${lg('c-arm', 240, 500, 820, 820, [[0, '#8f4dff'], [1, '#3a8dff']], 1)}
+${lg('paw', 0, 0, 0, 1, [[0, '#ffffff'], [1, '#e2d9ff']])}
+${lg('d-tile', 0, 0, 0, 1, [[0, '#62eef0'], [1, '#1d98e4']])}
+${lg('d-body', 260, 250, 880, 860, [[0, '#ffe24a'], [.55, '#ff9e22'], [1, '#ff6514']], 1)}
+${lg('e-tile', 0, 0, 0, 1, [[0, '#45dcf2'], [1, '#2163ff']])}
+${lg('e-hat', 480, 640, 800, 200, [[0, '#ff2f56'], [1, '#ff9a1f']], 1)}
+${lg('e-beard', 0, 0, 0, 1, [[0, '#ffffff'], [1, '#cddff0']])}
+<radialGradient id="e-nose" cx=".38" cy=".32" r=".75"><stop offset="0" stop-color="#ffe0c8"/><stop offset=".55" stop-color="#ff9e80"/><stop offset="1" stop-color="#ec6a55"/></radialGradient>
+${lg('f-tile', 0, 0, 0, 1, [[0, '#1d3270'], [1, '#091230']])}
+${lg('f-body', 300, 300, 760, 900, [[0, '#6cf7cf'], [.5, '#25c2f2'], [1, '#2f78ff']], 1)}
+${lg('f-wing', 0, 0, 1, 1, [[0, '#a874ff'], [1, '#5a3fe0']])}
+${lg('u-blue', 0, 0, 0, 1, [[0, '#4a8fe6'], [1, '#2152b0']])}
+${lg('u-teal', 0, 0, 0, 1, [[0, '#3a98a8'], [1, '#1d5d6c']])}
+</defs>`;
+
+const A_BLOB = 'M214 600C205 400 360 250 552 248C752 246 884 392 884 590C884 770 800 905 650 990L290 990C236 880 218 740 214 600Z';
+const A_ZIP = 'M418 676C500 700 616 692 716 646';
+const B_BLOB = 'M236 610C222 410 380 236 590 244C780 252 892 410 872 600C852 780 718 896 530 892C350 888 248 780 236 610Z';
+const C_BLOB = 'M196 620C186 400 350 236 548 234C750 232 870 390 858 600C848 780 790 930 620 990L320 990C238 900 202 770 196 620Z';
+const D_BLOB = 'M230 540C226 352 372 250 520 250C676 250 784 344 798 470C892 488 948 590 912 690C878 790 772 846 610 852C420 860 236 760 230 540Z';
+const E_HAT = 'M200 616C206 420 330 256 530 214C690 182 840 196 944 320C866 290 790 310 770 380C756 450 794 540 826 616C640 664 390 664 200 616Z';
+const E_BEARD = 'M236 590C214 760 330 930 520 968C720 1004 850 830 812 590Z';
+const F_BLOB = 'M250 650C236 452 380 300 560 300C744 300 846 452 832 640C820 800 700 896 540 896C372 896 262 800 250 650Z';
+const C_ARMS = 'M268 860C270 720 300 620 360 560M812 840C808 712 772 610 712 548';
+// a mitten with three finger bumps, centred on 0,0
+const PAW = 'M-112 34C-124-24-104-70-74-76C-66-102-34-108-22-86C-10-112 26-112 34-86C48-106 80-100 86-72C116-58 124-12 112 34C98 84-98 84-112 34Z';
+const coil = 'M842 556' + 'c30 6 30 34 4 36c-24 2-24-22-2-20'.repeat(6) + 'l6 160';
+
+const ICONS = {
+  A: tile('a-tile') + `<g clip-path="url(#tileclip)"><path d="${A_BLOB}" fill="url(#a-body)"/>${gloss(A_BLOB)}
+    ${eye(462, 500, 62, 74, -22, 6, 34)}${eye(642, 486, 58, 70, -22, 6, 32)}
+    ${ln(A_ZIP, '#8b5a06', 46)}<path d="${A_ZIP}" fill="none" stroke="#ffd552" stroke-width="34" stroke-dasharray="12 11"/>${ln(A_ZIP, '#8b5a06', 5)}
+    <g transform="translate(716 646)"><rect x="-17" y="10" width="34" height="108" rx="17" fill="url(#gold)" stroke="#8b5a06" stroke-width="6"/><rect x="-6" y="74" width="12" height="32" rx="6" fill="#8b5a06"/>
+    <rect x="-36" y="-30" width="72" height="58" rx="17" fill="url(#gold)" stroke="#8b5a06" stroke-width="6" transform="rotate(-24)"/></g></g>`,
+  B: tile('b-tile') + `<g clip-path="url(#tileclip)">${shadow(560, 900, 290, 40, .45)}<path d="${B_BLOB}" fill="url(#b-body)"/>${gloss(B_BLOB)}
+    <g transform="rotate(-7 560 480)"><rect x="296" y="410" width="534" height="38" rx="19" fill="#0c0c0e"/>
+    <path d="M312 430L530 430C534 502 500 556 428 556C354 556 314 502 312 430Z" fill="url(#lens)"/><path d="M578 430L812 430C812 502 772 556 698 556C622 556 582 502 578 430Z" fill="url(#lens)"/>
+    <path d="M346 452L398 452L350 526L334 494Z" fill="#fff" opacity=".34"/><path d="M616 452L664 452L618 518L604 488Z" fill="#fff" opacity=".34"/></g>
+    ${ln(coil, '#0c0c0e', 9)}<circle cx="842" cy="542" r="22" fill="#0c0c0e"/><circle cx="836" cy="535" r="6" fill="#fff" opacity=".5"/>
+    ${ln('M520 704C566 730 626 724 664 692', '#7a2604', 22)}</g>`,
+  C: tile('c-tile') + `<g clip-path="url(#tileclip)"><path d="${C_BLOB}" fill="url(#c-body)"/>${gloss(C_BLOB)}
+    <ellipse cx="352" cy="620" rx="46" ry="24" fill="#ff6ec7" opacity=".55"/><ellipse cx="728" cy="606" rx="44" ry="22" fill="#ff6ec7" opacity=".55"/>
+    <path d="M496 656Q540 716 588 648Z" fill="#2a1260"/>
+    ${ln(C_ARMS, '#3a1a8a', 84, 'stroke-opacity=".28"')}${ln(C_ARMS, 'url(#c-arm)', 70)}
+    <path d="${PAW}" fill="url(#paw)" transform="translate(414 486) rotate(-14)"/><path d="${PAW}" fill="url(#paw)" transform="translate(664 472) rotate(12) scale(-1 1)"/></g>`,
+  D: tile('d-tile') + `<g clip-path="url(#tileclip)">${shadow(580, 870, 300, 36)}
+    <ellipse cx="360" cy="300" rx="64" ry="68" fill="#ff9424"/><ellipse cx="362" cy="308" rx="34" ry="40" fill="#ff7d9e"/>
+    <ellipse cx="640" cy="278" rx="60" ry="64" fill="#ff9a26"/><ellipse cx="640" cy="286" rx="32" ry="38" fill="#ff7d9e"/>
+    <path d="${D_BLOB}" fill="url(#d-body)"/><ellipse cx="470" cy="702" rx="150" ry="110" fill="#fff3cc" opacity=".6"/>${gloss(D_BLOB)}
+    <ellipse cx="814" cy="662" rx="92" ry="72" fill="#ff4f6e" opacity=".26"/><ellipse cx="800" cy="566" rx="54" ry="22" fill="#fff" opacity=".6" transform="rotate(-18 800 566)"/>
+    ${ln('M716 512q-12 32 4 60', '#c4500a', 9, 'opacity=".5"')}
+    ${eye(404, 470, 52, 60, -18, 4, 30)}${eye(566, 456, 50, 58, -18, 4, 28)}
+    <ellipse cx="488" cy="548" rx="18" ry="12" fill="#e2456a"/>${ln('M466 578q22 18 44 0', '#8a3608', 9)}</g>`,
+  E: tile('e-tile') + `<g clip-path="url(#tileclip)"><path d="${E_BEARD}" fill="url(#e-beard)"/>
+    ${ln('M420 760C430 820 460 870 500 900M650 770C650 830 630 872 598 902', '#b5cbe2', 11)}
+    ${shadow(512, 660, 300, 30, .25)}<path d="${E_HAT}" fill="url(#e-hat)"/>${gloss(E_HAT)}
+    <path d="M200 616C390 664 640 664 826 616L818 566C636 612 394 612 206 568Z" fill="#ffc43a"/>
+    ${ln('M272 520C292 400 364 318 456 278', '#fff', 26, 'opacity=".35"')}
+    <circle cx="566" cy="652" r="94" fill="url(#e-nose)"/><circle cx="536" cy="618" r="22" fill="#fff" opacity=".65"/></g>`,
+  F: tile('f-tile') + `<g clip-path="url(#tileclip)">
+    <path d="M770 480C836 392 920 370 990 386C948 424 958 470 996 500C934 500 904 540 922 590C862 562 806 562 786 600Z" fill="url(#f-wing)"/>
+    <path d="M402 344C380 282 382 222 420 176C442 240 470 290 484 322Z" fill="url(#gold)"/><path d="M612 318C642 262 690 222 742 210C712 262 692 302 682 342Z" fill="url(#gold)"/>
+    <path d="M690 324L744 288L746 352ZM762 384L826 364L804 426ZM806 456L872 452L832 506Z" fill="#ffb02e"/>
+    ${shadow(545, 905, 270, 34, .5)}<path d="${F_BLOB}" fill="url(#f-body)"/><ellipse cx="540" cy="732" rx="190" ry="140" fill="#d8fff4" opacity=".5"/>
+    ${eye(462, 486, 58, 68, 22, 8, 32)}${eye(632, 474, 56, 66, 22, 8, 30)}
+    <path d="M398 478L528 462L528 400L398 400Z" fill="url(#f-body)"/><path d="M570 464L694 452L694 394L570 394Z" fill="url(#f-body)"/>
+    ${gloss(F_BLOB)}${ln('M398 478L528 462M570 464L694 452', '#0f3d66', 10)}
+    <ellipse cx="532" cy="590" rx="9" ry="7" fill="#0f4466" opacity=".55"/><ellipse cx="572" cy="588" rx="9" ry="7" fill="#0f4466" opacity=".55"/>
+    ${ln('M498 636Q548 664 602 632', '#0f3a5a', 12)}<path d="M566 650L578 684L590 646Z" fill="#fff"/>
+    <g transform="rotate(-20 470 750)" stroke="#a8670a" stroke-width="6"><rect x="516" y="732" width="240" height="36" rx="18" fill="url(#gold)"/>
+    <rect x="682" y="756" width="26" height="50" rx="8" fill="url(#gold)"/><rect x="722" y="756" width="26" height="36" rx="8" fill="url(#gold)"/>
+    <circle cx="470" cy="750" r="66" fill="url(#gold)"/><circle cx="470" cy="750" r="26" fill="#0d3a6a"/></g>
+    <ellipse cx="555" cy="719" rx="46" ry="30" fill="url(#f-body)" stroke="#0a3060" stroke-opacity=".35" stroke-width="6" transform="rotate(-20 555 719)"/>
+    <ellipse cx="630" cy="692" rx="44" ry="28" fill="url(#f-body)" stroke="#0a3060" stroke-opacity=".35" stroke-width="6" transform="rotate(-20 630 692)"/></g>`,
+  U1: tile('u-blue') + `${ln('M392 480V404C392 334 446 286 512 286C578 286 632 334 632 404V480', '#fff', 56)}<rect x="336" y="460" width="352" height="290" rx="44" fill="#fff"/><circle cx="512" cy="580" r="34" fill="#2152b0"/><rect x="498" y="590" width="28" height="80" rx="14" fill="#2152b0"/>`,
+  U2: tile('u-teal') + `<circle cx="512" cy="430" r="110" fill="#fff"/><path d="M450 480L574 480L620 740L404 740Z" fill="#fff"/>`,
+};
+
+const CONCEPTS = [
+  ['A', 'Lips Sealed', '“The blob with the zipped mouth.”', 'Your secrets stay zipped. Gold zipper, side glance.'],
+  ['B', 'The Bodyguard', '“The blob in shades.”', 'A tough guard who is clearly a softie. Earpiece and all.'],
+  ['C', 'No Peeking', '“Hands over its eyes.”', 'Zero knowledge as a joke: even Larsal does not look.'],
+  ['D', 'Stuffed Cheek', '“Hamster hoarding secrets.”', 'One cheek packed full, guilty side-eye. Lopsided by nature.'],
+  ['E', 'The Tomte', '“The gnome with no eyes.”', 'The Nordic house guardian, hat pulled over its eyes.'],
+  ['F', 'Tiny Dragon', '“A dragon hugging a key.”', 'Guards the treasure. Half-lidded, suspicious side-eye.'],
+];
+
+document.getElementById('lib').innerHTML = defs + Object.entries(ICONS).map(([k, v]) => `<symbol id="i${k}" viewBox="0 0 1024 1024">${v}</symbol>`).join('');
+const use = (k, s) => `<svg viewBox="0 0 1024 1024"${s ? ` width="${s}" height="${s}"` : ''} role="img" aria-label="Concept ${k}"><use href="#i${k}"/></svg>`;
+document.getElementById('grid').innerHTML = CONCEPTS.map(([k, name, say, why]) => `<div class="card"><div class="hero">${use(k)}</div>
+  <b>${k} · ${name}</b><span class="say">${say}</span><span class="why">${why}</span>
+  <div class="sizes">${use(k, 64)}${use(k, 32)}${use(k, 16)}<small>64 · 32 · 16</small></div></div>`).join('');
+const dock = '<svg viewBox="0 0 1024 1024"><use href="#iU1"/></svg><svg viewBox="0 0 1024 1024"><use href="#iU2"/></svg><i></i>' + CONCEPTS.map(([k]) => `<svg viewBox="0 0 1024 1024"><use href="#i${k}"/></svg>`).join('');
+document.getElementById('dock1').innerHTML = dock;
+document.getElementById('dock2').innerHTML = dock;
+</script>
+</body>
+</html>
