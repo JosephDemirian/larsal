@@ -4,6 +4,7 @@
 |---|---|---|---|
 | 1 | 2026-12-04 | round-1/concepts.html | Rejected ("nowhere near it"). Six mascots built on a prop or joke. |
 | 2 | 2026-12-04 | round-2/concepts.html | Stopped: the owner asked to settle the idea first, no faces. |
+| 3 | 2026-12-04 | round-3/silhouettes.html | Shown: four shell shapes in black and white (clam, spiral, lifted lid, abalone). |
 
 Round 2 rule: one soft shape, two dot eyes (a smile at most), no props, no padlock, shield, keyhole or key.
 Bright and glossy: colour pools inside the shape, a soft inner rim, a crisp outer edge. Checked at 64, 32 and 16 px and in a Dock strip.

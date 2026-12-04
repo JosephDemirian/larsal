@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larsal icon · shell silhouettes</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font: 14px/1.4 var(--font-sans, -apple-system, system-ui, sans-serif); color: var(--foreground, #131416); }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.card { background: var(--card, #fff); border: 1px solid var(--border, #e2e5e6); border-radius: var(--radius, 12px); padding: 16px; display: flex; flex-direction: column; gap: 6px; }
+.hero { display: grid; place-items: center; padding: 2px 0 8px; }
+.hero svg { width: 100%; max-width: 200px; height: auto; }
+svg { --ink: #111; --paper: #fff; }
+svg.inv { --ink: #fff; --paper: #111; }
+.card b { font-size: 15px; font-weight: 600; }
+.why { font-size: 13px; color: var(--muted-foreground, #5d6062); }
+.sizes { display: flex; align-items: flex-end; gap: 10px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border, #e2e5e6); }
+.sizes small { white-space: nowrap; font-size: 11px; color: var(--muted-foreground, #5d6062); margin-left: auto; align-self: center; }
+.legend { font-size: 12px; color: var(--muted-foreground, #5d6062); margin-top: 12px; }
+@media (max-width: 560px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<svg id="lib" width="0" height="0" style="position:absolute" aria-hidden="true"></svg>
+<div class="grid" id="grid"></div>
+<p class="legend">The idea: only you can open it. Shapes first, in black and white; colour and depth come after you pick one.</p>
+<script>
+// 1024 macOS icon canvas, tile 824 at 100, corner 186. Ink and paper are CSS variables so one drawing serves both versions.
+const INK = 'var(--ink)', PAPER = 'var(--paper)';
+const tile = '<rect x="100" y="100" width="824" height="824" rx="186" fill="var(--paper)" stroke="var(--ink)" stroke-opacity=".14" stroke-width="6"/>';
+const fill = (d, extra = '') => `<path d="${d}" fill="${INK}" ${extra}/>`;
+const cut = (d, w = 16) => `<path d="${d}" fill="none" stroke="${PAPER}" stroke-width="${w}" stroke-linecap="round"/>`;
+const pearl = (x, y, r, ring = 18) => `<circle cx="${x}" cy="${y}" r="${r}" fill="${INK}" stroke="${PAPER}" stroke-width="${ring}"/>`;
+
+// Logarithmic spiral, fitted into the tile, with the pearl at the heart of the coil.
+function spiral() {
+  const pt = (t) => { const r = 36 * Math.exp(0.18 * t); return [r * Math.cos(t), -r * Math.sin(t)]; };
+  const run = (a, b) => { const p = []; for (let t = a; t <= b + 1e-9; t += (b - a) / 160) p.push(pt(t)); return p; };
+  const outer = run(2 * Math.PI, 4 * Math.PI), inner = run(0.9 * Math.PI, 2 * Math.PI);
+  const xs = outer.map((p) => p[0]), ys = outer.map((p) => p[1]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const s = 620 / Math.max(x1 - x0, y1 - y0), tx = 512 - s * (x0 + x1) / 2, ty = 512 - s * (y0 + y1) / 2;
+  const d = (p, close) => 'M' + p.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join('L') + (close ? 'Z' : '');
+    return `<g transform="translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(3)})">${fill(d(outer, true))}
+    <path d="${d(inner)}" fill="none" stroke="${PAPER}" stroke-width="${(18 / s).toFixed(1)}" stroke-linecap="round"/>
+    <circle cx="0" cy="0" r="${(50 / s).toFixed(1)}" fill="${INK}" stroke="${PAPER}" stroke-width="${(16 / s).toFixed(1)}"/></g>`;
+}
+// Small spiral line for the abalone's whorl.
+const coil = (cx, cy) => { const p = []; for (let t = 0; t <= 3 * Math.PI; t += 0.1) { const r = 6 * Math.exp(0.25 * t); p.push(`${(cx + r * Math.cos(t)).toFixed(1)} ${(cy + r * Math.sin(t)).toFixed(1)}`); } return 'M' + p.join('L'); };
+const el = (cx, cy, rx, ry, c = INK, r = 0) => `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${c}" transform="rotate(${r} ${cx} ${cy})"/>`;
+
+const DOME = 'M212 604C212 404 352 276 512 276C672 276 812 404 812 604Z';
+const BOWL = 'M232 618C262 736 380 800 512 800C644 800 762 736 792 618Z';
+const ICONS = {
+  A: tile + fill('M512 250C560 250 600 280 640 320C740 400 830 500 830 600C830 720 690 790 512 790C334 790 194 720 194 600C194 500 284 400 384 320C424 280 464 250 512 250Z')
+    + cut('M262 560C340 680 684 680 762 560M330 470C400 562 624 562 694 470M402 384C452 444 572 444 622 384', 14) + pearl(612, 784, 50),
+  B: tile + spiral(),
+  C: tile + fill(BOWL) + `<g transform="rotate(-16 220 600)">${fill(DOME)}${cut('M304 604C304 460 400 368 512 368C624 368 720 460 720 604')}</g>` + pearl(584, 552, 56),
+  D: tile + fill('M226 580C206 410 350 280 530 272C716 264 836 372 826 532C816 694 684 798 500 798C344 798 240 712 226 580Z')
+    + cut(coil(330, 650), 14) + [[384, 400], [462, 368], [546, 354], [630, 360], [712, 386]].map(([x, y]) => el(x, y, 26, 26, PAPER)).join(''),
+};
+
+const CONCEPTS = [
+  ['A', 'Clam', 'Shut tight. The pearl just shows at the lip.'],
+  ['B', 'Spiral', 'Your secret sits at the heart of the coil.'],
+  ['C', 'Lifted Lid', 'Opens a crack, only for you.'],
+  ['D', 'Abalone', 'Its row of holes looks like a hidden password.'],
+];
+
+document.getElementById('lib').innerHTML = Object.entries(ICONS).map(([k, v]) => `<symbol id="i${k}" viewBox="0 0 1024 1024">${v}</symbol>`).join('');
+const use = (k, s, inv) => `<svg viewBox="0 0 1024 1024"${s ? ` width="${s}" height="${s}"` : ''}${inv ? ' class="inv"' : ''} role="img" aria-label="Shape ${k}"><use href="#i${k}"/></svg>`;
+document.getElementById('grid').innerHTML = CONCEPTS.map(([k, name, why]) => `<div class="card"><div class="hero">${use(k)}</div>
+  <b>${k} · ${name}</b><span class="why">${why}</span>
+  <div class="sizes">${use(k, 64, 1)}${use(k, 32)}${use(k, 16)}${use(k, 16, 1)}<small>64 · 32 · 16</small></div></div>`).join('');
+</script>
+</body>
+</html>
