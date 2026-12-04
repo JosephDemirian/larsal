@@ -661,9 +661,11 @@
   "profile": "harness-runtime-base.sb"
  },
  "workspace:larsal-sshagent/agent": {
-  "classes": [
-   "ssh_agent"
-  ],
+  "classes": [],
+  "profile": "harness-runtime-target-tmp.sb"
+ },
+ "workspace:larsal-sshagent/agent_wipe": {
+  "classes": [],
   "profile": "harness-runtime-target-tmp.sb"
  },
  "workspace:larsal-sshagent/larsal_sshagent": {
@@ -677,6 +679,10 @@
    "ssh_own"
   ],
   "profile": "harness-runtime-target-tmp-sshd.sb"
+ },
+ "workspace:larsal-sshagent/random_down": {
+  "classes": [],
+  "profile": "harness-runtime-target-tmp.sb"
  },
  "workspace:larsal-sync/account_wipe": {
   "classes": [],
