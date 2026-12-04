@@ -128,7 +128,7 @@ APP-09.23 **Finder, Dock and the `open` command.** A file opened from Finder (do
 
 APP-09.24 **Declared file types.** Larsal's bundle declares two document types (D-APP09-6): (a) `.larsalvault`: role Editor, handler rank Owner, Larsal's own exported type `app.larsal.desktop.vault` conforming to `public.data`, with Larsal's vault document icon; (b) the reference's vault extension (stored encoded (name rule): `6B 64 62 78`): role Editor, handler rank Alternate (offered in Open With, never taking over the default), through an imported type with Larsal's own id `app.larsal.desktop.vault-compat`. Key files and every other kind are not declared. Reference: one document type only, its own vault extension, role Editor, its app icon as the document icon, an OS type code equal to the extension, no type id; key files not declared.
 
-APP-09.25 **No URL schemes.** Larsal declares no URL scheme and ignores URL-open events. Reference: none. The browser talks to Larsal through native messaging (INT-01), never through URLs.
+APP-09.25 **One URL scheme, release builds only.** A release build of Larsal declares one URL scheme, `app.larsal.desktop` (D-INT11-1 (a), LD-557). Its only URL, `app.larsal.desktop://open`, brings Larsal to the front (APP-09.22) and does nothing else. Larsal reads nothing from it. It ignores every other URL of the scheme (another host, a path, a query, a fragment) and every other URL-open event. Debug and test builds declare no URL scheme, so a test launch never registers one with the Mac's LaunchServices and no link can reach a test build. Reference: none. Everything else the browser needs goes through native messaging (INT-01), never through URLs.
 
 APP-09.26 **Files dropped on the window.** Reference: files dropped on the main window open through APP-09.15 when their extension, compared without letter case, is its vault extension; other files are refused (the drop shows "not allowed"). Larsal (D-APP09-7 (a), decided in spec/decisions.md LD-153; letter case ignored, LD-165): the same, accepting `.larsalvault` and the reference's vault extension; every other drop on the main window is refused; the attachment drop target (MOD-05) is separate and unchanged.
 
@@ -242,7 +242,8 @@ Demo files for all cases: folder `/tmp/spec-app09/`; `a.larsalvault` (password `
 | APP-09.23-a | No instance | `open /tmp/spec-app09/a.larsalvault` | Larsal starts; `a` unlock screen |
 | APP-09.23-b | Larsal running | Drop `a.larsalvault` and `b.larsalvault` on the Dock icon | Both added in that order; `pgrep -x Larsal` counts 1 |
 | APP-09.24-a | Built bundle | `plutil -p Larsal.app/Contents/Info.plist` | Two document types: `larsalvault` (Editor, Owner) and the encoded extension (Editor, Alternate); exported type `app.larsal.desktop.vault` |
-| APP-09.25-a | Built bundle | `plutil -p Larsal.app/Contents/Info.plist` | No URL types entry |
+| APP-09.25-a | Built bundles, Release and Debug | `plutil -p Larsal.app/Contents/Info.plist` on each, with no launch | Release: one URL types entry with the scheme `app.larsal.desktop` and no other scheme; Debug: no URL types entry |
+| APP-09.25-b | Debug build, delegate-level test | Call the app delegate's URL-open method with `app.larsal.desktop://open`, then with each of the 11 other forms in URLOpen's test | `open` calls the activation seam once; every other form calls nothing |
 | APP-09.26-a | Main window showing `a` | Drag `b.larsalvault` onto it; then drag `notes.txt` | `b` unlock screen; `notes.txt` refused, nothing opened |
 | APP-09.27-a | `a` unlocked, launched from Terminal | `kill -TERM <pid>` | Orderly quit as Quit (APP-02, APP-05); exit 0 |
 | APP-09.27-b | Larsal launched from Terminal | Close the Terminal window (SIGHUP) | Larsal still running |

@@ -141,7 +141,7 @@ proof/evidence-manifest.txt holds the hash of every file of Verify's proof/, log
 ## Report end
 
 - Story: E17-S2. Verdict: signed with limits at d212c1fff379766ced830fbb256e50382cb55e57.
-- Files proposed: this page (security/parity/E17-S2-new-mac-approval.md) and E17-S2-proposed-rows.md (the board line, 23 card edits, 13 LD rows, 13 findings rows, 9 Status edits and one Area addition). No project file was changed.
+- Files proposed: this page (security/parity/E17-S2-new-mac-approval.md) and E17-S2-proposed-rows.md (the board line, 23 card edits, 13 LD rows, 12 findings rows, 9 Status edits and one Area addition). No project file was changed.
 - Proof: the commands and outputs named above, in Verify's root and in builds/e17s2-verify/.
 - Open: the seven rows of the lead's rulings (a) to (g) (F-864 to F-870) for E17-S3; F-718 for E17-S4; F-725 and F-726; Verify's doc comment row (F-875). Nothing Critical or High.
 - Next: the lead puts this page and the rows in m24's records commit and runs the name guard.
