@@ -177,7 +177,7 @@ The 4 other controls are Linux only (Not on Mac).
 | S-BRW-26 | `browser.custom_folder.kind` | …browser kind | Firefox, Chromium; Mac | none (−1; the list then shows Firefox) | | – | S |
 | S-BRW-27 | `browser.custom_folder.path` | …folder | path, home shown as `~`; Mac | empty; stored empty while S-BRW-25 is off | | – | S |
 
-Also on the page: a line with links to the reference's own browser extension (Larsal links its own, decision D4), and debug builds only: a custom extension id field (S-DEBUG-01, Mac, empty; S in Larsal).
+Also on the page: a line with links to the reference's own browser extension (Larsal links its own, decision D4), and debug builds only: a custom extension id (S-DEBUG-01, Mac, empty). Larsal keeps it as the setting `browser.debug_extension_id` with no field on the page (D-01-8); a test launch writes it into its settings file, and INT-01.9 adds it to the Chromium-family setup files. A release build has no such setting.
 
 ### Shortcuts (1 control; differs in installed version: page absent)
 
@@ -408,7 +408,7 @@ Each is a lead decision; the recommendation applies unless spec/decisions.md rul
 | D-01-5 | Bad stored values | (a) reference handling (APP-01.13); (b) clamp to the Values range on load; wrong type reads as the default | (b). Decided: spec/decisions.md LD-200 (as recommended). |
 | D-01-6 | Secrets in settings | (a) as the reference: shared-groups key in the settings file and in exports; (b) the identity in the Keychain, never in a settings file or export | (b). Keychain item: service `app.larsal.vault`, account `share-identity`, label `Larsal shared groups identity`; quick unlock never matches it (Decided: spec/decisions.md LD-49, APP-04.5) |
 | D-01-7 | Launch at login | (a) a per-user launch agent file, as the reference; (b) the macOS login item service for the app | (b): the user sees and removes it in System Settings › Login Items; no file to write. Decided: spec/decisions.md LD-200 (as recommended); the same choice as D-APP09-8 (LD-153). |
-| D-01-8 | Settings not built | Build all, or skip those with no matching screen in the mockup or no effect | Skip: S-UI-02, -03, -05, -06, classic in S-VIEW-01, S-VIEW-02, S-BRW-20 (S-BRW-09 is built since LD-189; S-BRW-22 and -25 to -27 are skipped by it), S-CFG-03 to -05, S-MSG-02, -03, S-DEBUG-01, all of Not on Mac. E5-S9 lists each with this reason. Decided: spec/decisions.md LD-200 (as recommended). |
+| D-01-8 | Settings not built | Build all, or skip those with no matching screen in the mockup or no effect | Skip: S-UI-02, -03, -05, -06, classic in S-VIEW-01, S-VIEW-02, S-BRW-20 (S-BRW-09 is built since LD-189; S-BRW-22 and -25 to -27 are skipped by it), S-CFG-03 to -05, S-MSG-02, -03, the field of S-DEBUG-01 (its setting is built for INT-01.9, E7-S6), all of Not on Mac. E5-S9 lists each with this reason. Decided: spec/decisions.md LD-200 (as recommended). |
 | D-01-9 | Shortcut resets | (a) reference (APP-01.9, .29 edges); (b) Reset Shortcuts is an edit stored on OK and dropped on Cancel; Reset to defaults applies default shortcuts at once | (b). Decided: spec/decisions.md LD-200 (as recommended). |
 | D-01-10 | S-SHARE-03 not loaded by the reference screen | (a) copy the defect; (b) load the stored value | (b). Decided: spec/decisions.md LD-200 (as recommended). |
 | D-01-11 | Import format | (a) also read the reference's settings file; (b) only Larsal's own export | (b). Decided: spec/decisions.md LD-200 (as recommended). |

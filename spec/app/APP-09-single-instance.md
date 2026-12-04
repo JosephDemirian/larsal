@@ -180,7 +180,7 @@ All decided in spec/decisions.md LD-153, each as recommended below.
 - **The channel must never become a remote control.** Any process of the same user can connect. It may only open an unlock screen or lock (APP-09.14). Never add a request that unlocks, reads, copies or changes data, and never pass a password or key file through it (APP-09.10). A flood of requests is bounded by APP-09.13.
 - **No secrets in arguments or the environment** (APP-09.18). F06 reads the password from stdin, into a secret type, after hardening (APP-09.1, APP-09.16; Rule 4 of AGENTS.md).
 - **Opened files are hostile input.** Every path from Finder, the channel or a drop reaches only the unlock screen; the parser limits and attacks AT-A01 to AT-A12 apply. A path is never written to before the user unlocks and saves (APP-05, AT-I04).
-- **No URL scheme** (APP-09.25): a web page cannot launch or drive Larsal.
+- **One URL, release builds only** (APP-09.25): a web page can at most ask the browser to open `app.larsal.desktop://open` (the browser asks the user first), which only brings a release build of Larsal to the front (E7-S6b); Larsal reads nothing from a URL, so no page can steer it, and no link reaches a debug or test build.
 - **Drop on the window:** AT-E06 allows the vault-file drop, which only shows an unlock screen (D-APP09-7, LD-153).
 - **F07 lowers protection** for the whole run (APP-10.5, SC-05, AT-D04). A secondary launch cannot change it.
 - **Hardening comes first** (APP-09.1, APP-11.1, SR-05).
