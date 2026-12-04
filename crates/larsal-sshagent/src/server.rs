@@ -1,15 +1,21 @@
-//! Larsal's own agent for keys that ask before each use (D-INT06-1 (b),
-//! INT-06.32 to INT-06.36, R06-2 to R06-4; draft-ietf-sshm-ssh-agent).
+//! Larsal's own agent (INT-06.32 to INT-06.36, R06-2, R06-3;
+//! E24-S3a: INT-06.E24.07, INT-06.E24.08, INT-06.E24.15, INT-06.E24.18,
+//! LD-385, LD-387, LD-390; draft-ietf-sshm-ssh-agent).
+//!
+//! The only place Larsal serves its keys from. It answers on its own socket
+//! and never connects anywhere: no message is forwarded, no list is merged
+//! with another agent's and no key is added to another agent.
 
 use crate::agent::{
-    EXTENSION, FAILURE, IDENTITIES_ANSWER, LOCK, REMOVE_ALL_IDENTITIES, REMOVE_IDENTITY,
-    REQUEST_IDENTITIES, SIGN_REQUEST, SIGN_RESPONSE, SUCCESS, UNLOCK, own_socket, parse_identities,
-    put_string, read_full, take_string, take_u32, write_full,
+    EXTENSION, FAILURE, IDENTITIES_ANSWER, REMOVE_ALL_IDENTITIES, REMOVE_IDENTITY,
+    REQUEST_IDENTITIES, SIGN_REQUEST, SIGN_RESPONSE, SUCCESS, put_string, read_full, take_string,
+    take_u32, write_full, write_now,
 };
-use crate::keyring::{Answer, Keyring};
+use crate::keyring::{Answer, Keyring, OwnKey};
 use crate::messages::{fill, text};
 use crate::{MAX_REPLY, MAX_SOCKET_PATH, TIMEOUT};
 use larsal_crypto::secret::SecretBytes;
+use larsal_crypto::ssh::AgentKey;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -185,6 +191,28 @@ struct Shared {
     /// Question tickets: (next to hand out, now asking).
     queue: Mutex<(u64, u64)>,
     turn: Condvar,
+    /// Tests hold a request at a [`Point`] while a lock runs.
+    #[cfg(test)]
+    hold: Mutex<Option<Hold>>,
+}
+
+/// A test's hold at a [`Point`].
+#[cfg(test)]
+type Hold = Arc<dyn Fn(Point) + Send + Sync>;
+
+/// Where a test holds a request (INT-06.E24.15's order points).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Point {
+    /// The request was read; nothing was looked up yet.
+    Read,
+    /// The key was taken for signing; nothing was signed yet.
+    Taken,
+    /// The signature was made; nothing was sent yet.
+    Signed,
+    /// The accept loop is idle and about to drop the keys whose lifetime
+    /// ended.
+    Tick,
 }
 
 /// Question ids: unique and rising in the process, across Larsal's agents too,
@@ -200,16 +228,32 @@ impl Shared {
     fn clients(&self) -> MutexGuard<'_, HashMap<u64, UnixStream>> {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    #[cfg(test)]
+    fn at(&self, point: Point) {
+        let hold = self
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            hold(point);
+        }
+    }
 }
 
-/// Larsal's own agent: a Unix socket server for the keys of Larsal's
-/// [`Keyring`] that ask before each use.
+/// Larsal's own agent: a Unix socket server for every key of Larsal's
+/// [`Keyring`] (INT-06.E24.07).
 ///
 /// Guarantees: the socket is mode 0600 in a folder of mode 0700 and only
-/// the current user's processes are served (peer user id); every signature
-/// with an own key needs the [`Asker`]'s Allow Once, and none is made once
-/// the key left Larsal's agent; Ed25519 and P-256 only; other keys and other
-/// requests go to the system agent on one connection per client (R06-2);
+/// the current user's processes are served (peer user id); it lists, signs
+/// with and removes the keys Larsal's agent holds, nothing else; a key that
+/// asks first signs only after the [`Asker`]'s Allow Once, each time, and
+/// other keys sign without a question; no signature is sent once its key
+/// left Larsal's agent ([`Keyring::release`]); it never connects to another
+/// agent, so no message is forwarded (LD-385); a message that adds a key,
+/// adds or removes a smartcard key, locks or unlocks, an unknown extension
+/// and an unknown message get failure and change nothing (INT-06.E24.18);
 /// messages over 256 KiB, slow clients and more than [`MAX_CLIENTS`] are
 /// closed; no input panics. Stopping (or dropping) removes the socket.
 pub struct OwnAgent {
@@ -267,7 +311,6 @@ impl OwnAgent {
         let meta = std::fs::symlink_metadata(&socket)?;
         let id = (meta.dev(), meta.ino());
         listener.set_nonblocking(true)?;
-        own_socket(id, true);
         let shared = Arc::new(Shared {
             keyring,
             asker,
@@ -277,6 +320,8 @@ impl OwnAgent {
             clients: Mutex::new(HashMap::new()),
             queue: Mutex::new((0, 0)),
             turn: Condvar::new(),
+            #[cfg(test)]
+            hold: Mutex::new(None),
         });
         let worker = Arc::clone(&shared);
         let accept = thread::Builder::new()
@@ -284,7 +329,6 @@ impl OwnAgent {
             .spawn(move || accept_loop(&worker, &listener))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&socket);
-                own_socket(id, false);
             })?;
         Ok(Self {
             shared,
@@ -313,6 +357,16 @@ impl OwnAgent {
         self.shutdown();
     }
 
+    /// Tests: every request runs `hold` at each [`Point`] it passes.
+    #[cfg(test)]
+    fn hold_at(&self, hold: impl Fn(Point) + Send + Sync + 'static) {
+        *self
+            .shared
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hold));
+    }
+
     fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.keyring.cancel_question();
@@ -326,7 +380,6 @@ impl OwnAgent {
         if std::fs::symlink_metadata(&self.socket).is_ok_and(|m| (m.dev(), m.ino()) == self.id) {
             let _ = std::fs::remove_file(&self.socket);
         }
-        own_socket(self.id, false);
     }
 }
 
@@ -348,6 +401,8 @@ fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener) {
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => {
+                #[cfg(test)]
+                shared.at(Point::Tick);
                 shared.keyring.purge();
                 thread::sleep(TICK);
             }
@@ -394,15 +449,28 @@ fn same_user(peer: io::Result<u32>, own: u32) -> bool {
     peer.is_ok_and(|uid| uid == own)
 }
 
-/// One client connection's state (R06-2).
+/// One client connection's state (R06-2): its last checked session binding,
+/// kept on this connection only.
 #[derive(Default)]
 struct Conn {
-    /// The system agent, opened on first need, kept for the client's life.
-    upstream: Option<UnixStream>,
     /// The host key and session ID of the last checked session binding.
     bound: Option<(Vec<u8>, Vec<u8>)>,
     /// Any binding said it is forwarded.
     forwarded: bool,
+}
+
+/// What a request gets back.
+enum Reply {
+    /// Sent as it is.
+    Plain(Vec<u8>),
+    /// A signature, sent only through [`Keyring::release`]: a lock, remove
+    /// or lifetime end that came first keeps it in Larsal (INT-06.E24.15).
+    Signature {
+        blob: Vec<u8>,
+        key: Weak<AgentKey>,
+        /// The whole message, length first.
+        framed: Vec<u8>,
+    },
 }
 
 fn serve(shared: &Shared, mut stream: UnixStream) {
@@ -411,24 +479,42 @@ fn serve(shared: &Shared, mut stream: UnixStream) {
         let Some(msg) = read_message(&mut stream) else {
             return;
         };
-        let reply = handle(shared, &mut conn, msg.expose());
-        let Ok(len) = u32::try_from(reply.len()) else {
-            return;
+        #[cfg(test)]
+        shared.at(Point::Read);
+        let sent = match handle(shared, &mut conn, msg.expose()) {
+            Reply::Plain(reply) => send(&mut stream, &reply),
+            Reply::Signature { blob, key, framed } => {
+                match shared
+                    .keyring
+                    .release(&blob, &key, || write_now(&stream, &framed))
+                {
+                    Some(sent) => sent,
+                    None => send(&mut stream, &[FAILURE]),
+                }
+            }
         };
-        let deadline = Instant::now().checked_add(TIMEOUT);
-        let sent = deadline.is_some_and(|d| {
-            write_full(&mut stream, &len.to_be_bytes(), d).is_ok()
-                && write_full(&mut stream, &reply, d).is_ok()
-        });
         if !sent {
             return;
         }
     }
 }
 
+/// Writes one message, length first, all of it within [`TIMEOUT`].
+fn send(stream: &mut UnixStream, reply: &[u8]) -> bool {
+    let (Ok(len), Some(deadline)) = (
+        u32::try_from(reply.len()),
+        Instant::now().checked_add(TIMEOUT),
+    ) else {
+        return false;
+    };
+    write_full(stream, &len.to_be_bytes(), deadline).is_ok()
+        && write_full(stream, reply, deadline).is_ok()
+}
+
 /// One message: the first byte within [`IDLE`], the rest within
 /// [`TIMEOUT`]; empty or over [`MAX_REPLY`] ends the connection. Held in a
-/// wiped buffer: an add forwarded through Larsal's socket carries a key.
+/// wiped buffer: an add sent to Larsal's socket carries a private key (it
+/// is refused, INT-06.E24.18).
 fn read_message(stream: &mut UnixStream) -> Option<SecretBytes> {
     let mut len = [0u8; 4];
     stream.set_read_timeout(Some(IDLE)).ok()?;
@@ -451,53 +537,40 @@ fn read_message(stream: &mut UnixStream) -> Option<SecretBytes> {
     Some(msg)
 }
 
-fn handle(shared: &Shared, conn: &mut Conn, msg: &[u8]) -> Vec<u8> {
+/// One request (INT-06.E24.08, INT-06.E24.18): list, sign, remove one and
+/// remove all act on Larsal's own keys only; a session binding is checked
+/// and kept on this connection; anything else is failure and changes
+/// nothing. Nothing is forwarded (LD-385).
+fn handle(shared: &Shared, conn: &mut Conn, msg: &[u8]) -> Reply {
     let Some((&kind, body)) = msg.split_first() else {
-        return vec![FAILURE];
+        return Reply::Plain(vec![FAILURE]);
     };
-    match kind {
-        REQUEST_IDENTITIES => list(shared, conn),
-        SIGN_REQUEST => sign(shared, conn, msg, body),
-        REMOVE_IDENTITY => {
-            let mut rest = body;
-            match take_string(&mut rest) {
-                Some(blob) if shared.keyring.remove_own(blob) => vec![SUCCESS],
-                _ => forward(shared, conn, msg),
-            }
-        }
+    let mut rest = body;
+    let reply = match kind {
+        REQUEST_IDENTITIES => list(shared),
+        SIGN_REQUEST => return sign(shared, conn, body),
+        // R06-3, LD-390: Larsal's loaded keys only.
+        REMOVE_IDENTITY => match take_string(&mut rest) {
+            Some(blob) if shared.keyring.remove_own(blob) => vec![SUCCESS],
+            _ => vec![FAILURE],
+        },
         REMOVE_ALL_IDENTITIES => {
             shared.keyring.remove_all_own();
-            forward_opt(shared, conn, msg).unwrap_or_else(|| vec![SUCCESS])
+            vec![SUCCESS]
         }
-        LOCK | UNLOCK => vec![FAILURE],
-        EXTENSION => {
-            let mut rest = body;
-            if take_string(&mut rest) == Some(SESSION_BIND) {
-                bind(shared, conn, msg, rest)
-            } else {
-                forward(shared, conn, msg)
-            }
-        }
-        _ => forward(shared, conn, msg),
-    }
+        EXTENSION if take_string(&mut rest) == Some(SESSION_BIND) => bind(conn, rest),
+        // The adds (17, 25), the smartcard adds and remove (20, 26, 21),
+        // lock and unlock (22, 23), other extensions, unknown messages.
+        _ => vec![FAILURE],
+    };
+    Reply::Plain(reply)
 }
 
-/// 11: Larsal's keys, then the system agent's that Larsal does not hold, as many
-/// as fit in one message.
-fn list(shared: &Shared, conn: &mut Conn) -> Vec<u8> {
-    let own = shared.keyring.own_list();
-    let theirs = forward_opt(shared, conn, &[REQUEST_IDENTITIES])
-        .and_then(|r| parse_identities(&r))
-        .unwrap_or_default();
+/// 11: the keys Larsal's agent holds now, as many as fit in one message.
+fn list(shared: &Shared) -> Vec<u8> {
     let mut body = Vec::new();
     let mut count = 0u32;
-    let entries = own.iter().map(|(b, c)| (b.as_slice(), c.as_bytes())).chain(
-        theirs
-            .iter()
-            .filter(|i| !own.iter().any(|(b, _)| *b == i.blob))
-            .map(|i| (i.blob.as_slice(), i.comment.as_bytes())),
-    );
-    for (blob, comment) in entries {
+    for (blob, comment) in shared.keyring.own_list() {
         let size = body
             .len()
             .saturating_add(blob.len())
@@ -506,8 +579,8 @@ fn list(shared: &Shared, conn: &mut Conn) -> Vec<u8> {
         if size > MAX_REPLY {
             break;
         }
-        put_string(&mut body, blob);
-        put_string(&mut body, comment);
+        put_string(&mut body, &blob);
+        put_string(&mut body, comment.as_bytes());
         count = count.saturating_add(1);
     }
     let mut out = vec![IDENTITIES_ANSWER];
@@ -516,20 +589,63 @@ fn list(shared: &Shared, conn: &mut Conn) -> Vec<u8> {
     out
 }
 
-/// 13: a key Larsal holds is signed after Allow Once; others are forwarded.
-fn sign(shared: &Shared, conn: &mut Conn, msg: &[u8], body: &[u8]) -> Vec<u8> {
+/// 13 (INT-06.E24.07, INT-06.E24.17): a key Larsal's agent holds signs, a
+/// key that asks first only after Allow Once (INT-06.34). The flags pick
+/// the RSA hash and are 0 for other keys ([`AgentKey::sign`]). Any other
+/// key, and every failure, is failure.
+fn sign(shared: &Shared, conn: &Conn, body: &[u8]) -> Reply {
+    let failure = || Reply::Plain(vec![FAILURE]);
     let mut rest = body;
-    let (Some(blob), Some(data), Some(_flags)) = (
+    let (Some(blob), Some(data), Some(flags)) = (
         take_string(&mut rest),
         take_string(&mut rest),
         take_u32(&mut rest),
     ) else {
-        return vec![FAILURE];
+        return failure();
     };
     let Some(own) = shared.keyring.own_key(blob) else {
-        return forward(shared, conn, msg);
+        return failure();
     };
-    // LD-203 (2): a host is named only for a sign-in to the bound session.
+    if own.asks
+        && !ask(
+            shared,
+            &question(shared, conn, &own, blob, data),
+            blob,
+            &own.key,
+        )
+    {
+        return failure();
+    }
+    // The only strong reference outside Larsal's agent, for the signature only.
+    let Some(key) = shared.keyring.take_for_signing(blob, &own.key) else {
+        return failure();
+    };
+    #[cfg(test)]
+    shared.at(Point::Taken);
+    let signed = key.sign(data, flags);
+    drop(key);
+    #[cfg(test)]
+    shared.at(Point::Signed);
+    let Ok(signature) = signed else {
+        return failure();
+    };
+    let mut reply = vec![SIGN_RESPONSE];
+    put_string(&mut reply, &signature);
+    let Ok(len) = u32::try_from(reply.len()) else {
+        return failure();
+    };
+    let mut framed = len.to_be_bytes().to_vec();
+    framed.extend_from_slice(&reply);
+    Reply::Signature {
+        blob: blob.to_vec(),
+        key: own.key,
+        framed,
+    }
+}
+
+/// The question for a key that asks first (INT-06.34). LD-203 (2): a host
+/// is named only for a sign-in to the bound session.
+fn question(shared: &Shared, conn: &Conn, own: &OwnKey, blob: &[u8], data: &[u8]) -> Question {
     let host = conn
         .bound
         .as_ref()
@@ -543,31 +659,14 @@ fn sign(shared: &Shared, conn: &mut Conn, msg: &[u8], body: &[u8]) -> Vec<u8> {
                 .ok()?;
             known_host_name(&text, host_key)
         });
-    let question = Question {
+    Question {
         id: QUESTION_IDS.fetch_add(1, Ordering::Relaxed),
-        title: own.title,
-        comment: own.comment,
-        fingerprint: own.fingerprint,
+        title: own.title.clone(),
+        comment: own.comment.clone(),
+        fingerprint: own.fingerprint.clone(),
         program: None,
         host,
         forwarded: conn.forwarded,
-    };
-    if !ask(shared, &question, blob, &own.key) {
-        return vec![FAILURE];
-    }
-    // The only strong reference outside Larsal's agent, for the signature only.
-    let Some(key) = shared.keyring.take_for_signing(blob, &own.key) else {
-        return vec![FAILURE];
-    };
-    let signed = key.sign(data);
-    drop(key);
-    match signed {
-        Ok(signature) => {
-            let mut out = vec![SIGN_RESPONSE];
-            put_string(&mut out, &signature);
-            out
-        }
-        Err(_) => vec![FAILURE],
     }
 }
 
@@ -672,12 +771,11 @@ fn put_question(
     }
 }
 
-/// 27 `session-bind@openssh.com` (R06-2): an Ed25519 or P-256 host key
-/// whose signature checks names the connection's host; a bad signature is
-/// refused; a key Larsal cannot check leaves the host unknown. Then it goes to
-/// the system agent on this connection; without one, a checked binding is
-/// answered 6 and any other 5.
-fn bind(shared: &Shared, conn: &mut Conn, msg: &[u8], body: &[u8]) -> Vec<u8> {
+/// 27 `session-bind@openssh.com` (R06-2, INT-06.E24.18), checked and kept
+/// on this connection, never passed on: an Ed25519 or P-256 host key whose
+/// signature checks names the connection's host (success); a bad signature
+/// is refused; a key Larsal cannot check leaves the host unknown (failure).
+fn bind(conn: &mut Conn, body: &[u8]) -> Vec<u8> {
     let mut rest = body;
     let (Some(host_key), Some(session), Some(signature), Some(&forwarded)) = (
         take_string(&mut rest),
@@ -693,43 +791,7 @@ fn bind(shared: &Shared, conn: &mut Conn, msg: &[u8], body: &[u8]) -> Vec<u8> {
     }
     conn.bound = checked.map(|_| (host_key.to_vec(), session.to_vec()));
     conn.forwarded |= forwarded != 0;
-    let fallback = if checked.is_some() { SUCCESS } else { FAILURE };
-    forward_opt(shared, conn, msg).unwrap_or_else(|| vec![fallback])
-}
-
-fn forward(shared: &Shared, conn: &mut Conn, msg: &[u8]) -> Vec<u8> {
-    forward_opt(shared, conn, msg).unwrap_or_else(|| vec![FAILURE])
-}
-
-/// Passes `msg` to the system agent on this client's connection and
-/// returns its reply; `None` when there is no system agent (also when it
-/// is Larsal's own socket, R06-4) or it fails, which closes that connection.
-fn forward_opt(shared: &Shared, conn: &mut Conn, msg: &[u8]) -> Option<Vec<u8>> {
-    if conn.upstream.is_none() {
-        conn.upstream = shared.keyring.system_agent().and_then(|a| a.connect()).ok();
-    }
-    let up = conn.upstream.as_mut()?;
-    let reply = exchange(up, msg);
-    if reply.is_none() {
-        conn.upstream = None;
-    }
-    reply
-}
-
-fn exchange(up: &mut UnixStream, msg: &[u8]) -> Option<Vec<u8>> {
-    let deadline = Instant::now().checked_add(TIMEOUT)?;
-    let len = u32::try_from(msg.len()).ok()?;
-    write_full(up, &len.to_be_bytes(), deadline).ok()?;
-    write_full(up, msg, deadline).ok()?;
-    let mut len = [0u8; 4];
-    read_full(up, &mut len, deadline).ok()?;
-    let len = usize::try_from(u32::from_be_bytes(len)).ok()?;
-    if len == 0 || len > MAX_REPLY {
-        return None;
-    }
-    let mut reply = vec![0; len];
-    read_full(up, &mut reply, deadline).ok()?;
-    Some(reply)
+    vec![if checked.is_some() { SUCCESS } else { FAILURE }]
 }
 
 #[cfg(test)]
@@ -738,6 +800,7 @@ mod tests {
     use crate::{EntryKey, Session, Settings, Source};
     use larsal_model::{Attachment, Entry, Group, Time, Uuid, Vault};
     use std::io::Write;
+    use std::sync::Barrier;
     use std::sync::mpsc::TryRecvError;
 
     /// Demo key K1 of spec INT-06 and a second Ed25519 demo key (`demo2@app`),
@@ -759,7 +822,7 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-    /// Loads `pem` for `session`; `asks` puts it in Larsal's own agent.
+    /// Loads `pem` for `session`; `asks` makes it ask before each use.
     fn load(keyring: &Keyring, pem: &str, session: u64, asks: bool) -> Vec<u8> {
         let settings = Settings {
             allow: true,
@@ -768,6 +831,11 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
             attachment_name: "k".into(),
             ..Settings::default()
         };
+        load_with(keyring, pem, session, settings)
+    }
+
+    /// Loads `pem` for `session` with `settings` (attachment `k`).
+    fn load_with(keyring: &Keyring, pem: &str, session: u64, settings: Settings) -> Vec<u8> {
         let mut e = Entry::new(Uuid([1; 16]), Time(0));
         e.attachments.push(Attachment {
             name: "k".into(),
@@ -850,6 +918,13 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
         }
     }
 
+    /// The tests that start an agent share the class's two folder names,
+    /// so they run one at a time.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tmp(tag: &str) -> Tmp {
         let dir = PathBuf::from(format!("/tmp/e9s2u-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -862,9 +937,9 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
     /// when its turn comes, no question shows and it fails.
     #[test]
     fn ld203_1_lock_while_a_question_waits_frees_the_key_at_once() {
+        let _serial = serial();
         let dir = tmp("wait");
         let keyring = Arc::new(Keyring::new());
-        keyring.set_agent_settings(dir.join("none").to_str().unwrap(), None);
         let k1 = load(&keyring, K1, 1, true);
         let k3 = load(&keyring, K3, 2, true);
         let asker = Arc::new(Quiet::default());
@@ -919,53 +994,209 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
         assert!(keyring.take_for_signing(&k1, &weak).is_none());
     }
 
-    /// LD-202 note: the lock frees Larsal's own keys at once, also while
-    /// another operation waits on a silent system agent (2 s).
+    /// Starts Larsal's agent in `dir` for `keyring`; questions never get an
+    /// answer.
+    fn start(dir: &Tmp, keyring: &Arc<Keyring>, asker: Arc<Quiet>) -> OwnAgent {
+        let options = Options {
+            socket: dir.join("Larsal/agent.sock"),
+            known_hosts: dir.join("kh"),
+            question_time: Duration::from_secs(20),
+        };
+        OwnAgent::start(options, Arc::clone(keyring), asker).unwrap()
+    }
+
+    /// INT-06.E24.15's barrier: one sign request with K1 (it does not ask)
+    /// is held at `point`; with `lock`, the vault of session 1 locks while
+    /// it is held, and the lock returns before the request goes on. The
+    /// reply, and whether K1 still lives once the request ended.
+    fn held_at(point: Point, lock: bool) -> (Vec<u8>, bool) {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let weak = keyring.own_key(&k1).unwrap().key;
+        let agent = start(&dir, &keyring, Arc::new(Quiet::default()));
+        let gate = Arc::new(Barrier::new(2));
+        let held = Arc::clone(&gate);
+        agent.hold_at(move |at| {
+            if at == point {
+                held.wait(); // reached
+                held.wait(); // let go
+            }
+        });
+        let request = sign_on(agent.socket(), &k1);
+        gate.wait();
+        if lock {
+            keyring.lock(1);
+            assert!(!keyring.is_loaded(&k1), "{point:?}: gone at once");
+            assert!(keyring.own_list().is_empty(), "{point:?}: nothing listed");
+        }
+        gate.wait();
+        let reply = request.join().unwrap();
+        let alive = weak.upgrade().is_some();
+        agent.stop();
+        (reply, alive)
+    }
+
+    /// E24-S15 control: a request held at each point signs when nothing
+    /// locks, so the holds alone fail nothing.
     #[test]
-    fn ld202_lock_frees_own_keys_while_an_add_waits() {
+    fn e24_s15_a_held_request_signs_when_nothing_locks() {
+        for point in [Point::Read, Point::Taken, Point::Signed] {
+            let (reply, alive) = held_at(point, false);
+            assert_eq!(reply.first(), Some(&SIGN_RESPONSE), "{point:?}");
+            assert!(alive, "{point:?}: still loaded");
+        }
+    }
+
+    /// E24-S15 (INT-06.E24.15): a request read before the lock, not yet
+    /// looked up, finds no key after it.
+    #[test]
+    fn e24_s15_lock_fails_a_request_read_before_it() {
+        let (reply, alive) = held_at(Point::Read, true);
+        assert_eq!(reply, [FAILURE]);
+        assert!(!alive, "wiped");
+    }
+
+    /// E24-S15: a key taken for signing before the lock leaves Larsal's
+    /// agent at once; the signature made with it is never sent, and the key
+    /// is wiped when the signature ends.
+    #[test]
+    fn e24_s15_lock_keeps_a_signature_in_progress_in_larsal() {
+        let (reply, alive) = held_at(Point::Taken, true);
+        assert_eq!(reply, [FAILURE]);
+        assert!(!alive, "wiped once the signature ended");
+    }
+
+    /// E24-S15: a signature made before the lock started is never sent
+    /// after it.
+    #[test]
+    fn e24_s15_lock_keeps_a_finished_signature_in_larsal() {
+        let (reply, alive) = held_at(Point::Signed, true);
+        assert_eq!(reply, [FAILURE]);
+        assert!(!alive, "wiped");
+    }
+
+    /// K1 with a lifetime far longer than any test: only
+    /// [`Keyring::end_lifetime`] ends it, so no result depends on time.
+    fn with_lifetime() -> Settings {
+        Settings {
+            allow: true,
+            use_lifetime: true,
+            lifetime: 3600,
+            source: Source::Attachment,
+            attachment_name: "k".into(),
+            ..Settings::default()
+        }
+    }
+
+    /// E24-S15 (INT-06.E24.15: the lifetime is checked again at release): a
+    /// key whose lifetime ends after its signature was made is never sent.
+    /// Only release's own check can stop it: the accept loop's timed purge
+    /// is held at its tick from before the lifetime ends until the reply
+    /// came, and nothing else reads the keyring in between.
+    #[test]
+    fn e24_s15_a_lifetime_that_ends_during_the_signature_keeps_it_in_larsal() {
+        let _serial = serial();
         let dir = tmp("silent");
-        let silent = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load_with(&keyring, K1, 1, with_lifetime());
+        let agent = start(&dir, &keyring, Arc::new(Quiet::default()));
+        let (signed, tick) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let hold_tick = Arc::new(AtomicBool::new(false));
+        let (s, t, h) = (
+            Arc::clone(&signed),
+            Arc::clone(&tick),
+            Arc::clone(&hold_tick),
+        );
+        agent.hold_at(move |at| match at {
+            Point::Signed => {
+                s.wait(); // made, not sent
+                s.wait(); // let go
+            }
+            Point::Tick if h.load(Ordering::SeqCst) => {
+                t.wait(); // the loop waits before its purge
+                t.wait(); // let go
+            }
+            _ => {}
+        });
+        let request = sign_on(agent.socket(), &k1);
+        signed.wait();
+        hold_tick.store(true, Ordering::SeqCst);
+        tick.wait();
+        keyring.end_lifetime(&k1);
+        signed.wait();
+        // The loop goes on before any assert, so a failure never hangs the stop.
+        let reply = request.join();
+        hold_tick.store(false, Ordering::SeqCst);
+        tick.wait();
+        agent.stop();
+        assert_eq!(reply.unwrap(), [FAILURE], "sent after its lifetime ended");
+    }
+
+    /// E24-S15 (INT-06.E24.15; Checker 1's gap test, adopted): no agent
+    /// runs, so nothing else purges; release itself checks the lifetime. A
+    /// key taken within its lifetime and released after it is never sent.
+    #[test]
+    fn e24_s15_release_checks_the_lifetime_itself() {
+        let keyring = Keyring::new();
+        let k1 = load_with(&keyring, K1, 1, with_lifetime());
+        let handle = keyring.own_key(&k1).expect("held within its lifetime").key;
+        let key = keyring
+            .take_for_signing(&k1, &handle)
+            .expect("taken within its lifetime");
+        keyring.end_lifetime(&k1);
+        assert_eq!(
+            keyring.release(&k1, &handle, || true),
+            None,
+            "sent after the lifetime"
+        );
+        drop(key);
+    }
+
+    /// E24-S08 and E24-S15 (INT-06.E24.08 lists only live keys; Checker 1's
+    /// gap test, adopted): no agent runs; the list itself leaves out a key
+    /// whose lifetime ended.
+    #[test]
+    fn e24_s08_s15_the_list_itself_leaves_out_an_ended_lifetime() {
+        let keyring = Keyring::new();
+        let k1 = load_with(&keyring, K1, 1, with_lifetime());
+        assert_eq!(keyring.own_list().len(), 1, "listed within its lifetime");
+        keyring.end_lifetime(&k1);
+        assert!(keyring.own_list().is_empty(), "listed after the lifetime");
+    }
+
+    /// E24-S15: an open question about a key of the locking vault ends as
+    /// Deny at once, and no signature follows.
+    #[test]
+    fn e24_s15_lock_ends_an_open_question_as_deny() {
+        let _serial = serial();
+        let dir = tmp("wait");
         let keyring = Arc::new(Keyring::new());
         let k1 = load(&keyring, K1, 1, true);
-        keyring.set_agent_settings(dir.join("s").to_str().unwrap(), None);
-        let weak = keyring.own_key(&k1).unwrap().key;
-        let adding = {
-            let keyring = Arc::clone(&keyring);
-            thread::spawn(move || {
-                let settings = Settings {
-                    allow: true,
-                    source: Source::Attachment,
-                    attachment_name: "k".into(),
-                    ..Settings::default()
-                };
-                let mut e = Entry::new(Uuid([1; 16]), Time(0));
-                e.attachments.push(Attachment {
-                    name: "k".into(),
-                    data: Arc::new(SecretBytes::new(K3.as_bytes().to_vec())),
-                });
-                let v = Vault::new(Group::new(Uuid([2; 16]), "R".into(), Time(0)), Time(0));
-                let root = Path::new("/");
-                let key = EntryKey::read_with(&v, &e, settings, root, root, &|_| None).unwrap();
-                let unlocked = key.unlock(&v, &e, root).unwrap();
-                let session = Session {
-                    id: 1,
-                    name: "V".into(),
-                };
-                keyring.load(&session, &key, unlocked)
-            })
-        };
-        let (_held, _) = silent.accept().unwrap();
-        let locking = {
-            let keyring = Arc::clone(&keyring);
-            thread::spawn(move || keyring.lock(1))
-        };
-        until("freed while the add waits", || weak.upgrade().is_none());
-        assert!(
-            !adding.is_finished(),
-            "the add still waits on the silent agent"
-        );
-        assert!(adding.join().unwrap().is_err());
-        let _ = locking.join().unwrap();
+        let asker = Arc::new(Quiet::default());
+        let agent = start(&dir, &keyring, asker.clone());
+        let request = sign_on(agent.socket(), &k1);
+        until("the question", || asker.asked.lock().unwrap().len() == 1);
+        keyring.lock(1);
+        assert_eq!(request.join().unwrap(), [FAILURE]);
+        let id = asker.asked.lock().unwrap()[0];
+        assert!(asker.cancelled.lock().unwrap().contains(&id));
+        agent.stop();
+    }
+
+    /// E24-S15 (LD-387): a load for a vault that already locked adds
+    /// nothing; another vault still loads.
+    #[test]
+    fn e24_s15_a_load_after_the_lock_adds_nothing() {
+        let keyring = Keyring::new();
+        keyring.lock(1);
+        let k1 = load(&keyring, K1, 1, false);
+        assert!(!keyring.is_loaded(&k1));
+        let k3 = load(&keyring, K3, 2, false);
+        assert!(keyring.is_loaded(&k3));
+        keyring.lock(2);
+        assert!(!keyring.is_loaded(&k3));
     }
 
     /// T52 (the part a test without a second user can reach): the peer

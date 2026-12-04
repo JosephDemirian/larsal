@@ -190,40 +190,62 @@ struct LarsalSettingsBrowserPage: View {
     }
 }
 
+/// The SSH page (INT-06, E24-S3a; frame `ssh-agent`): the switch, the socket
+/// of Larsal's own agent, the setup line that points selected hosts at it
+/// with Copy Setup Line (MI06-32), and MI06-39: no system-agent key is
+/// forwarded, and copies added to other agents earlier stay there (LD-385).
+/// The page shows the socket and the line with `~` for the home folder, as
+/// the frame does (`shown(_:)`); the copied line holds the full path. Review
+/// Program Approvals… waits for E24-S3b.
 struct LarsalSettingsSshPage: View {
     let model: LarsalSettingsModel
 
+    /// MI06-39, in the card's words.
+    static let disclosure =
+        "No system-agent keys are forwarded. Existing copies elsewhere must be removed or revoked separately."
+
+    /// `path` with `~` for the home folder Rust's agent reads (`HOME`), as
+    /// Rust shows paths (`home_short`).
+    static func shown(_ path: String) -> String {
+        guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, path.hasPrefix(home + "/")
+        else { return path }
+        return "~" + path.dropFirst(home.count)
+    }
+
     var body: some View {
-        LarsalSettingsGroup {
-            LarsalSettingsRow("Work with the SSH agent", "Adds keys from entries to the system agent.") {
+        let socket = Self.shown(model.sshInfo.socket)
+        LarsalSettingsGroup("Agent") {
+            LarsalSettingsRow(
+                "Work with SSH keys", "Only unlocked vault keys. Programs ask Larsal before using a key."
+            ) {
                 LarsalSettingsSwitch(model: model, key: "ssh.enabled", label: "SSH")
             }
-        }
-        LarsalSettingsGroup("Agent") {
-            if let status = model.sshStatus {
-                // APP-01.31: the socket in use, and whether the agent answers.
-                let detail = status.connected ? status.socket : status.message ?? status.socket
-                LarsalSettingsRow("Status", detail, mono: status.connected) {
-                    if status.connected {
-                        Pill(text: "Connected", glyph: "check-circle", kind: .positive)
-                    } else {
-                        Pill(text: "Not connected", glyph: "warning-circle", kind: .warning)
-                    }
+            LarsalSettingsRow("Socket", socket, mono: true) {
+                // INT-06.32: Larsal's agent could not start; the reason shows on hover.
+                if let error = model.sshInfo.error {
+                    Pill(text: "Not running", glyph: "warning-circle", kind: .warning).help(error)
                 }
             }
-            LarsalSettingsRow("Use a different socket") {
-                Switch(
-                    label: "Socket",
-                    isOn: Binding(get: { !model.text("ssh.socket_override").isEmpty }, set: { _ in })
-                )
-                .later(LarsalSettingsWaits.socket)
+        }
+        LarsalSettingsGroup("Setup for selected hosts") {
+            LarsalSettingsRow(
+                title: Text(verbatim: "IdentityAgent \"\(socket)\"").font(.mono(12)),
+                detail: model.sshCopied ? Text(verbatim: "Setup line copied.") : nil
+            ) {
+                Button("Copy Setup Line") { model.copySetupLine() }
+                    .buttonStyle(Btn(size: .small))
+                    .disabled(!model.flag("ssh.enabled"))
             }
-            LarsalSettingsRow("Security key provider", "For sk-ed25519 keys on a hardware key.") {
-                let provider = model.text("ssh.sk_provider_override")
-                // Shown only: choosing one waits for W-05 (the socket switch says so).
-                SelectBox(title: provider.isEmpty ? "Built-in" : provider)
+            LarsalSettingsRow("Program approvals") {
+                Button("Review Program Approvals…") {}
+                    .buttonStyle(Btn(size: .small))
+                    .later(LarsalSettingsWaits.approvals)
             }
         }
+        Text(verbatim: Self.disclosure)
+            .font(.sans(12)).foregroundStyle(Tok.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 2)
     }
 }
 

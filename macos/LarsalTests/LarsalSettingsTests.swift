@@ -46,11 +46,6 @@ final class FakeLoginItem: LoginItem {
     }
 }
 
-/// The frame's SSH status (mockup `SETP.ssh`); the user's agent is never
-/// asked.
-nonisolated let frameSshStatus = SshAgentStatus(
-    socket: "/private/tmp/com.apple.launchd.Kp9w/Listeners", connected: true, message: nil)
-
 /// A throwaway settings folder under /tmp, never the user's.
 func settingsFolder(_ name: String) -> String {
     let path = ParityDemo.temporaryDirectory.appending(path: "e5s9-tests/\(name)-\(UUID().uuidString)").path
@@ -63,8 +58,7 @@ func settingsModel(
     _ session: Session = Session(), login: FakeLoginItem = FakeLoginItem(), editable: Bool = true
 ) -> LarsalSettingsModel {
     LarsalSettingsModel(
-        session: session, loginItem: login, loginEditable: editable, accessibility: { true },
-        sshProbe: { _ in frameSshStatus })
+        session: session, loginItem: login, loginEditable: editable, accessibility: { true })
 }
 
 /// Each frame's state as the mockup draws it (mockup.js `SETP`).
@@ -77,8 +71,8 @@ enum LarsalSettingsFrameState {
         case .autoType: autoType(model)
         case .browser: browser(model)
         case .ssh:
+            // Frame `ssh-agent` (E24-S3a): the switch on, Larsal's own socket.
             model.setFlag("ssh.enabled", true)
-            model.sshStatus = frameSshStatus
         case .share:
             // INT-08.26, T09, T44: the defaults (D-INT08-10).
             flags(model, ["share.import", "share.export"], false)
@@ -146,9 +140,8 @@ struct LarsalSettingsFrameTests {
     func frame(_ frame: SettingsFrame) async throws {
         let model = settingsModel()
         LarsalSettingsFrameState.apply(frame, model)
-        // The status probe answers on its own task: let it land first.
+        // The page's own tasks land first.
         try await Task.sleep(for: .milliseconds(50))
-        if frame == .ssh { #expect(model.sshStatus == frameSshStatus) }
         let shots = SnapshotTests()
         let size = NSRect(origin: .zero, size: CGSize(width: 900, height: 680))
         let host = NSHostingView(
@@ -362,17 +355,6 @@ struct LarsalSettingsTests {
         #expect(model.visiblePages.contains(.security) && model.visiblePages.contains(.keys))
         model.query = ""
         #expect(model.visiblePages == LarsalSettingsPage.allCases)
-    }
-
-    @Test("APP-01.31 the SSH status row asks only while S-SSH-01 is on")
-    func sshStatus() async throws {
-        let model = settingsModel()
-        #expect(model.sshStatus == nil)
-        model.setFlag("ssh.enabled", true)
-        for _ in 0..<40 where model.sshStatus == nil { try await Task.sleep(for: .milliseconds(25)) }
-        #expect(model.sshStatus == frameSshStatus)
-        model.setFlag("ssh.enabled", false)
-        #expect(model.sshStatus == nil)
     }
 
     @Test("S-ENTRY-02 reaches the delete question; LD-204 generator options persist in the store")

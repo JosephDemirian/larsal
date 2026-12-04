@@ -17,14 +17,23 @@ ignore = [
     # 0.16.1 (the latest) needs it for its "config" feature, which
     # uniffi_bindgen 0.32.2 turns on. Remove when UniFFI moves off it.
     { id = "RUSTSEC-2026-0374", reason = "build-time only, in the UniFFI bindings generator; no maintained release to move to (E5-S1)" },
-    # E24-S2: the Marvin timing attack on RSA private-key operations (decryption
-    # and signing) observed over a network; no version of rsa is patched. Larsal
-    # uses rsa only to make new RSA SSH keys (larsal-crypto ssh.rs, through
-    # ssh-key): no RSA decryption or signing runs in Larsal; signing stays in the
-    # agent E9 adds the key to. E24-S3 rules again before Larsal's own agent
-    # signs with RSA (a local socket of the same user). Round 2 (2026-11-20): the
-    # advisory copy still lists 0.10.0-rc.18, the shipped version, as affected.
-    { id = "RUSTSEC-2023-0071", reason = "rsa makes keys only (E24-S2): no RSA decryption or signing in Larsal; E24-S3 rules again before signing" },
+    # E24-S2, E24-S3a: the Marvin timing attack on RSA private-key operations
+    # (decryption and signing) observed over a network. The advisory (dated
+    # 2023-11-22; the cargo-deny copy read 2026-11-22) has `patched = []` and
+    # says "Still affected as of 2026-09-12: rsa 0.9.10 (latest stable) and
+    # rsa 0.10.0-rc.18 (latest)", so no release is patched and the ignore
+    # stays. Larsal signs RSA with rsa 0.10.0-rc.18, the version E24-S2
+    # vendored and its Checkers approved: the only stable line, 0.9.10, has
+    # the same open advisory and the older digest traits the vendored stack
+    # does not use, so it would protect nothing more. Since E24-S3a Larsal's
+    # own agent signs with RSA on a local socket of the same user, and only
+    # so: blinded, through the rng-taking sign with the OS random source on
+    # every signature (larsal-crypto ssh.rs sign_rsa; test
+    # e24_s17_each_rsa_signature_draws_from_the_random_source); only after the
+    # vault unlocked and only when the agent's rules allow (rsa-sha2-256 or
+    # rsa-sha2-512 asked for by flag; SHA-1 never). No RSA decryption runs in
+    # Larsal.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.10.0-rc.18, vendored by E24-S2: advisory of 2023-11-22, patched = [], Still affected as of 2026-09-12: rsa 0.9.10 (latest stable) and rsa 0.10.0-rc.18 (latest); Larsal only signs, blinded with the OS random source each time (test e24_s17_each_rsa_signature_draws_from_the_random_source), after unlock, rsa-sha2-256/512 only, on a local same-user socket; no decryption (E24-S3a)" },
 ]
 
 [licenses]

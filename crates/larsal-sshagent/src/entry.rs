@@ -2,9 +2,8 @@
 //! plan for a vault that unlocks (INT-06.4, INT-06.5, INT-06.8, INT-06.9,
 //! INT-06.22, R06-5).
 
-use crate::keyring::Place;
 use crate::settings::{SETTINGS_NAME, Settings, Source};
-use crate::{Error, Limits, MAX_KEY_SIZE, MAX_LIFETIME, SshKey};
+use crate::{Error, MAX_KEY_SIZE, MAX_LIFETIME, SshKey};
 use core::cell::Cell;
 use larsal_core::health::MASKED_TITLE;
 use larsal_core::refs;
@@ -32,7 +31,7 @@ pub fn has_ssh_key(vault: &Vault, entry: &Entry) -> Option<Settings> {
 /// `entry`'s Title as Larsal's texts may name it (LD-207, rule 4, LD-105):
 /// the mask the screen draws for hidden values when the Title is protected
 /// by its own flag or by the vault's (MOD-01.7, as larsal-core's `refs`
-/// masks). Records, MI06-18, MI06-19 and every message take this; the entry
+/// masks). The question, MI06-18 and every message take this; the entry
 /// stays reachable through its id.
 fn shown_title<'e>(vault: &Vault, entry: &'e Entry) -> &'e str {
     match entry.field("Title") {
@@ -213,43 +212,27 @@ impl EntryKey {
         &self.settings
     }
 
-    /// Which agent the key goes to: Larsal's own when it asks before each use
-    /// (INT-06.31), else the system agent.
+    /// The key asks before each use (INT-06.31, INT-06.34). E24-S3a
+    /// (LD-385): every key is served by Larsal's own agent; this says only
+    /// whether its agent asks first.
     #[must_use]
-    pub fn place(&self) -> Place {
-        if self.settings.confirm {
-            Place::Own
-        } else {
-            Place::System
+    pub fn asks(&self) -> bool {
+        self.settings.confirm
+    }
+
+    /// The key's lifetime in Larsal's agent (INT-06.20, INT-06.35): the
+    /// lifetime when its switch is on, 1 to 999,999,999 seconds, else
+    /// [`Error::Lifetime`] (MI06-17). E24-S3a (LD-387): there is no
+    /// remove-on-lock choice any more; every key leaves at lock.
+    pub fn lifetime(&self) -> Result<Option<u32>, Error> {
+        if !self.settings.use_lifetime {
+            return Ok(None);
         }
-    }
-
-    /// The record's remove-on-lock flag: always on for a key that asks
-    /// (INT-06.31, R06-1), else `RemoveAtDatabaseClose`.
-    #[must_use]
-    pub fn remove_on_lock(&self) -> bool {
-        self.settings.confirm || self.settings.remove_at_close
-    }
-
-    /// The limits for an add (INT-06.15, INT-06.20): the lifetime when its
-    /// switch is on, 1 to 999,999,999 seconds, else [`Error::Lifetime`]
-    /// (MI06-17). The confirm limit is never sent: such keys go to Larsal's
-    /// own agent (D-INT06-1 (b)).
-    pub fn limits(&self, sk_provider: Option<&str>) -> Result<Limits, Error> {
-        let lifetime = if self.settings.use_lifetime {
-            let s = u32::try_from(self.settings.lifetime).map_err(|_| Error::Lifetime)?;
-            if !(1..=MAX_LIFETIME).contains(&s) {
-                return Err(Error::Lifetime);
-            }
-            Some(s)
-        } else {
-            None
-        };
-        Ok(Limits {
-            lifetime,
-            confirm: false,
-            sk_provider: sk_provider.map(str::to_owned),
-        })
+        let s = u32::try_from(self.settings.lifetime).map_err(|_| Error::Lifetime)?;
+        if !(1..=MAX_LIFETIME).contains(&s) {
+            return Err(Error::Lifetime);
+        }
+        Ok(Some(s))
     }
 
     /// Decrypts the key in memory (INT-06.9) with `entry`'s Password field
@@ -346,10 +329,11 @@ pub struct Step {
 /// The entries whose keys Larsal adds when `vault` unlocks (INT-06.22), in
 /// tree order (a group's own entries, then its subgroups, depth first),
 /// outside the recycle bin, with an SSH key (INT-06.4) and "Add the key when
-/// the vault unlocks" on. Each step's [`EntryKey::place`] says the agent.
-/// R06-5 (LD-175): a key lives in one agent only and an asking entry wins,
-/// so a step that does not ask is left out when another step with the same
-/// public key asks. Keys are read here (public parts only, no passphrase).
+/// the vault unlocks" on. Every key loads into Larsal's own agent (LD-385);
+/// [`EntryKey::asks`] says whether it asks first. R06-5 (LD-175): a key is
+/// loaded once and an asking entry wins, so a step that does not ask is left
+/// out when another step with the same public key asks. Keys are read here
+/// (public parts only, no passphrase).
 #[must_use]
 pub fn unlock_plan(vault: &Vault, vault_dir: &Path) -> Vec<Step> {
     let mut steps: Vec<Step> = vault
@@ -367,11 +351,11 @@ pub fn unlock_plan(vault: &Vault, vault_dir: &Path) -> Vec<Step> {
     let asking: Vec<Vec<u8>> = steps
         .iter()
         .filter_map(|s| s.key.as_ref().ok())
-        .filter(|k| k.place() == Place::Own)
+        .filter(|k| k.asks())
         .map(|k| k.key().public_blob().to_vec())
         .collect();
     steps.retain(|s| match &s.key {
-        Ok(k) => k.place() == Place::Own || !asking.iter().any(|b| b == k.key().public_blob()),
+        Ok(k) => k.asks() || !asking.iter().any(|b| b == k.key().public_blob()),
         Err(_) => true,
     });
     steps

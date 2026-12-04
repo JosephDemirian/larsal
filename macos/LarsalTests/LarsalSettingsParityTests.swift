@@ -131,17 +131,28 @@ struct LarsalSettingsParityTests {
         #expect(model.isDisabled("browser.safari"), "INT-01.15: this test build has no team id")
     }
 
-    @Test("Parity settings-settings-ssh-agent: the switch shows the status row; the socket waits for W-05")
+    @Test("Parity e24-s1-ssh-agent (E24-S3a): Larsal's socket, the setup line, Copy Setup Line and MI06-39")
     func ssh() async throws {
-        let model = settingsModel()
+        let session = Session()
+        let model = settingsModel(session)
         model.go(.ssh)
         let screen = SettingsScreen(model)
         await screen.settle()
+        #expect(screen.enabled("Copy Setup Line") == false, "APP-01.5: off with the switch")
         try await screen.press("SSH")
         #expect(model.flag("ssh.enabled"))
-        for _ in 0..<40 where model.sshStatus == nil { try await Task.sleep(for: .milliseconds(25)) }
-        #expect(model.sshStatus == frameSshStatus)
-        #expect(screen.enabled("Socket") == false)
+        let socket = LarsalSettingsSshPage.shown(model.sshInfo.socket)
+        #expect(socket == "~/Library/Application Support/Larsal/agent.sock", "the frame's words: \(socket)")
+        #expect(screen.node(socket) != nil, "the Socket row")
+        #expect(screen.node("IdentityAgent \"\(socket)\"") != nil, "the setup line")
+        #expect(screen.node(LarsalSettingsSshPage.disclosure) != nil, "MI06-39")
+        #expect(screen.enabled("Review Program Approvals…") == false, "E24-S3b")
+        // The retired system-agent rows are gone (LD-385).
+        #expect(screen.node("Status") == nil && screen.node("Security key provider") == nil)
+        try await screen.press("Copy Setup Line")
+        #expect(model.sshCopied)
+        #expect(screen.node("Setup line copied.") != nil, "MI06-32's note")
+        PasteboardProof.expectOnlyPrivate(session)
     }
 
     @Test("Parity w-15-larsal-settings: INT-08.26's three switches edit; no signer or Generate (option b only)")

@@ -1,14 +1,15 @@
-//! E9-S2 wiring: the session's SSH agent work (spec INT-06) through
-//! larsal-ffi's exports, on demo vaults made here, against throwaway
-//! `ssh-agent` processes and fake agents in /tmp (each stopped by its PID).
-//! Never the user's own agent: S-SSH-02 always names a throwaway or a
-//! missing socket, so `SSH_AUTH_SOCK` is never read; Larsal's own agent gets a
-//! /tmp socket and a throwaway `known_hosts`. Test names carry the rule.
+//! E9-S2 and E24-S3a wiring: the session's SSH agent work (spec INT-06)
+//! through larsal-ffi's exports, on demo vaults made here, against Larsal's
+//! own agent on a /tmp socket with a throwaway `known_hosts`. Larsal is no
+//! other agent's client (LD-385): the one test that names another agent
+//! runs the session in a child process whose `SSH_AUTH_SOCK` is a decoy
+//! agent, and counts the decoy's connections. Never the user's own agent.
+//! Test names carry the rule.
 
 #[path = "../../larsal-sshagent/tests/common/mod.rs"]
 mod common;
 
-use common::{Dir, K1, PASS, Throwaway, read_msg, run, s, silent, timed, tool};
+use common::{Decoy, Dir, K1, PASS, identities, read_msg, run, s, timed, tool, unrelated_blob};
 use larsal_crypto::kdf::Host;
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_ffi::session::{Session, UnlockResult};
@@ -19,10 +20,10 @@ use larsal_format::{Saved, save};
 use larsal_model::entry::Field;
 use larsal_model::{Argon2Kind, Attachment, Encryption, Entry, Group, Kdf, Time, Uuid, Vault};
 use larsal_sshagent::{SETTINGS_NAME, Settings, Source, SshKey};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -154,18 +155,16 @@ fn vault_file_with(dir: &Dir, entries: Vec<Entry>, edit: impl FnOnce(&mut Vault)
     path.to_string_lossy().into_owned()
 }
 
-/// A test session with the feature on: the system agent at `agent`, Larsal's
-/// own agent at `dir/Larsal/agent.sock` with a throwaway `known_hosts`.
-fn session(dir: &Dir, agent: &Path, question_time: Duration) -> Arc<Session> {
+/// A test session with the feature on: Larsal's own agent at
+/// `dir/Larsal/agent.sock` with a throwaway `known_hosts`.
+fn session(dir: &Dir, question_time: Duration) -> Arc<Session> {
     let session = Session::new();
     session.set_ssh_options(
         dir.join("Larsal/agent.sock"),
         dir.join("known_hosts"),
         question_time,
     );
-    session
-        .set_ssh_agent(true, agent.to_string_lossy().into_owned(), String::new())
-        .unwrap();
+    session.set_ssh_agent(true);
     session
 }
 
@@ -178,13 +177,17 @@ fn unlock(session: &Session, path: &str) -> u64 {
     id
 }
 
-/// One raw connection to Larsal's socket.
-fn call(stream: &mut UnixStream, body: &[u8]) -> Vec<u8> {
+/// One request on an open connection to Larsal's socket.
+fn call_on(stream: &mut UnixStream, body: &[u8]) -> Vec<u8> {
     stream
         .write_all(&u32::try_from(body.len()).unwrap().to_be_bytes())
         .unwrap();
     stream.write_all(body).unwrap();
     read_msg(stream)
+}
+
+fn sign_request(key: &[u8]) -> Vec<u8> {
+    [&[13u8][..], &s(key), &s(b"demo data"), &0u32.to_be_bytes()].concat()
 }
 
 /// Sends a sign request for `key` on Larsal's socket from another thread.
@@ -193,8 +196,8 @@ fn sign_later(dir: &Dir, key: &[u8]) -> thread::JoinHandle<Vec<u8>> {
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let body = [&[13u8][..], &s(key), &s(b"demo data"), &0u32.to_be_bytes()].concat();
-    thread::spawn(move || call(&mut stream, &body))
+    let body = sign_request(key);
+    thread::spawn(move || call_on(&mut stream, &body))
 }
 
 /// The question once the window can read it.
@@ -209,56 +212,60 @@ fn question(session: &Session) -> larsal_ffi::ssh::SshQuestion {
     }
 }
 
+/// The public blobs Larsal's own agent lists (request 11), in order.
+fn own(dir: &Dir) -> Vec<Vec<u8>> {
+    identities(&common::call(&dir.join("Larsal/agent.sock"), &[11]))
+        .into_iter()
+        .map(|(blob, _)| blob)
+        .collect()
+}
+
+/// K1e protected again with 200 bcrypt rounds: its decryption takes long
+/// enough to land a lock, a turn-off or a look inside it.
+fn slow_key(dir: &Dir) -> Vec<u8> {
+    let rounds = ["-q", "-p", "-P", PASS, "-N", PASS, "-a", "200", "-f", "k1e"];
+    assert!(run(tool("ssh-keygen", &dir.0).args(rounds)));
+    std::fs::read(dir.join("k1e")).unwrap()
+}
+
+/// How long this thread takes to decrypt `key` itself, asserted to be long
+/// enough for the tests that land something inside Larsal's decryption.
+fn decrypt_time(key: &[u8]) -> Duration {
+    let t0 = Instant::now();
+    SshKey::read(key)
+        .unwrap()
+        .unlock(&common::pass(PASS))
+        .unwrap();
+    let took = t0.elapsed();
+    assert!(
+        took > Duration::from_millis(600),
+        "the key decrypts too fast to land anything inside: {took:?}"
+    );
+    took
+}
+
 #[test]
-fn int06_22_unlock_adds_off_the_calling_thread_and_mi06_18_names_the_failures() {
+fn int06_22_unlock_loads_off_the_calling_thread_and_mi06_18_names_the_failures() {
     let _t = timed();
     let dir = Dir::new("f");
-    let (k1e, _) = keys(&dir);
-    // A fake agent that answers the add only after the unlock returned
-    // (F-092: an event, not a wall-clock bound that a busy Mac breaks). An
-    // unlock that waited for the agent gives up after the agent client's
-    // 2 s `TIMEOUT` (larsal-sshagent agent.rs) and closes the socket, so the
-    // fake's late answer fails and the test fails at `fake.join()`.
-    let listener = UnixListener::bind(dir.join("slow")).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (go, wait) = std::sync::mpsc::channel::<()>();
-    let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = Arc::clone(&answered);
-    let fake = thread::spawn(move || {
-        let t0 = Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                // Nobody came: no add was sent.
-                Err(_) if t0.elapsed() > Duration::from_secs(10) => return 0,
-                Err(_) => thread::sleep(Duration::from_millis(10)),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        let _ = wait.recv_timeout(Duration::from_secs(30));
-        let msg = read_msg(&mut stream);
-        seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        stream.write_all(&[0, 0, 0, 1, 6]).unwrap();
-        // Open until Larsal closes, as an agent does.
-        let _ = stream.read_to_end(&mut Vec::new());
-        msg[0]
-    });
+    keys(&dir);
+    let slow = slow_key(&dir);
     let path = vault_file(
         &dir,
         vec![
-            ssh_entry(1, E1, PASS, k1e, |_| {}),
+            ssh_entry(1, E1, PASS, slow.clone(), |_| {}),
             ssh_entry(2, "Old key", "", b"not a key".to_vec(), |_| {}),
         ],
     );
-    let session = session(&dir, &dir.join("slow"), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     unlock(&session, &path);
-    assert!(
-        !answered.load(std::sync::atomic::Ordering::SeqCst),
-        "unlock waited for the agent"
-    );
-    let _ = go.send(());
+    // The unlock returned while Larsal's own thread still decrypts the key
+    // (over 600 ms, measured below; a busy Mac only makes it longer).
+    let at_return = own(&dir);
+    decrypt_time(&slow);
     session.ssh_settled();
-    assert_eq!(fake.join().unwrap(), 17, "K1e was added (message 17)");
+    assert!(at_return.is_empty(), "the unlock waited for the key");
+    assert_eq!(own(&dir), [blob(&slow)], "loaded off the calling thread");
     let failures = session.take_ssh_failures();
     assert_eq!(
         failures,
@@ -279,7 +286,6 @@ fn ld203_5_otp_field_as_key_passphrase_gives_mi06_14() {
     let _t = timed();
     let dir = Dir::new("o");
     let (k1e, _) = keys(&dir);
-    let system = Throwaway::start();
     let mut e = ssh_entry(1, E1, "{S:otp}", k1e, |_| {});
     e.set_field(
         "otp".into(),
@@ -289,7 +295,7 @@ fn ld203_5_otp_field_as_key_passphrase_gives_mi06_14() {
         },
     );
     let path = vault_file(&dir, vec![e]);
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     unlock(&session, &path);
     session.ssh_settled();
     let failures = session.take_ssh_failures();
@@ -298,15 +304,17 @@ fn ld203_5_otp_field_as_key_passphrase_gives_mi06_14() {
         ["MI06-14"],
         "{failures:?}"
     );
-    assert!(system.blobs().is_empty());
+    assert!(own(&dir).is_empty());
 }
 
+/// INT-06.24, E24-S15 (INT-06.E24.15, LD-387): the lock drops every key of
+/// the vault, the one marked remove-on-lock and the one that is not; a
+/// second lock finds nothing; the next unlock loads both again.
 #[test]
-fn int06_24_lock_removes_marked_keys_within_1_s_and_keeps_the_rest() {
+fn int06_24_e24_s15_lock_removes_every_key_whatever_remove_on_lock() {
     let _t = timed();
     let dir = Dir::new("l");
     let (k1e, k2) = keys(&dir);
-    let system = Throwaway::start();
     let path = vault_file(
         &dir,
         vec![
@@ -314,28 +322,20 @@ fn int06_24_lock_removes_marked_keys_within_1_s_and_keeps_the_rest() {
             ssh_entry(2, "File key", "", k2.clone(), |_| {}),
         ],
     );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     let id = unlock(&session, &path);
     session.ssh_settled();
-    assert_eq!(system.blobs(), [blob(&k1e), blob(&k2)]);
-    let t0 = Instant::now();
+    assert_eq!(own(&dir), [blob(&k1e), blob(&k2)]);
     session.lock(id).unwrap();
-    // F-108: the removals run on their own thread; within 1 s all the same.
-    session.ssh_settled();
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
-    assert_eq!(system.blobs(), [blob(&k2)], "AT-H01");
-    // The records went with the lock: a second lock removes nothing.
-    system
-        .agent
-        .add(
-            &common::k1_unlocked(),
-            "again",
-            &larsal_sshagent::Limits::default(),
-        )
-        .unwrap();
+    assert!(own(&dir).is_empty(), "LD-387: every key leaves at lock");
     session.lock(id).unwrap();
+    assert!(own(&dir).is_empty());
+    assert_eq!(
+        session.unlock(id, Some(VAULT_PASS.into()), None),
+        Ok(UnlockResult::Unlocked)
+    );
     session.ssh_settled();
-    assert_eq!(system.blobs().len(), 2);
+    assert_eq!(own(&dir), [blob(&k1e), blob(&k2)]);
 }
 
 #[test]
@@ -343,130 +343,103 @@ fn int06_24_close_and_lock_all_do_the_same() {
     let _t = timed();
     let dir = Dir::new("c");
     let (k1e, _) = keys(&dir);
-    let system = Throwaway::start();
-    let path = vault_file(
-        &dir,
-        vec![ssh_entry(1, E1, PASS, k1e, |s| s.remove_at_close = true)],
-    );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let path = vault_file(&dir, vec![ssh_entry(1, E1, PASS, k1e, |_| {})]);
+    let session = session(&dir, Duration::from_secs(60));
     let id = unlock(&session, &path);
     session.ssh_settled();
-    assert_eq!(system.blobs().len(), 1);
+    assert_eq!(own(&dir).len(), 1);
     session.close(id).unwrap();
-    session.ssh_settled();
-    assert!(system.blobs().is_empty(), "close");
+    assert!(own(&dir).is_empty(), "close");
     unlock(&session, &path);
     session.ssh_settled();
-    assert_eq!(system.blobs().len(), 1);
+    assert_eq!(own(&dir).len(), 1);
     session.lock_all();
-    session.ssh_settled();
-    assert!(system.blobs().is_empty(), "lock all");
+    assert!(own(&dir).is_empty(), "lock all");
 }
 
-/// F-108: a system agent that never answers does not hold the lock, which
-/// the window calls on the main thread: the vault locks at once, the marked
-/// keys' removal ends on its own thread (one 2 s wait for both keys), and
-/// MI06-19 names them.
+/// E24-S15 (INT-06.E24.15, LD-387): lock, lock-all and close drop the
+/// vault's SSH keys before they wait for the session's state, so a save or
+/// any slow work holding the state never delays the revocation. With the
+/// state held, each of them has already emptied Larsal's agent and
+/// refuses a signature while it still waits; it ends once the state is
+/// free.
 #[test]
-fn f_108_a_silent_agent_never_holds_the_lock() {
+fn e24_s15_ld387_the_lock_drops_ssh_keys_before_it_waits_for_the_vault() {
     let _t = timed();
     let dir = Dir::new("h");
-    let (k1e, k2) = keys(&dir);
-    let mut system = Throwaway::start();
-    let path = vault_file(
-        &dir,
-        vec![
-            ssh_entry(1, E1, PASS, k1e, |s| s.remove_at_close = true),
-            ssh_entry(2, "File key", "", k2, |s| s.remove_at_close = true),
-        ],
-    );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
-    let id = unlock(&session, &path);
-    session.ssh_settled();
-    assert_eq!(system.blobs().len(), 2);
-    let socket = system.agent.path().to_owned();
-    system.child.kill().unwrap();
-    system.child.wait().unwrap();
-    let _ = std::fs::remove_file(&socket);
-    let hung = silent(&socket);
-    let t0 = Instant::now();
-    session.lock(id).unwrap();
-    let took = t0.elapsed();
-    assert!(took < Duration::from_secs(1), "the lock waited: {took:?}");
-    assert!(session.vaults().iter().all(|v| v.locked));
-    session.ssh_settled();
-    assert_eq!(hung.connections(), 1);
-    let banner = session.take_banner().unwrap_or_default();
-    assert!(
-        banner.contains(E1) && banner.contains("File key"),
-        "{banner}"
-    );
-}
-
-/// F-108, INT-06.25: quit waits for the lock's removals, so Larsal never ends
-/// before the marked keys leave the system agent: when `stop_ssh_agent`
-/// returns, the silent agent's MI06-19 is already set.
-#[test]
-fn f_108_quit_waits_for_the_locks_removals() {
-    let _t = timed();
-    let dir = Dir::new("w");
     let (_, k2) = keys(&dir);
-    let mut system = Throwaway::start();
-    let path = vault_file(
-        &dir,
-        vec![ssh_entry(2, "File key", "", k2, |s| {
-            s.remove_at_close = true
-        })],
-    );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
-    unlock(&session, &path);
-    session.ssh_settled();
-    let socket = system.agent.path().to_owned();
-    system.child.kill().unwrap();
-    system.child.wait().unwrap();
-    let _ = std::fs::remove_file(&socket);
-    let _hung = silent(&socket);
-    // Quit as the window does it, with no ssh_settled.
-    session.lock_all();
-    session.stop_ssh_agent();
-    let banner = session.take_banner().unwrap_or_default();
-    assert!(
-        banner.contains("File key"),
-        "quit did not wait for the removal: {banner:?}"
-    );
+    let path = vault_file(&dir, vec![ssh_entry(2, "File key", "", k2.clone(), |_| {})]);
+    let session = session(&dir, Duration::from_secs(60));
+    let id = unlock(&session, &path);
+    type Step = fn(&Session, u64);
+    let steps: [(&str, Step); 3] = [
+        ("lock", |s, id| s.lock(id).unwrap()),
+        ("lock all", |s, _| s.lock_all()),
+        ("close", |s, id| s.close(id).unwrap()),
+    ];
+    for (name, step) in steps {
+        session.ssh_settled();
+        assert_eq!(own(&dir), [blob(&k2)], "{name}: loaded");
+        let held = session.hold_state_for_tests();
+        let s = Arc::clone(&session);
+        let lock = thread::spawn(move || step(&s, id));
+        let t0 = Instant::now();
+        while !own(&dir).is_empty() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "{name}: the key stayed while the lock waited for the state"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let refused = common::call(&dir.join("Larsal/agent.sock"), &sign_request(&blob(&k2)));
+        assert!(!lock.is_finished(), "{name}: the lock did not wait");
+        drop(held);
+        lock.join().unwrap();
+        assert_eq!(refused, [5], "{name}: a signature after the lock began");
+        if name == "close" {
+            assert!(session.vaults().is_empty());
+        } else {
+            assert!(session.vaults().iter().all(|v| v.locked), "{name}");
+            assert_eq!(
+                session.unlock(id, Some(VAULT_PASS.into()), None),
+                Ok(UnlockResult::Unlocked)
+            );
+        }
+    }
 }
 
+/// INT-06.25 with LD-387: quit locks every vault, so Larsal's agent is
+/// empty before it stops; then its socket goes.
 #[test]
-fn int06_25_quit_keeps_unmarked_keys_and_removes_apps_socket() {
+fn int06_25_quit_removes_every_key_and_larsals_socket() {
     let _t = timed();
     let dir = Dir::new("q");
     let (k1e, k2) = keys(&dir);
-    let system = Throwaway::start();
     let path = vault_file(
         &dir,
         vec![
             ssh_entry(1, E1, PASS, k1e, |s| s.confirm = true),
-            ssh_entry(2, "File key", "", k2.clone(), |_| {}),
+            ssh_entry(2, "File key", "", k2, |_| {}),
         ],
     );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     unlock(&session, &path);
     session.ssh_settled();
-    assert!(dir.join("Larsal/agent.sock").exists());
+    assert_eq!(own(&dir).len(), 2);
     // Quit as the window does it: lock every vault, then stop Larsal's agent.
     session.lock_all();
+    assert!(own(&dir).is_empty());
     session.stop_ssh_agent();
-    assert_eq!(system.blobs(), [blob(&k2)]);
     assert!(!dir.join("Larsal/agent.sock").exists());
 }
 
+/// INT-06.21: while the feature is off no socket is opened and no key is
+/// loaded; turned on later, Larsal's agent holds nothing of that unlock.
 #[test]
-fn int06_21_feature_off_contacts_no_agent_and_opens_no_socket() {
+fn int06_21_feature_off_opens_no_socket_and_loads_nothing() {
     let _t = timed();
     let dir = Dir::new("n");
     let (k1e, _) = keys(&dir);
-    let listener = UnixListener::bind(dir.join("count")).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let path = vault_file(&dir, vec![ssh_entry(1, E1, PASS, k1e, |_| {})]);
     let session = Session::new();
     session.set_ssh_options(
@@ -474,36 +447,74 @@ fn int06_21_feature_off_contacts_no_agent_and_opens_no_socket() {
         dir.join("known_hosts"),
         Duration::from_secs(60),
     );
-    session
-        .set_ssh_agent(
-            false,
-            dir.join("count").to_string_lossy().into(),
-            String::new(),
-        )
-        .unwrap();
+    session.set_ssh_agent(false);
     let id = unlock(&session, &path);
     session.ssh_settled();
-    session.lock(id).unwrap();
-    assert!(listener.accept().is_err(), "an agent was contacted");
     assert!(!dir.join("Larsal/agent.sock").exists());
-    assert_eq!(session.ssh_agent_info(), None);
+    let info = session.ssh_agent_info();
+    assert!(!info.running && info.error.is_none(), "{info:?}");
+    session.set_ssh_agent(true);
+    assert!(own(&dir).is_empty());
+    session.lock(id).unwrap();
+    session.stop_ssh_agent();
 }
 
+/// E24-S07 and E24-S15 (lead ruling (D), C1-04; Checker 1's probe turned
+/// round): while Larsal's agent cannot start (a file in its socket's place),
+/// an unlock decrypts and holds nothing; once a start succeeds, the vault's
+/// keys load from its next unlock on.
 #[test]
-fn int06_26_turning_off_removes_every_key_app_added_and_stops_apps_agent() {
+fn e24_s07_s15_an_unlock_while_the_agent_cannot_start_loads_nothing() {
+    let _t = timed();
+    let dir = Dir::new("n");
+    let (_, k2) = keys(&dir);
+    let path = vault_file(&dir, vec![ssh_entry(1, E1, "", k2.clone(), |_| {})]);
+    std::fs::create_dir_all(dir.join("Larsal")).unwrap();
+    std::fs::write(dir.join("Larsal/agent.sock"), b"in the way").unwrap();
+    let session = session(&dir, Duration::from_secs(60));
+    let info = session.ssh_agent_info();
+    assert!(!info.running && info.error.is_some(), "{info:?}");
+    let id = unlock(&session, &path);
+    session.ssh_settled();
+    assert_eq!(
+        std::fs::read(dir.join("Larsal/agent.sock")).unwrap(),
+        b"in the way"
+    );
+    std::fs::remove_file(dir.join("Larsal/agent.sock")).unwrap();
+    session.set_ssh_agent(true);
+    assert!(session.ssh_agent_info().running);
+    assert!(
+        own(&dir).is_empty(),
+        "held since an unlock made while no agent ran"
+    );
+    session.lock(id).unwrap();
+    assert_eq!(
+        session.unlock(id, Some(VAULT_PASS.into()), None),
+        Ok(UnlockResult::Unlocked)
+    );
+    session.ssh_settled();
+    assert_eq!(own(&dir), [blob(&k2)], "the next unlock loads it");
+    session.lock(id).unwrap();
+    assert!(own(&dir).is_empty());
+    session.stop_ssh_agent();
+}
+
+/// INT-06.26: turning the feature off empties Larsal's agent and closes its
+/// socket; turned on again, it holds nothing until the next unlock.
+#[test]
+fn int06_26_turning_off_empties_larsals_agent_and_closes_its_socket() {
     let _t = timed();
     let dir = Dir::new("t");
-    let (k1e, k2) = keys(&dir);
-    let system = Throwaway::start();
+    let (k1e, _) = keys(&dir);
     let path = vault_file(
         &dir,
         vec![ssh_entry(1, E1, PASS, k1e.clone(), |s| {
             s.remove_at_close = true
         })],
     );
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
-    let info = session.ssh_agent_info().unwrap();
-    assert_eq!(info.error, None, "Ready");
+    let session = session(&dir, Duration::from_secs(60));
+    let info = session.ssh_agent_info();
+    assert!(info.running && info.error.is_none(), "Ready: {info:?}");
     assert_eq!(
         info.setup_line,
         format!(
@@ -513,43 +524,34 @@ fn int06_26_turning_off_removes_every_key_app_added_and_stops_apps_agent() {
     );
     unlock(&session, &path);
     session.ssh_settled();
-    // K2 comes from another program (LD-63): it stays.
-    assert!(run(system.tool("ssh-add").arg(dir.join("k2"))));
-    assert_eq!(system.blobs().len(), 2);
-    session
-        .set_ssh_agent(
-            false,
-            system.agent.path().to_string_lossy().into(),
-            String::new(),
-        )
-        .unwrap();
-    assert_eq!(system.blobs(), [blob(&k2)]);
+    assert_eq!(own(&dir), [blob(&k1e)]);
+    session.set_ssh_agent(false);
     assert!(!dir.join("Larsal/agent.sock").exists());
+    let off = session.ssh_agent_info();
+    assert!(!off.running && off.setup_line == info.setup_line, "{off:?}");
+    session.set_ssh_agent(true);
+    assert!(own(&dir).is_empty(), "a key outlived the turn-off");
 }
 
 /// E1 asks before each use; Larsal's agent holds it once the vault unlocks.
-fn asking(tag: &str, question_time: Duration) -> (Dir, Throwaway, Arc<Session>, u64, Vec<u8>) {
+fn asking(tag: &str, question_time: Duration) -> (Dir, Arc<Session>, u64, Vec<u8>) {
     let dir = Dir::new(tag);
     let (k1e, _) = keys(&dir);
-    let system = Throwaway::start();
     let path = vault_file(
         &dir,
         vec![ssh_entry(1, E1, PASS, k1e.clone(), |s| s.confirm = true)],
     );
-    let session = session(&dir, system.agent.path(), question_time);
+    let session = session(&dir, question_time);
     let id = unlock(&session, &path);
     session.ssh_settled();
-    assert!(
-        system.blobs().is_empty(),
-        "INT-06.31: never in the system agent"
-    );
-    (dir, system, session, id, blob(&k1e))
+    assert_eq!(own(&dir), [blob(&k1e)], "INT-06.31: in Larsal's agent");
+    (dir, session, id, blob(&k1e))
 }
 
 #[test]
 fn int06_34_the_window_answers_allow_once_signs_and_deny_refuses() {
     let _t = timed();
-    let (dir, _system, session, _, key) = asking("a", Duration::from_secs(60));
+    let (dir, session, _, key) = asking("a", Duration::from_secs(60));
     let reply = sign_later(&dir, &key);
     let q = question(&session);
     assert_eq!(q.heading, format!("Allow a program to use “{E1}”?"));
@@ -569,7 +571,7 @@ fn int06_34_the_window_answers_allow_once_signs_and_deny_refuses() {
 #[test]
 fn int06_34_sr16_lock_closes_the_question_as_deny() {
     let _t = timed();
-    let (dir, _system, session, id, key) = asking("k", Duration::from_secs(60));
+    let (dir, session, id, key) = asking("k", Duration::from_secs(60));
     let reply = sign_later(&dir, &key);
     question(&session);
     let t0 = Instant::now();
@@ -585,16 +587,13 @@ fn int06_34_sr16_lock_closes_the_question_as_deny() {
 #[test]
 fn int06_34_a_new_agent_asks_again_after_a_lock_ended_a_question() {
     let _t = timed();
-    let (dir, system, session, id, key) = asking("r", Duration::from_secs(60));
+    let (dir, session, id, key) = asking("r", Duration::from_secs(60));
     let reply = sign_later(&dir, &key);
     question(&session);
     session.lock(id).unwrap();
     assert_eq!(reply.join().unwrap(), [5]);
-    let agent = system.agent.path().to_string_lossy().into_owned();
-    session
-        .set_ssh_agent(false, agent.clone(), String::new())
-        .unwrap();
-    session.set_ssh_agent(true, agent, String::new()).unwrap();
+    session.set_ssh_agent(false);
+    session.set_ssh_agent(true);
     assert_eq!(
         session.unlock(id, Some(VAULT_PASS.into()), None),
         Ok(UnlockResult::Unlocked)
@@ -609,7 +608,7 @@ fn int06_34_a_new_agent_asks_again_after_a_lock_ended_a_question() {
 #[test]
 fn int06_34_no_answer_within_the_question_time_is_deny() {
     let _t = timed();
-    let (dir, _system, session, _, key) = asking("w", Duration::from_secs(1));
+    let (dir, session, _, key) = asking("w", Duration::from_secs(1));
     let reply = sign_later(&dir, &key);
     let q = question(&session);
     let t0 = Instant::now();
@@ -620,100 +619,76 @@ fn int06_34_no_answer_within_the_question_time_is_deny() {
     assert_eq!(session.ssh_question(), None);
 }
 
-/// AT-H01 and INT-06.31 while a key decrypts: K1 protected with 200 bcrypt
-/// rounds (`edit` picks its agent), and `end` (a lock or the turn-off; it
-/// gets the system agent's socket) lands 300 ms after the unlock, while Larsal decrypts it. The test then
-/// decrypts the same key itself, which ends after Larsal's own decryption, and
-/// waits 0.5 s more for an add that should not come.
+/// AT-H01 and INT-06.31 while a key decrypts: the slow key (`edit` picks
+/// its settings), and `end` (a lock or the turn-off) lands 300 ms after the
+/// unlock, while Larsal decrypts it. The test then decrypts the same key
+/// itself, which ends after Larsal's own decryption, and waits 0.5 s more
+/// for a load that should not come.
 fn end_while_decrypting(
     tag: &str,
     edit: impl FnOnce(&mut Settings),
-    end: impl FnOnce(&Session, u64, &Path),
-) -> (Dir, Throwaway, Arc<Session>) {
+    end: impl FnOnce(&Session, u64),
+) -> (Dir, Arc<Session>) {
     let dir = Dir::new(tag);
     keys(&dir);
-    let rounds = ["-q", "-p", "-P", PASS, "-N", PASS, "-a", "200", "-f", "k1e"];
-    assert!(run(tool("ssh-keygen", &dir.0).args(rounds)));
-    let slow = std::fs::read(dir.join("k1e")).unwrap();
-    let system = Throwaway::start();
+    let slow = slow_key(&dir);
     let path = vault_file(&dir, vec![ssh_entry(1, E1, PASS, slow.clone(), edit)]);
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     let id = unlock(&session, &path);
     thread::sleep(Duration::from_millis(300));
-    end(&session, id, system.agent.path());
-    let t0 = Instant::now();
-    SshKey::read(&slow)
-        .unwrap()
-        .unlock(&common::pass(PASS))
-        .unwrap();
-    assert!(
-        t0.elapsed() > Duration::from_millis(600),
-        "the key decrypts too fast to land the lock inside: {:?}",
-        t0.elapsed()
-    );
+    end(&session, id);
+    decrypt_time(&slow);
     thread::sleep(Duration::from_millis(500));
-    (dir, system, session)
-}
-
-/// The number of keys Larsal's own agent lists (request 11).
-fn own_count(dir: &Dir) -> u32 {
-    let mut stream = UnixStream::connect(dir.join("Larsal/agent.sock")).unwrap();
-    let reply = call(&mut stream, &[11]);
-    assert_eq!(reply[0], 12);
-    u32::from_be_bytes(reply[1..5].try_into().unwrap())
+    session.ssh_settled();
+    (dir, session)
 }
 
 #[test]
-fn int06_24_at_h01_a_lock_during_decryption_adds_nothing_to_the_system_agent() {
+fn int06_24_at_h01_a_lock_during_decryption_loads_nothing() {
     let _t = timed();
-    let (_dir, system, _session) = end_while_decrypting(
+    let (dir, _session) = end_while_decrypting(
         "ds",
         |s| s.remove_at_close = true,
-        |session, id, _| session.lock(id).unwrap(),
+        |session, id| session.lock(id).unwrap(),
     );
-    assert!(system.blobs().is_empty(), "AT-H01: added after the lock");
+    assert!(own(&dir).is_empty(), "AT-H01: loaded after the lock");
 }
 
 #[test]
 fn int06_31_a_lock_during_decryption_adds_nothing_to_apps_agent() {
     let _t = timed();
-    let (dir, _system, _session) = end_while_decrypting(
+    let (dir, _session) = end_while_decrypting(
         "do",
         |s| s.confirm = true,
-        |session, id, _| session.lock(id).unwrap(),
+        |session, id| session.lock(id).unwrap(),
     );
-    assert_eq!(own_count(&dir), 0, "AT-C01: a key of a locked vault");
+    assert!(own(&dir).is_empty(), "AT-C01: a key of a locked vault");
 }
 
 #[test]
 fn int06_26_turning_off_during_decryption_adds_nothing() {
     let _t = timed();
-    let (_dir, system, _session) = end_while_decrypting(
-        "dt",
-        |_| {},
-        |session, _, agent| {
-            // The throwaway stays named, so a late add would reach it.
-            let agent = agent.to_string_lossy().into_owned();
-            session.set_ssh_agent(false, agent, String::new()).unwrap();
-        },
-    );
-    assert!(system.blobs().is_empty(), "added after the turn-off");
+    let (dir, session) =
+        end_while_decrypting("dt", |_| {}, |session, _| session.set_ssh_agent(false));
+    session.set_ssh_agent(true);
+    assert!(own(&dir).is_empty(), "loaded after the turn-off");
 }
 
 /// LD-207: three entries whose Title is protected by its own flag (`own`)
 /// or by the vault's flag (a saved vault marks the field too, so the flag
-/// alone is tested on a vault in memory in larsal-sshagent): one whose key attachment is missing (MI06-06),
-/// one that asks (`ask`, its key and password; Larsal calls the key `name`),
-/// and one marked remove-on-lock in the system agent. The failure, MI06-18,
-/// the question and MI06-19 carry the mask, never a title.
-fn protected_titles(tag: &str, own: bool, edit_keys: impl FnOnce(&Dir)) {
+/// alone is tested on a vault in memory in larsal-sshagent): one whose key
+/// attachment is missing (MI06-06), one that asks (`ask`, its key and
+/// password; Larsal calls the key `name`), and one ordinary key. The
+/// failure, MI06-18 and the question carry the mask, never a title; the
+/// lock shows nothing.
+fn protected_titles(tag: &str, own_flag: bool, edit_keys: impl FnOnce(&Dir)) {
     let mask = larsal_core::health::MASKED_TITLE;
     let dir = Dir::new(tag);
     keys(&dir);
     edit_keys(&dir);
     let k1e = std::fs::read(dir.join("k1e")).unwrap();
     let k2 = std::fs::read(dir.join("k2")).unwrap();
-    let (ask, ask_pass, file, file_pass, name) = if own {
+    let (ask, ask_pass, file, file_pass, name) = if own_flag {
         (k1e, PASS, k2, "", "demo@app".to_owned())
     } else {
         let name = SshKey::read(&k2).unwrap().fingerprint().to_owned();
@@ -725,7 +700,7 @@ fn protected_titles(tag: &str, own: bool, edit_keys: impl FnOnce(&Dir)) {
             "Title".into(),
             Field {
                 value,
-                protected: own,
+                protected: own_flag,
             },
         );
         e
@@ -742,13 +717,14 @@ fn protected_titles(tag: &str, own: bool, edit_keys: impl FnOnce(&Dir)) {
             "Secret ask title",
         ),
         titled(
-            ssh_entry(3, E1, file_pass, file, |s| s.remove_at_close = true),
+            ssh_entry(3, E1, file_pass, file.clone(), |_| {}),
             "Secret file title",
         ),
     ];
-    let path = vault_file_with(&dir, entries, |v| v.meta.memory_protection.title = !own);
-    let mut system = Throwaway::start();
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let path = vault_file_with(&dir, entries, |v| {
+        v.meta.memory_protection.title = !own_flag
+    });
+    let session = session(&dir, Duration::from_secs(60));
     let id = unlock(&session, &path);
     session.ssh_settled();
     let failures = session.take_ssh_failures();
@@ -762,25 +738,16 @@ fn protected_titles(tag: &str, own: bool, edit_keys: impl FnOnce(&Dir)) {
     );
     let loaded = session.take_banner().unwrap_or_default();
     assert_eq!(loaded, format!("Some SSH keys were not loaded: {mask}."));
+    assert_eq!(own(&dir), [blob(&ask), blob(&file)]);
     let reply = sign_later(&dir, &blob(&ask));
     let q = question(&session);
     assert_eq!(q.heading, format!("Allow a program to use “{name}”?"));
     session.answer_ssh_question(q.id, false);
     assert_eq!(reply.join().unwrap(), [5]);
-    // The system agent stops (by its PID), so the marked key can't leave.
-    system.child.kill().unwrap();
-    system.child.wait().unwrap();
     session.lock(id).unwrap();
     session.ssh_settled();
-    let not_removed = session.take_banner().unwrap_or_default();
-    assert_eq!(
-        not_removed,
-        format!(
-            "Larsal couldn't take the key of “{mask}” out of the SSH agent. Use Remove All Keys \
-             from SSH Agent… to clear it."
-        )
-    );
-    let seen = format!("{failures:?} {loaded} {q:?} {not_removed}");
+    assert_eq!(session.take_banner(), None, "the lock has nothing to say");
+    let seen = format!("{failures:?} {loaded} {q:?}");
     assert!(!seen.contains("Secret"), "{seen}");
 }
 
@@ -805,15 +772,14 @@ fn mod13_8_a_forced_key_change_adds_no_key_until_the_key_is_changed() {
     let _t = timed();
     let dir = Dir::new("k");
     let (_, k2) = keys(&dir);
-    let system = Throwaway::start();
     let entries = vec![ssh_entry(2, "File key", "", k2.clone(), |_| {})];
     let path = vault_file_with(&dir, entries, |v| {
         v.meta.master_key_change_force_once = true;
     });
-    let session = session(&dir, system.agent.path(), Duration::from_secs(60));
+    let session = session(&dir, Duration::from_secs(60));
     let id = unlock(&session, &path);
     session.ssh_settled();
-    assert!(system.blobs().is_empty(), "no key behind the forced prompt");
+    assert!(own(&dir).is_empty(), "no key behind the forced prompt");
     // Change now (MOD-12.10), then the prompt ends: the held-back keys go.
     let vs = larsal_ffi::vault_settings::VaultSettings::new(Arc::clone(&session), id);
     vs.set_password("orchid-meteor-pine-quartz-41".into())
@@ -826,5 +792,110 @@ fn mod13_8_a_forced_key_change_adds_no_key_until_the_key_is_changed() {
     );
     assert!(session.end_key_change(id).unwrap());
     session.ssh_settled();
-    assert_eq!(system.blobs(), [blob(&k2)]);
+    assert_eq!(own(&dir), [blob(&k2)]);
+}
+
+/// The child test `e24_s07_ld385_the_session_never_reaches_another_agent`
+/// starts.
+const CHILD: &str = "e24_s07_ld385_child_runs_the_session_with_a_decoy_as_ssh_auth_sock";
+
+/// E24-S07 (INT-06.E24.07, LD-385) through the session: in a process whose
+/// `SSH_AUTH_SOCK` is a decoy agent holding an unrelated key, the session
+/// loads, lists, signs, asks, locks, unlocks, turns off and quits, and
+/// never connects to the decoy: nothing added there, nothing removed there,
+/// nothing forwarded there, its key never listed.
+#[test]
+fn e24_s07_ld385_the_session_never_reaches_another_agent() {
+    let dir = Dir::new("o");
+    let decoy = Decoy::start(&dir.join("decoy.sock"));
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir.0)
+        .env("SSH_AUTH_SOCK", &decoy.path)
+        .env("LARSAL_E24_CHILD_DIR", &dir.0)
+        .args(["--exact", CHILD, "--include-ignored", "--test-threads", "1"])
+        .arg("--nocapture")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("{text}");
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "the child run"
+    );
+    assert_eq!(decoy.connections(), 0, "nothing reached the decoy");
+    assert!(decoy.messages().is_empty());
+    let kept = identities(&common::call(&decoy.path, &[11]));
+    assert_eq!(kept, [(unrelated_blob(), "unrelated@elsewhere".to_owned())]);
+    assert_eq!(decoy.connections(), 1, "this test's own look");
+}
+
+#[test]
+#[ignore = "run by e24_s07_ld385_the_session_never_reaches_another_agent in a child process"]
+fn e24_s07_ld385_child_runs_the_session_with_a_decoy_as_ssh_auth_sock() {
+    let Some(path) = std::env::var_os("LARSAL_E24_CHILD_DIR").map(PathBuf::from) else {
+        return;
+    };
+    assert_eq!(
+        std::env::var_os("SSH_AUTH_SOCK"),
+        Some(path.join("decoy.sock").into_os_string())
+    );
+    // The parent's folder: the parent removes it, never this process.
+    let dir = std::mem::ManuallyDrop::new(Dir(path));
+    let (k1e, k2) = keys(&dir);
+    let vault = vault_file(
+        &dir,
+        vec![
+            ssh_entry(1, E1, PASS, k1e.clone(), |s| s.confirm = true),
+            ssh_entry(2, "File key", "", k2.clone(), |_| {}),
+        ],
+    );
+    let session = session(&dir, Duration::from_secs(10));
+    let id = unlock(&session, &vault);
+    session.ssh_settled();
+    assert_eq!(own(&dir), [blob(&k1e), blob(&k2)]);
+    let listed = tool("ssh-add", &dir.0)
+        .env("SSH_AUTH_SOCK", dir.join("Larsal/agent.sock"))
+        .arg("-L")
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    assert!(!listed.contains("unrelated@elsewhere"), "{listed}");
+    let sock = dir.join("Larsal/agent.sock");
+    assert_eq!(common::call(&sock, &sign_request(&blob(&k2)))[0], 14);
+    let reply = sign_later(&dir, &blob(&k1e));
+    let q = question(&session);
+    session.answer_ssh_question(q.id, true);
+    assert_eq!(reply.join().unwrap()[0], 14);
+    // An add (17) is refused; remove-all (19) empties Larsal's agent only.
+    let add = [&[17u8][..], &s(b"ssh-ed25519")].concat();
+    assert_eq!(common::call(&sock, &add), [5]);
+    assert_eq!(common::call(&sock, &[19]), [6]);
+    assert!(own(&dir).is_empty());
+    session.lock(id).unwrap();
+    assert_eq!(
+        session.unlock(id, Some(VAULT_PASS.into()), None),
+        Ok(UnlockResult::Unlocked)
+    );
+    session.ssh_settled();
+    assert_eq!(own(&dir).len(), 2);
+    session.set_ssh_agent(false);
+    session.set_ssh_agent(true);
+    session.lock(id).unwrap();
+    assert_eq!(
+        session.unlock(id, Some(VAULT_PASS.into()), None),
+        Ok(UnlockResult::Unlocked)
+    );
+    session.ssh_settled();
+    assert_eq!(own(&dir).len(), 2);
+    session.lock_all();
+    assert!(own(&dir).is_empty());
+    session.stop_ssh_agent();
 }

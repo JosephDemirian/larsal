@@ -175,8 +175,7 @@ extension AutoTypeTests {
     func settingsNotice() async throws {
         let trust = FakeTrust(granted: false)
         let model = LarsalSettingsModel(
-            session: session, loginItem: FakeLoginItem(), accessibility: { trust.granted },
-            sshProbe: { _ in frameSshStatus })
+            session: session, loginItem: FakeLoginItem(), accessibility: { trust.granted })
         let host = NSHostingView(rootView: LarsalSettingsAutoTypePage(model: model).frame(width: 640))
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
         let offscreen = NSWindow(

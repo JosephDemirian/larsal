@@ -94,7 +94,10 @@ extension LarsalSettingsPage {
             "Search every open vault", "Never ask before giving access", "Allow passkeys on localhost", "Advanced",
             "Use my own proxy program", "Rewrite the browser setup files at start",
         ],
-        .ssh: ["Work with the SSH agent", "Agent", "Status", "Use a different socket", "Security key provider"],
+        .ssh: [
+            "Agent", "Work with SSH keys", "Socket", "Setup for selected hosts", "Copy Setup Line",
+            "Program approvals",
+        ],
         .share: ["Allow import", "Allow export", "Hide sync success messages"],
         .keys: LarsalSettingsShortcuts.groups.flatMap { [$0.title] + $0.items.map(\.title) },
     ]

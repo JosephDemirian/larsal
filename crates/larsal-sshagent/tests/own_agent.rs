@@ -1,8 +1,10 @@
-//! E9-S2: keys from entries, Larsal's records, the lock, and Larsal's own agent,
-//! against throwaway `ssh-agent` processes in /tmp, `ssh-add`, `ssh-keygen
-//! -Y sign` and `ssh -G` pointed at Larsal's socket, and demo keys made by
-//! `ssh-keygen`. Never the user's own agent (see `common`). Test names carry
-//! the case IDs of spec INT-06 (T-numbers) or the rule.
+//! E9-S2 and E24-S3a: keys from entries, the lock, and Larsal's own agent,
+//! the only place Larsal serves its keys from (LD-385), against `ssh-add`,
+//! `ssh-keygen -Y`, `ssh -G` and `ssh` to a loopback `sshd` pointed at
+//! Larsal's socket, `openssl`, a decoy agent, and demo keys made by
+//! `ssh-keygen` or New SSH Key. Never the user's own agent (see `common`).
+//! Test names carry the case IDs of spec INT-06 (T-numbers, E24-S numbers),
+//! of plan AT-KEY-12, or the rule.
 
 mod common;
 
@@ -10,17 +12,17 @@ use common::*;
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_crypto::ssh::{NewKeyKind, new_key};
 use larsal_model::{Attachment, Entry, Field, Group, Time, Uuid, Vault};
-use larsal_sshagent::messages::{Names, text};
+use larsal_sshagent::messages::Names;
 use larsal_sshagent::{
-    Asker, EntryKey, Error, Keyring, Options, OwnAgent, Place, Question, SETTINGS_NAME, Session,
+    AgentKey, Asker, EntryKey, Error, Keyring, Options, OwnAgent, Question, SETTINGS_NAME, Session,
     Settings, Source, SshKey, has_ssh_key, key_path, new_key_files, unlock_plan,
 };
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -91,8 +93,7 @@ impl Asker for Script {
     }
 }
 
-/// Larsal's own agent in its own /tmp folder, with a keyring pointed at
-/// `system` (or at no agent), and a scripted question.
+/// Larsal's own agent in its own /tmp folder, with a scripted question.
 struct Larsal {
     dir: Dir,
     agent: Option<OwnAgent>,
@@ -101,13 +102,9 @@ struct Larsal {
     sock: PathBuf,
 }
 
-fn app(system: Option<&Throwaway>, question_time: Duration) -> Larsal {
+fn app(question_time: Duration) -> Larsal {
     let dir = Dir::new("o");
     let keyring = Arc::new(Keyring::new());
-    // A missing socket as the override: never the user's SSH_AUTH_SOCK.
-    let none = dir.join("no-agent");
-    let path = system.map_or(none.as_path(), |t| t.agent.path());
-    keyring.set_agent_settings(path.to_str().unwrap(), None);
     let asker = Arc::new(Script::default());
     let options = Options {
         socket: dir.join("Larsal/agent.sock"),
@@ -170,11 +167,26 @@ impl Client {
         self.0.write_all(body).unwrap();
         read_msg(&mut self.0)
     }
-    /// True when Larsal closed the connection (EOF or reset).
+    /// True when Larsal closed the connection (EOF or reset) and sent
+    /// nothing; a read that only ran out of time is not a close.
     fn closed(&mut self) -> bool {
         let mut b = [0u8; 1];
-        matches!(self.0.read(&mut b), Ok(0) | Err(_))
+        loop {
+            match self.0.read(&mut b) {
+                Ok(n) => return n == 0,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            }
+        }
     }
+}
+
+/// A whole message of `len` zero bytes (type 0, which no agent knows),
+/// length first.
+fn zeros(len: u32) -> Vec<u8> {
+    let mut message = len.to_be_bytes().to_vec();
+    message.resize(4 + len as usize, 0);
+    message
 }
 
 fn sign_request(blob: &[u8], data: &[u8]) -> Vec<u8> {
@@ -252,7 +264,7 @@ fn e_of(v: &Vault, n: u8) -> &Entry {
 }
 
 /// Reads, unlocks and loads entry `n` of `v` by hand (INT-06.27).
-fn load(k: &Keyring, sess: &Session, v: &Vault, n: u8) -> Result<Place, Error> {
+fn load(k: &Keyring, sess: &Session, v: &Vault, n: u8) -> Result<(), Error> {
     let e = e_of(v, n);
     let settings = Settings::of(e).unwrap().unwrap();
     let key = EntryKey::read(v, e, settings, Path::new("/tmp"))?;
@@ -444,9 +456,8 @@ fn t14_t15_attachment_and_file_errors() {
 
 #[test]
 fn t19_t39_unlock_adds_in_tree_order() {
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
+    let app = app(Duration::from_secs(5));
+    let k = &app.keyring;
     // K1 with its comment removed, as `ssh-keygen -c -C ""` leaves it.
     let d = Dir::new("t39");
     fs::write(d.join("k1"), K1).unwrap();
@@ -513,20 +524,17 @@ fn t19_t39_unlock_adds_in_tree_order() {
     let titles: Vec<&str> = refused.iter().map(|r| r.title.as_str()).collect();
     assert_eq!(titles, ["Old key"]);
     assert_eq!(refused[0].error, Error::OldFormat);
-    let listed = a.agent.list().unwrap();
-    assert_eq!(listed.len(), 1, "one key: E1 and E2 hold the same K1");
-    assert_eq!(listed[0].blob, blob("k1"));
     assert_eq!(
-        listed[0].comment, "alex@id_plain",
-        "T19, the later add wins"
+        app.listed(),
+        ["alex@id_plain"],
+        "one key: E1 and E2 hold the same K1; T19, the later add wins"
     );
+    assert!(k.is_loaded(&blob("k1")));
 }
 
 #[test]
 fn t23_password_reference_unlocks_the_key() {
-    let a = Throwaway::start();
     let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
     let mut e = e1(s_att("id_ed25519"));
     e.set_field(
         "Password".into(),
@@ -537,15 +545,13 @@ fn t23_password_reference_unlocks_the_key() {
     );
     let shared = entry(9, "Shared", "", PASS, vec![]);
     let v = vault(vec![e, shared], vec![]);
-    assert_eq!(load(&k, &session(1, "V"), &v, 1), Ok(Place::System));
-    assert_eq!(a.blobs(), vec![blob("k1")]);
+    assert_eq!(load(&k, &session(1, "V"), &v, 1), Ok(()));
+    assert!(k.is_loaded(&blob("k1")));
 }
 
 #[test]
 fn t37_lifetime_0_refused_before_anything_is_sent() {
-    let a = Throwaway::start();
     let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
     let v = vault(
         vec![e1(Settings {
             use_lifetime: true,
@@ -559,8 +565,7 @@ fn t37_lifetime_0_refused_before_anything_is_sent() {
         err.message(&Names::default()),
         "The time limit must be at least 1 minute."
     );
-    assert!(a.blobs().is_empty());
-    assert_eq!(k.place_of(&blob("k1")), None);
+    assert!(!k.is_loaded(&blob("k1")));
 }
 
 /// LD-207 on a vault in memory, where the vault's Title flag can be on
@@ -599,12 +604,11 @@ fn ld207_either_flag_masks_the_title_and_the_question_names_the_comment() {
 
 /// LD-213 (2), INT-06.8 on a vault in memory: a protected UserName (its
 /// own flag or the vault's, LD-207) is left out of the fallback comment
-/// with its `@`, in the system agent and in Larsal's own, as `ssh-add -l`
-/// lists them; with neither flag the card's `alex@id_plain` stays.
+/// with its `@`, asking first or not, as `ssh-add -l` lists Larsal's keys;
+/// with neither flag the card's `alex@id_plain` stays.
 #[test]
 fn ld213_a_protected_user_name_never_reaches_a_key_comment() {
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_secs(5));
+    let app = app(Duration::from_secs(5));
     // K1 with its comment removed, as in T19.
     let d = Dir::new("ld213");
     fs::write(d.join("k1"), K1).unwrap();
@@ -613,6 +617,8 @@ fn ld213_a_protected_user_name_never_reaches_a_key_comment() {
         tool("ssh-keygen", &d.0).args(["-q", "-c", "-C", "", "-f", "k1"])
     ));
     let bytes = fs::read(d.join("k1")).unwrap();
+    // Session IDs are never reused (a locked one loads nothing).
+    let mut id = 0;
     for (own, vault_flag, want) in [
         (true, false, "id_plain"),
         (false, true, "id_plain"),
@@ -640,13 +646,9 @@ fn ld213_a_protected_user_name_never_reaches_a_key_comment() {
             );
             let mut v = vault(vec![e], vec![]);
             v.meta.memory_protection.user_name = vault_flag;
-            load(&app.keyring, &session(1, "V"), &v, 2).unwrap();
-            let mut list = if confirm {
-                app.tool("ssh-add")
-            } else {
-                a.tool("ssh-add")
-            };
-            let out = list.arg("-l").output().unwrap();
+            id += 1;
+            load(&app.keyring, &session(id, "V"), &v, 2).unwrap();
+            let out = app.tool("ssh-add").arg("-l").output().unwrap();
             let out = String::from_utf8(out.stdout).unwrap();
             let comments: Vec<&str> = out.lines().filter_map(|l| l.split(' ').nth(2)).collect();
             assert_eq!(
@@ -654,44 +656,57 @@ fn ld213_a_protected_user_name_never_reaches_a_key_comment() {
                 [want],
                 "own {own}, vault {vault_flag}, asks {confirm}"
             );
-            assert!(app.keyring.lock(1).is_empty());
+            app.keyring.lock(id);
         }
     }
 }
 
 // ------------------------------------------------- records and locks
 
+/// T40 amended by LD-387: the key leaves Larsal's agent at the lock with
+/// remove-on-lock off too; T41: another vault's key is refused until then.
 #[test]
 fn t40_t41_other_vault_refused_then_free_after_lock() {
-    let a = Throwaway::start();
     let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
     let v = vault(vec![e1(s_att("id_ed25519"))], vec![]);
-    assert_eq!(load(&k, &session(1, "V"), &v, 1), Ok(Place::System));
+    assert_eq!(load(&k, &session(1, "V"), &v, 1), Ok(()));
     let err = load(&k, &session(2, "W"), &v, 1).unwrap_err();
     assert_eq!(err, Error::OtherVault("V".into()));
     assert_eq!(
         err.message(&Names::default()),
         "This key is already loaded from another open vault, V. Lock that vault or remove the key there first."
     );
-    // Remove-on-lock off: the key stays, the record goes (T40).
-    assert!(k.lock(1).is_empty());
-    assert_eq!(a.blobs(), vec![blob("k1")]);
-    assert_eq!(load(&k, &session(3, "V"), &v, 1), Ok(Place::System));
+    k.lock(1);
+    assert!(!k.is_loaded(&blob("k1")));
+    assert_eq!(load(&k, &session(3, "V"), &v, 1), Ok(()));
 }
 
+/// AT-H01, R06-1 and E24-S15 (LD-387, INT-06.E24.15): the lock removes
+/// every key of the vault from Larsal's agent at once, ordinary or asking
+/// first, remove-on-lock on or off (T42 and T74 amended), within the
+/// 1-second bound.
 #[test]
-fn t42_at_h01_lock_removes_marked_keys_within_1s() {
-    let _timed = timed();
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
+fn t42_t74_e24_s15_lock_removes_every_key_at_once() {
+    let app = app(Duration::from_secs(5));
     let e3 = entry(
         3,
         "File key",
         "",
         "",
         vec![att("k2", keys().bytes("k2")), settings_att(&s_att("k2"))],
+    );
+    let e4 = entry(
+        4,
+        "Asks",
+        "",
+        "",
+        vec![
+            att("k384", keys().bytes("k384")),
+            settings_att(&Settings {
+                confirm: true,
+                ..s_att("k384")
+            }),
+        ],
     );
     let v = vault(
         vec![
@@ -700,52 +715,30 @@ fn t42_at_h01_lock_removes_marked_keys_within_1s() {
                 ..s_att("id_ed25519")
             }),
             e3,
+            e4,
         ],
         vec![],
     );
     let sess = session(1, "V");
-    load(&k, &sess, &v, 1).unwrap();
-    load(&k, &sess, &v, 3).unwrap();
-    assert_eq!(a.blobs().len(), 2);
+    for n in [1, 3, 4] {
+        load(&app.keyring, &sess, &v, n).unwrap();
+    }
+    assert_eq!(app.listed().len(), 3);
     let t0 = Instant::now();
-    assert!(k.lock(1).is_empty());
-    let left = a.blobs();
+    app.keyring.lock(1);
     let took = t0.elapsed();
-    assert_eq!(left, vec![blob("k2")], "K1 gone, K2 stays");
     assert!(took < Duration::from_secs(1), "AT-H01: {took:?}");
-    assert_eq!(k.place_of(&blob("k1")), None);
-    assert_eq!(k.place_of(&blob("k2")), None, "no record of V is left");
+    assert!(app.listed().is_empty(), "every key left");
+    for f in ["k1", "k2", "k384"] {
+        assert!(!app.keyring.is_loaded(&blob(f)), "{f}");
+    }
 }
 
+/// INT-06.26: the turn-off empties Larsal's agent. Keys in other agents are
+/// never touched: Larsal does not reach them (LD-385, the decoy test).
 #[test]
-fn t43_lock_finishes_when_the_agent_is_gone() {
-    let mut a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
-    let v = vault(
-        vec![e1(Settings {
-            remove_at_close: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    load(&k, &session(1, "V"), &v, 1).unwrap();
-    a.child.kill().unwrap();
-    a.child.wait().unwrap();
-    let t0 = Instant::now();
-    let refused = k.lock(1);
-    assert!(t0.elapsed() < Duration::from_secs(3));
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].title, "Server root · web-01");
-    assert_eq!(k.place_of(&blob("k1")), None);
-    assert!(text("MI06-19").unwrap().contains("‹title›"));
-}
-
-#[test]
-fn t46_turn_off_removes_apps_keys_only() {
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
+fn t46_turn_off_empties_larsals_agent() {
+    let app = app(Duration::from_secs(5));
     let e3 = entry(
         3,
         "File key",
@@ -763,233 +756,17 @@ fn t46_turn_off_removes_apps_keys_only() {
         ],
         vec![],
     );
-    load(&k, &session(1, "V"), &v, 1).unwrap();
-    load(&k, &session(1, "V"), &v, 3).unwrap();
-    assert!(
-        run(a.tool("ssh-add").arg(keys().path("k384"))),
-        "K9 by another program"
-    );
-    assert!(k.turn_off().is_empty());
-    assert_eq!(a.blobs(), vec![blob("k384")], "LD-63: K9 stays");
+    load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    assert_eq!(app.listed().len(), 2);
+    app.keyring.turn_off();
+    assert!(app.listed().is_empty());
 }
 
-/// F-106: after S-SSH-02 moves from agent A to agent B, the lock, Remove
-/// from SSH Agent, a second load and the turn-off take the key out of A,
-/// where it went; A gone, the lock names the key for MI06-19.
 #[test]
-fn f_106_keys_leave_the_agent_they_went_to_after_the_socket_changed() {
-    let a = Throwaway::start();
-    let b = Throwaway::start();
-    let k = Keyring::new();
-    let to = |t: &Throwaway| k.set_agent_settings(t.agent.path().to_str().unwrap(), None);
-    let v = vault(
-        vec![e1(Settings {
-            remove_at_close: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    to(&a);
-    load(&k, &session(1, "V"), &v, 1).unwrap();
-    to(&b);
-    assert!(k.lock(1).is_empty());
-    assert!(a.blobs().is_empty(), "lock: the key stayed in A");
-    to(&a);
-    load(&k, &session(2, "V"), &v, 1).unwrap();
-    to(&b);
-    assert_eq!(k.unload(&blob("k1")), Ok(true));
-    assert!(a.blobs().is_empty(), "remove: the key stayed in A");
-    to(&a);
-    load(&k, &session(3, "V"), &v, 1).unwrap();
-    to(&b);
-    load(&k, &session(3, "V"), &v, 1).unwrap();
-    assert!(a.blobs().is_empty(), "load again: the key is in two agents");
-    assert_eq!(b.blobs(), vec![blob("k1")]);
-    assert!(k.lock(3).is_empty());
-    assert!(b.blobs().is_empty());
-    to(&a);
-    load(&k, &session(4, "V"), &v, 1).unwrap();
-    to(&b);
-    assert!(k.turn_off().is_empty());
-    assert!(a.blobs().is_empty(), "turn-off: the key stayed in A");
-    to(&a);
-    load(&k, &session(5, "V"), &v, 1).unwrap();
-    to(&b);
-    let path = a.agent.path().to_owned();
-    let mut a = a;
-    a.child.kill().unwrap();
-    a.child.wait().unwrap();
-    let refused = k.lock(5);
-    assert_eq!(refused.len(), 1, "MI06-19 when A cannot be reached");
-    assert_eq!(refused[0].title, "Server root · web-01");
-    assert_eq!(
-        refused[0].error,
-        Error::Unreachable {
-            path,
-            why: larsal_sshagent::Failure::Connect
-        }
-    );
-}
-
-/// F-108: a system agent that never answers costs a lock one wait of
-/// [`larsal_sshagent::TIMEOUT`], not one per key: after the first removal
-/// times out the agent is not asked again, and MI06-19 names every marked
-/// key.
-#[test]
-fn f_108_a_silent_agent_costs_the_lock_one_wait_not_one_per_key() {
+fn t50_t71_lifetimes_end_in_larsals_agent() {
     let _timed = timed();
-    let mut a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
-    let marked = |name: &str| {
-        settings_att(&Settings {
-            remove_at_close: true,
-            ..s_att(name)
-        })
-    };
-    let e3 = entry(
-        3,
-        "File key",
-        "",
-        "",
-        vec![att("k2", keys().bytes("k2")), marked("k2")],
-    );
-    let e4 = entry(
-        4,
-        "P-384 key",
-        "",
-        "",
-        vec![att("k384", keys().bytes("k384")), marked("k384")],
-    );
-    let first = e1(Settings {
-        remove_at_close: true,
-        ..s_att("id_ed25519")
-    });
-    let v = vault(vec![first, e3, e4], vec![]);
-    for n in [1, 3, 4] {
-        load(&k, &session(1, "V"), &v, n).unwrap();
-    }
-    assert_eq!(a.blobs().len(), 3);
-    let path = a.agent.path().to_owned();
-    a.child.kill().unwrap();
-    a.child.wait().unwrap();
-    let _ = fs::remove_file(&path);
-    let hung = silent(&path);
-    let t0 = Instant::now();
-    let refused = k.lock(1);
-    let took = t0.elapsed();
-    assert_eq!(hung.connections(), 1, "the silent agent was asked again");
-    let titles: Vec<&str> = refused.iter().map(|r| r.title.as_str()).collect();
-    assert_eq!(titles, ["Server root · web-01", "File key", "P-384 key"]);
-    let timeout = Error::Unreachable {
-        path,
-        why: larsal_sshagent::Failure::Timeout,
-    };
-    assert!(refused.iter().all(|r| r.error == timeout), "{refused:?}");
-    assert!(took < Duration::from_millis(3500), "{took:?}");
-}
-
-/// F-108: an add already running when the vault locks puts its key in
-/// after [`Keyring::leave`]; [`Keyring::remove_left`] waits for it and
-/// takes that key out too, so no record of the locked vault stays.
-#[test]
-fn f_108_an_add_running_at_the_lock_leaves_too() {
-    let dir = Dir::new("w");
-    let path = dir.join("s");
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    let (got, add_seen) = std::sync::mpsc::channel();
-    // Answers the add 500 ms late, then the remove at once.
-    let server = thread::spawn(move || {
-        let mut seen = Vec::new();
-        for n in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            seen.push(read_msg(&mut stream)[0]);
-            if n == 0 {
-                got.send(()).unwrap();
-                thread::sleep(Duration::from_millis(500));
-            }
-            stream.write_all(&OK).unwrap();
-            // As `fake`: open until Larsal closes (INT-06.12).
-            let _ = stream.read_to_end(&mut Vec::new());
-        }
-        seen
-    });
-    let k = Keyring::new();
-    k.set_agent_settings(path.to_str().unwrap(), None);
-    let v = vault(
-        vec![e1(Settings {
-            remove_at_close: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    thread::scope(|sc| {
-        let adding = sc.spawn(|| load(&k, &session(1, "V"), &v, 1));
-        add_seen.recv_timeout(Duration::from_secs(10)).unwrap();
-        let leaving = k.leave(1);
-        assert!(k.remove_left(leaving).is_empty());
-        assert_eq!(adding.join().unwrap(), Ok(Place::System));
-    });
-    assert_eq!(
-        k.place_of(&blob("k1")),
-        None,
-        "a record of the locked vault stayed"
-    );
-    assert_eq!(server.join().unwrap(), [17, 18], "add, then remove");
-}
-
-/// F-108: a key a later unlock added again before the lock's removals ran
-/// stays in the agent, with the new unlock's record.
-#[test]
-fn f_108_a_key_added_again_before_the_removals_stays() {
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
-    let v = vault(
-        vec![e1(Settings {
-            remove_at_close: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    load(&k, &session(1, "V"), &v, 1).unwrap();
-    let leaving = k.leave(1);
-    load(&k, &session(2, "V"), &v, 1).unwrap();
-    assert!(k.remove_left(leaving).is_empty());
-    assert_eq!(
-        a.blobs(),
-        vec![blob("k1")],
-        "the new unlock's key was removed"
-    );
-    assert_eq!(k.place_of(&blob("k1")), Some(Place::System));
-}
-
-#[test]
-fn t48_remove_on_lock_changes_at_once() {
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
-    let v = vault(
-        vec![e1(Settings {
-            remove_at_close: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    load(&k, &session(1, "V"), &v, 1).unwrap();
-    k.set_remove_on_lock(&blob("k1"), false);
-    assert!(k.lock(1).is_empty());
-    assert_eq!(a.blobs(), vec![blob("k1")]);
-}
-
-#[test]
-fn t50_t71_lifetimes_end_in_both_agents() {
-    let _timed = timed();
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_secs(5));
+    let app = app(Duration::from_secs(5));
     let lifetime = |s: Settings| Settings {
         use_lifetime: true,
         lifetime: 2,
@@ -1016,22 +793,20 @@ fn t50_t71_lifetimes_end_in_both_agents() {
         vec![],
     );
     let sess = session(1, "V");
-    assert_eq!(load(&app.keyring, &sess, &v, 1), Ok(Place::Own));
-    assert_eq!(load(&app.keyring, &sess, &v, 3), Ok(Place::System));
+    assert_eq!(load(&app.keyring, &sess, &v, 1), Ok(()));
+    assert_eq!(load(&app.keyring, &sess, &v, 3), Ok(()));
     assert_eq!(app.listed(), ["demo@app", "ecdsa@app"]);
     thread::sleep(Duration::from_secs(3));
-    assert!(
-        app.listed().is_empty(),
-        "INT-06.35 and the agent's own lifetime"
-    );
-    assert_eq!(app.keyring.is_loaded(&blob("k1")), Ok(false));
-    assert_eq!(app.keyring.is_loaded(&blob("k2")), Ok(false));
+    assert!(app.listed().is_empty(), "INT-06.35");
+    assert!(!app.keyring.is_loaded(&blob("k1")));
+    assert!(!app.keyring.is_loaded(&blob("k2")));
 }
 
+/// INT-06.28 amended by LD-390: Remove All Keys empties Larsal's agent,
+/// and only it.
 #[test]
-fn t70_remove_all_empties_both_agents() {
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_secs(5));
+fn t70_ld390_remove_all_empties_larsals_agent() {
+    let app = app(Duration::from_secs(5));
     let e3 = entry(
         3,
         "File key",
@@ -1051,47 +826,19 @@ fn t70_remove_all_empties_both_agents() {
     );
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
     load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
-    app.keyring.remove_all().unwrap();
-    assert!(a.blobs().is_empty());
+    app.keyring.remove_all();
     assert!(app.listed().is_empty());
-    assert_eq!(app.keyring.place_of(&blob("k1")), None);
-    assert!(app.keyring.lock(1).is_empty(), "nothing left to remove");
-}
-
-#[test]
-fn t74_r06_1_ask_first_key_always_leaves_at_lock() {
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_secs(5));
-    let s = Settings {
-        confirm: true,
-        remove_at_close: false,
-        ..s_att("id_ed25519")
-    };
-    let v = vault(vec![e1(s.clone())], vec![]);
-    let e = e_of(&v, 1);
-    let key = EntryKey::read(&v, e, s, Path::new("/tmp")).unwrap();
-    assert!(key.remove_on_lock(), "R06-1: shown on, stored value kept");
-    assert!(!key.settings().remove_at_close);
-    load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
-    assert_eq!(app.listed(), ["demo@app"]);
-    assert!(app.keyring.lock(1).is_empty());
-    assert!(app.listed().is_empty());
-    assert!(
-        a.blobs().is_empty(),
-        "AT-H02 (b): never in the system agent"
-    );
+    assert!(!app.keyring.is_loaded(&blob("k1")));
+    assert!(!app.keyring.is_loaded(&blob("k2")));
 }
 
 // ------------------------------------------------- Larsal's own agent
 
+/// R06-5: one key in two entries is held once, and the entry that asks
+/// first wins in either order (signatures with it ask).
 #[test]
 fn t51_r06_5_asking_entry_wins_either_order() {
-    let a = Throwaway::start();
-    assert!(
-        run(a.tool("ssh-add").arg(keys().path("k2"))),
-        "a key of the system agent"
-    );
-    let app = app(Some(&a), Duration::from_secs(5));
+    let app = app(Duration::from_secs(5));
     let asks = Settings {
         confirm: true,
         ..s_att("id_ed25519")
@@ -1112,31 +859,34 @@ fn t51_r06_5_asking_entry_wins_either_order() {
         &AtomicBool::new(false),
     );
     assert!(refused.is_empty(), "{refused:?}");
-    assert_eq!(a.blobs(), vec![blob("k2")], "K1 is not in the system agent");
-    assert_eq!(
-        app.listed(),
-        ["demo@app", "ecdsa@app"],
-        "Larsal's keys, then the system agent's"
-    );
+    assert_eq!(app.listed(), ["demo@app"], "one key, the asking entry's");
+    let k1 = blob("k1");
+    let sign = |answer: bool| {
+        app.asker.answer(Some(answer));
+        app.client().call(&sign_request(&k1, b"x"))[0]
+    };
     // Loading E2 by hand: the asking entry still wins.
-    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 2), Ok(Place::Own));
-    assert_eq!(a.blobs(), vec![blob("k2")]);
+    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 2), Ok(()));
+    assert_eq!(sign(false), 5);
+    assert_eq!(app.asker.asked().len(), 1, "it asked");
     app.keyring.lock(1);
 
-    // E2 (does not ask) first by hand, then E1 (asks): K1 moves to Larsal's agent.
+    // E2 (does not ask) first by hand, then E1 (asks): the asking one replaces it.
+    assert_eq!(load(&app.keyring, &session(2, "V"), &v, 2), Ok(()));
     assert_eq!(
-        load(&app.keyring, &session(2, "V"), &v, 2),
-        Ok(Place::System)
+        app.client().call(&sign_request(&k1, b"x"))[0],
+        14,
+        "E2's key signs without a question"
     );
-    assert!(a.blobs().contains(&blob("k1")));
-    assert_eq!(load(&app.keyring, &session(2, "V"), &v, 1), Ok(Place::Own));
-    assert_eq!(a.blobs(), vec![blob("k2")]);
-    assert_eq!(app.keyring.place_of(&blob("k1")), Some(Place::Own));
+    assert_eq!(app.asker.asked().len(), 1);
+    assert_eq!(load(&app.keyring, &session(2, "V"), &v, 1), Ok(()));
+    assert_eq!(sign(false), 5);
+    assert_eq!(app.asker.asked().len(), 2, "now it asks");
 }
 
 #[test]
 fn t52_socket_modes_and_what_is_in_the_way() {
-    let app = app(None, Duration::from_secs(5));
+    let app = app(Duration::from_secs(5));
     let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&app.sock), 0o600);
     assert_eq!(mode(app.sock.parent().unwrap()), 0o700);
@@ -1144,7 +894,7 @@ fn t52_socket_modes_and_what_is_in_the_way() {
     let d = Dir::new("t52");
     let stale = d.join("Larsal/agent.sock");
     fs::create_dir_all(stale.parent().unwrap()).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    drop(UnixListener::bind(&stale).unwrap());
     let opts = |socket: PathBuf| Options {
         socket,
         known_hosts: d.join("kh"),
@@ -1169,8 +919,94 @@ fn t52_socket_modes_and_what_is_in_the_way() {
         .is_err()
     );
     assert_eq!(fs::read(&stale).unwrap(), b"keep");
+    // A link in the socket's place stays and stops the start, also one that
+    // leads to a stale socket of the user: Larsal looks at the link itself.
+    fs::remove_file(&stale).unwrap();
+    let other = d.join("other.sock");
+    drop(UnixListener::bind(&other).unwrap());
+    std::os::unix::fs::symlink(&other, &stale).unwrap();
+    let linked = OwnAgent::start(
+        opts(stale.clone()),
+        keyring.clone(),
+        Arc::new(Script::default()),
+    );
+    assert_eq!(
+        linked.err().map(|e| e.kind()),
+        Some(ErrorKind::AlreadyExists)
+    );
+    assert!(fs::symlink_metadata(&stale).unwrap().is_symlink());
     let long = PathBuf::from(format!("/tmp/{}", "x".repeat(99)));
     assert!(OwnAgent::start(opts(long), keyring, Arc::new(Script::default())).is_err());
+}
+
+/// Starts Larsal's agent at `socket` with an empty keyring (questions never
+/// answered).
+fn start_at(socket: PathBuf, d: &Dir) -> std::io::Result<OwnAgent> {
+    let options = Options {
+        socket,
+        known_hosts: d.join("kh"),
+        question_time: Duration::from_secs(1),
+    };
+    OwnAgent::start(
+        options,
+        Arc::new(Keyring::new()),
+        Arc::new(Script::default()),
+    )
+}
+
+/// E24-S08 (INT-06.E24.08: "refuse ... symlink stale path"; Checker 1's gap
+/// test, adopted): a link at the socket's name to a socket of the user is
+/// refused, and the link stays.
+#[test]
+fn e24_s08_a_link_to_a_socket_of_the_user_is_refused_and_kept() {
+    let d = Dir::new("t52");
+    let other = d.join("other.sock");
+    drop(UnixListener::bind(&other).unwrap());
+    fs::create_dir_all(d.join("L")).unwrap();
+    let link = d.join("L/agent.sock");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let kind = start_at(link.clone(), &d).err().map(|e| e.kind());
+    assert_eq!(kind, Some(ErrorKind::AlreadyExists));
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+}
+
+/// E24-S08 (Checker 1's gap test, adopted): a linked socket folder is
+/// refused, and nothing is made where it points.
+#[test]
+fn e24_s08_a_linked_folder_is_refused_and_its_target_stays_empty() {
+    let d = Dir::new("t52");
+    fs::create_dir_all(d.join("real")).unwrap();
+    std::os::unix::fs::symlink(d.join("real"), d.join("L")).unwrap();
+    let kind = start_at(d.join("L/agent.sock"), &d).err().map(|e| e.kind());
+    assert_eq!(kind, Some(ErrorKind::PermissionDenied));
+    assert_eq!(fs::read_dir(d.join("real")).unwrap().count(), 0);
+}
+
+/// E24-S08 (INT-06.E24.08: "foreign owner"; Checker 1's gap test, adopted):
+/// a folder of another user (root's /private/tmp) is refused, and nothing
+/// is made there.
+#[test]
+fn e24_s08_a_folder_of_another_user_is_refused() {
+    let d = Dir::new("t52");
+    let path = PathBuf::from(format!("/private/tmp/e24s08-{}.sock", std::process::id()));
+    let kind = start_at(path.clone(), &d).err().map(|e| e.kind());
+    assert_eq!(kind, Some(ErrorKind::PermissionDenied));
+    assert!(fs::symlink_metadata(&path).is_err());
+}
+
+/// E24-S08 (INT-06.E24.08: "256 KiB maximum"; Checker 1's gap test,
+/// adopted): a complete message one byte over is never read or answered;
+/// the connection just ends. The same message at exactly 256 KiB is read
+/// and answered 5.
+#[test]
+fn e24_s08_a_complete_message_over_256_kib_gets_no_reply() {
+    let app = app(Duration::from_secs(1));
+    let mut c = app.client();
+    let _ = c.0.write_all(&zeros(262_145)); // the agent may end the connection first
+    assert!(c.closed(), "a reply came");
+    let mut c = app.client();
+    c.0.write_all(&zeros(262_144)).unwrap();
+    assert_eq!(read_msg(&mut c.0), [5]);
 }
 
 /// `ssh-keygen -Y sign` through Larsal's socket with only the public key.
@@ -1216,8 +1052,7 @@ fn keygen_verify(app: &Larsal, file: &str, who: &str) -> bool {
 
 #[test]
 fn t53_sign_asks_allow_signs_deny_fails() {
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_secs(10));
+    let app = app(Duration::from_secs(10));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1225,11 +1060,7 @@ fn t53_sign_asks_allow_signs_deny_fails() {
         })],
         vec![],
     );
-    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 1), Ok(Place::Own));
-    assert!(
-        a.blobs().is_empty(),
-        "AT-H02 (b): the key never reaches the system agent"
-    );
+    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 1), Ok(()));
     app.asker.answer(Some(true));
     assert!(keygen_sign(&app, "k1"), "Allow Once signs");
     assert!(
@@ -1247,51 +1078,47 @@ fn t53_sign_asks_allow_signs_deny_fails() {
     assert_ne!(asked[0].id, asked[1].id);
 }
 
+/// T54 amended by E24-S3a (INT-06.E24.17): asking first works with every
+/// key type Larsal's agent signs with. P-256 and RSA sign after Allow Once
+/// and `ssh-keygen -Y verify` checks the signatures (RSA as rsa-sha2-512,
+/// the hash `ssh-keygen -Y sign` asks for).
 #[test]
-fn t54_p256_signs_rsa_cannot_ask() {
-    let app = app(None, Duration::from_secs(10));
+fn t54_e24_s17_p256_and_rsa_sign_after_allow_once() {
+    let app = app(Duration::from_secs(10));
     let asks = |name: &str| Settings {
         confirm: true,
         ..s_att(name)
     };
-    let e = entry(
-        3,
-        "ECDSA",
-        "",
-        "",
-        vec![
-            att("k2", keys().bytes("k2")),
-            att("kr", keys().bytes("kr")),
-            settings_att(&asks("k2")),
-        ],
-    );
-    let v = vault(vec![e], vec![]);
-    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 3), Ok(Place::Own));
-    app.asker.answer(Some(true));
-    assert!(keygen_sign(&app, "k2"));
-    assert!(
-        keygen_verify(&app, "k2", "ecdsa@app"),
-        "a valid P-256 signature"
-    );
-    let e = e_of(&v, 3);
-    let kr = EntryKey::read(&v, e, asks("kr"), Path::new("/tmp")).unwrap();
-    let unlocked = kr.unlock(&v, e, Path::new("/tmp")).unwrap();
-    let err = app
-        .keyring
-        .load(&session(1, "V"), &kr, unlocked)
-        .unwrap_err();
-    assert_eq!(err, Error::CannotAsk);
-    assert_eq!(
-        err.message(&Names::default()),
-        "Asking before each use works with Ed25519 and ECDSA P-256 keys."
-    );
+    for (n, file, comment) in [(3u8, "k2", "ecdsa@app"), (4, "kr", "rsa@app")] {
+        let e = entry(
+            n,
+            "Asks",
+            "",
+            "",
+            vec![att(file, keys().bytes(file)), settings_att(&asks(file))],
+        );
+        let v = vault(vec![e], vec![]);
+        assert_eq!(
+            load(&app.keyring, &session(u64::from(n), "V"), &v, n),
+            Ok(())
+        );
+        app.asker.answer(Some(true));
+        assert!(keygen_sign(&app, file), "{file}: Allow Once signs");
+        assert!(
+            keygen_verify(&app, file, comment),
+            "{file}: a valid signature"
+        );
+    }
+    assert_eq!(app.asker.asked().len(), 2);
 }
 
+/// T55 amended by E24-S3a (INT-06.E24.18): an add through Larsal's socket
+/// (`ssh-add` of a key file, plain, with a lifetime and with confirm) is
+/// refused with no side effect: nothing is added and the list stays
+/// Larsal's keys.
 #[test]
-fn t55_list_and_add_through_apps_socket() {
-    let a = Throwaway::start();
-    assert!(run(a.tool("ssh-add").arg(keys().path("k2"))));
-    let app = app(Some(&a), Duration::from_secs(5));
+fn t55_e24_s18_add_through_larsals_socket_is_refused() {
+    let app = app(Duration::from_secs(5));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1300,67 +1127,25 @@ fn t55_list_and_add_through_apps_socket() {
         vec![],
     );
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
-    assert_eq!(app.listed(), ["demo@app", "ecdsa@app"]);
-    assert!(
-        run(app.tool("ssh-add").arg(keys().path("k384"))),
-        "forwarded add"
-    );
-    assert_eq!(
-        a.blobs(),
-        vec![blob("k2"), blob("k384")],
-        "K9 lands in the system agent"
-    );
-    assert_eq!(app.listed(), ["demo@app", "ecdsa@app", "p384@app"]);
-    // A system agent key signs through Larsal's socket without a question.
-    assert!(keygen_sign(&app, "k2"));
+    assert_eq!(app.listed(), ["demo@app"]);
+    let k384 = keys().path("k384");
+    for extra in [&[][..], &["-t", "60"][..], &["-c"][..]] {
+        assert!(
+            !run(app.tool("ssh-add").args(extra).arg(&k384)),
+            "{extra:?}: refused"
+        );
+    }
+    assert_eq!(app.listed(), ["demo@app"]);
+    assert!(!app.keyring.is_loaded(&blob("k384")));
     assert!(app.asker.asked().is_empty());
 }
 
+/// R06-3 and E24-S18 (LD-390): remove one and remove all through Larsal's
+/// socket act on Larsal's keys only; lock and unlock get failure and change
+/// nothing (the vault lock is Larsal's own).
 #[test]
-fn r06_3_remove_and_lock_requests_on_apps_socket() {
-    let a = Throwaway::start();
-    assert!(run(a.tool("ssh-add").arg(keys().path("k2"))));
-    let app = app(Some(&a), Duration::from_secs(5));
-    let v = vault(
-        vec![e1(Settings {
-            confirm: true,
-            ..s_att("id_ed25519")
-        })],
-        vec![],
-    );
-    let sess = session(1, "V");
-    load(&app.keyring, &sess, &v, 1).unwrap();
-    fs::copy(keys().path("k1.pub"), app.dir.join("k1.pub")).unwrap();
-    assert!(
-        run(app.tool("ssh-add").args(["-d", "k1.pub"])),
-        "18 removes Larsal's key"
-    );
-    assert_eq!(app.listed(), ["ecdsa@app"]);
-    assert_eq!(
-        app.keyring.place_of(&blob("k1")),
-        None,
-        "its record went too"
-    );
-    load(&app.keyring, &sess, &v, 1).unwrap();
-    // 22 and 23 get 5 and do not reach the system agent.
-    let mut c = app.client();
-    assert_eq!(c.call(&[&[22u8][..], &s(b"pw")].concat()), [5]);
-    assert_eq!(c.call(&[&[23u8][..], &s(b"pw")].concat()), [5]);
-    assert_eq!(
-        a.blobs(),
-        vec![blob("k2")],
-        "the system agent is not locked"
-    );
-    assert!(run(app.tool("ssh-add").arg("-D")), "19 empties both");
-    assert!(app.listed().is_empty());
-    assert!(a.blobs().is_empty());
-}
-
-#[test]
-fn r06_4_apps_socket_as_system_agent_counts_as_none() {
-    let app = app(None, Duration::from_millis(500));
-    app.keyring
-        .set_agent_settings(app.sock.to_str().unwrap(), None);
+fn r06_3_e24_s18_remove_lock_and_unlock_on_larsals_socket() {
+    let app = app(Duration::from_secs(5));
     let e3 = entry(
         3,
         "File key",
@@ -1378,64 +1163,76 @@ fn r06_4_apps_socket_as_system_agent_counts_as_none() {
         ],
         vec![],
     );
-    let err = load(&app.keyring, &session(1, "V"), &v, 3).unwrap_err();
-    assert_eq!(err, Error::NoAgent);
-    assert_eq!(err.id(), "MI06-01");
-    load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
-    let t0 = Instant::now();
+    let sess = session(1, "V");
+    load(&app.keyring, &sess, &v, 1).unwrap();
+    load(&app.keyring, &sess, &v, 3).unwrap();
+    fs::copy(keys().path("k1.pub"), app.dir.join("k1.pub")).unwrap();
+    assert!(
+        run(app.tool("ssh-add").args(["-d", "k1.pub"])),
+        "18 removes Larsal's key"
+    );
+    assert_eq!(app.listed(), ["ecdsa@app"]);
+    assert!(!app.keyring.is_loaded(&blob("k1")));
+    assert!(
+        !run(app.tool("ssh-add").args(["-d", "k1.pub"])),
+        "18 for a key Larsal does not hold fails"
+    );
+    load(&app.keyring, &sess, &v, 1).unwrap();
     let mut c = app.client();
-    assert_eq!(
-        c.call(&sign_request(&blob("k2"), b"x")),
-        [5],
-        "no loop, no hang"
+    assert_eq!(c.call(&[&[22u8][..], &s(b"pw")].concat()), [5]);
+    assert_eq!(c.call(&[&[23u8][..], &s(b"pw")].concat()), [5]);
+    let mut listed = app.listed();
+    listed.sort();
+    assert_eq!(listed, ["demo@app", "ecdsa@app"], "nothing changed");
+    assert!(
+        run(app.tool("ssh-add").arg("-D")),
+        "19 empties Larsal's agent"
     );
-    assert_eq!(
-        c.call(&[11]).len(),
-        5 + 4 + blob("k1").len() + 4 + 8,
-        "Larsal's key only"
-    );
-    assert_eq!(c.call(&[&[17u8][..], &s(b"ssh-ed25519")].concat()), [5]);
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(app.listed().is_empty());
 }
 
-/// A session binding signed by a throwaway agent holding the host key.
-fn binding(host: &Throwaway, host_key: &[u8], id: &[u8], forwarded: bool) -> Vec<u8> {
-    let mut c = Client::at(host.agent.path());
-    // Flags 4: rsa-sha2-512 for the RSA host key; other types ignore them.
-    let mut req = sign_request(host_key, id);
-    let n = req.len();
-    req[n - 1] = 4;
-    let reply = c.call(&req);
-    assert_eq!(reply[0], 14, "the host agent signed");
-    let sig = &reply[5..];
+/// A session binding for `id`, signed with the host key `host` (public
+/// blob `host_key`), as `ssh` sends it after the key exchange.
+fn binding(host: &AgentKey, host_key: &[u8], id: &[u8], forwarded: bool) -> Vec<u8> {
+    // Flags 4: rsa-sha2-512 for an RSA host key; none for the others.
+    let flags = if host_key.starts_with(&s(b"ssh-rsa")) {
+        4
+    } else {
+        0
+    };
+    let sig = host.sign(id, flags).unwrap();
     [
         &[27u8][..],
         &s(b"session-bind@openssh.com"),
         &s(host_key),
         &s(id),
-        &s(sig),
+        &s(&sig),
         &[u8::from(forwarded)],
     ]
     .concat()
 }
 
+/// A host key from a key file: the unlocked key and its public blob.
+fn host_key(bytes: &[u8]) -> (AgentKey, Vec<u8>) {
+    let key = SshKey::read(bytes).unwrap();
+    (key.unlock(&pass("")).unwrap(), key.public_blob().to_vec())
+}
+
+/// T57 and E24-S18 (INT-06.E24.18): a session binding is checked by Larsal
+/// and kept on its connection, never passed on. Ed25519 and P-256 host keys
+/// name the host; a bad signature is refused; an RSA host key, which Larsal
+/// does not check, gets failure and leaves the host unknown.
 #[test]
 fn t57_session_binding_names_the_host() {
-    let a = Throwaway::start();
-    let hosts = Throwaway::start();
     // Host keys: Ed25519 (`kh`, made here), P-256 (`k2`), RSA (`kr`).
     let d = Dir::new("t57");
     assert!(run(
         tool("ssh-keygen", &d.0).args(["-q", "-t", "ed25519", "-N", "", "-f", "kh"])
     ));
-    for f in [d.join("kh"), keys().path("k2"), keys().path("kr")] {
-        assert!(run(hosts.tool("ssh-add").arg(f)));
-    }
-    let kh = SshKey::read(&fs::read(d.join("kh")).unwrap())
-        .unwrap()
-        .public_blob()
-        .to_vec();
-    let app = app(Some(&a), Duration::from_secs(10));
+    let (kh_key, kh) = host_key(&fs::read(d.join("kh")).unwrap());
+    let (k2_key, k2) = host_key(&keys().bytes("k2"));
+    let (kr_key, kr) = host_key(&keys().bytes("kr"));
+    let app = app(Duration::from_secs(10));
     let kh_line = fs::read_to_string(d.join("kh.pub")).unwrap();
     let k2_line = fs::read_to_string(keys().path("k2.pub")).unwrap();
     fs::write(
@@ -1453,9 +1250,9 @@ fn t57_session_binding_names_the_host() {
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
     let k1 = blob("k1");
 
-    // Ed25519 host key: bound, checked by Larsal and by the system agent.
+    // Ed25519 host key: bound and checked by Larsal.
     let mut c = app.client();
-    assert_eq!(c.call(&binding(&hosts, &kh, b"session-1", false)), [6]);
+    assert_eq!(c.call(&binding(&kh_key, &kh, b"session-1", false)), [6]);
     app.asker.answer(Some(false));
     let sign = sign_request(&k1, &userauth(b"session-1", &k1, None));
     assert_eq!(c.call(&sign), [5], "Deny (Escape) is failure");
@@ -1472,12 +1269,9 @@ fn t57_session_binding_names_the_host() {
 
     // P-256 host key, forwarded.
     let mut c = app.client();
-    assert_eq!(
-        c.call(&binding(&hosts, &blob("k2"), b"session-2", true)),
-        [6]
-    );
+    assert_eq!(c.call(&binding(&k2_key, &k2, b"session-2", true)), [6]);
     app.asker.answer(Some(true));
-    let data = userauth(b"session-2", &k1, Some(&blob("k2")));
+    let data = userauth(b"session-2", &k1, Some(&k2));
     let reply = c.call(&sign_request(&k1, &data));
     assert_eq!(reply[0], 14, "Allow Once signs");
     let sig = &reply[5..];
@@ -1490,30 +1284,19 @@ fn t57_session_binding_names_the_host() {
         "A program wants to sign in to db.example through a forwarded connection."
     );
 
-    // A bad signature is refused; an RSA host key leaves the host unknown.
+    // A bad signature is refused; an RSA host key gets failure (nothing
+    // else is asked) and leaves the host unknown.
     let mut c = app.client();
-    let mut bad = binding(&hosts, &kh, b"session-3", false);
+    let mut bad = binding(&kh_key, &kh, b"session-3", false);
     let n = bad.len();
     bad[n - 2] ^= 1;
     assert_eq!(c.call(&bad), [5]);
     let mut c = app.client();
-    assert_eq!(
-        c.call(&binding(&hosts, &blob("kr"), b"session-4", false)),
-        [6],
-        "the system agent took it"
-    );
+    assert_eq!(c.call(&binding(&kr_key, &kr, b"session-4", false)), [5]);
     app.asker.answer(Some(false));
     let sign = sign_request(&k1, &userauth(b"session-4", &k1, None));
     assert_eq!(c.call(&sign), [5]);
     assert_eq!(app.asker.asked().pop().unwrap().host, None);
-    // A binding with a key Larsal cannot check and no system agent: 5.
-    let lone = self::app(None, Duration::from_secs(1));
-    assert_eq!(
-        lone.client()
-            .call(&binding(&hosts, &blob("kr"), b"s", false)),
-        [5]
-    );
-    assert_eq!(lone.client().call(&binding(&hosts, &kh, b"s", false)), [6]);
 }
 
 /// The data `ssh` signs to sign in (RFC 4252 section 7): session ID, 50,
@@ -1543,17 +1326,12 @@ fn userauth(session: &[u8], key: &[u8], hostbound: Option<&[u8]>) -> Vec<u8> {
 /// key being used; any other data leaves the host unknown (MI06-31).
 #[test]
 fn t57_ld203_2_other_data_on_a_bound_session_names_no_host() {
-    let hosts = Throwaway::start();
     let d = Dir::new("ld203");
     assert!(run(
         tool("ssh-keygen", &d.0).args(["-q", "-t", "ed25519", "-N", "", "-f", "kh"])
     ));
-    assert!(run(hosts.tool("ssh-add").arg(d.join("kh"))));
-    let kh = SshKey::read(&fs::read(d.join("kh")).unwrap())
-        .unwrap()
-        .public_blob()
-        .to_vec();
-    let app = app(None, Duration::from_secs(10));
+    let (kh_key, kh) = host_key(&fs::read(d.join("kh")).unwrap());
+    let app = app(Duration::from_secs(10));
     let kh_line = fs::read_to_string(d.join("kh.pub")).unwrap();
     fs::write(
         app.dir.join("known_hosts"),
@@ -1570,7 +1348,7 @@ fn t57_ld203_2_other_data_on_a_bound_session_names_no_host() {
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
     let k1 = blob("k1");
     let mut c = app.client();
-    assert_eq!(c.call(&binding(&hosts, &kh, b"session-1", false)), [6]);
+    assert_eq!(c.call(&binding(&kh_key, &kh, b"session-1", false)), [6]);
     let other_key = blob("k2");
     for data in [
         b"some other data".to_vec(),
@@ -1620,7 +1398,7 @@ fn ld203_5_hidden_otp_field_as_passphrase_is_mi06_14() {
 #[test]
 fn t58_one_question_at_a_time_and_no_answer_is_deny() {
     let _timed = timed();
-    let app = app(None, Duration::from_secs(1));
+    let app = app(Duration::from_secs(1));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1664,7 +1442,7 @@ fn t58_one_question_at_a_time_and_no_answer_is_deny() {
 
 #[test]
 fn t59_lock_closes_the_open_question() {
-    let app = app(None, Duration::from_secs(30));
+    let app = app(Duration::from_secs(30));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1692,7 +1470,7 @@ fn t59_lock_closes_the_open_question() {
 
 #[test]
 fn t72_setup_line_is_read_back_by_ssh() {
-    let app = app(None, Duration::from_secs(1));
+    let app = app(Duration::from_secs(1));
     let line = app.agent.as_ref().unwrap().setup_line();
     assert_eq!(line, format!("IdentityAgent \"{}\"", app.sock.display()));
     // A path with a space and a %, as ~/Library/Application Support has.
@@ -1718,7 +1496,7 @@ fn t72_setup_line_is_read_back_by_ssh() {
 
 #[test]
 fn int06_32_stop_removes_the_socket_keys_stay_until_turned_off() {
-    let mut app = app(None, Duration::from_secs(1));
+    let mut app = app(Duration::from_secs(1));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1729,9 +1507,9 @@ fn int06_32_stop_removes_the_socket_keys_stay_until_turned_off() {
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
     app.agent.take().unwrap().stop();
     assert!(!app.sock.exists());
-    assert_eq!(app.keyring.is_loaded(&blob("k1")), Ok(true));
+    assert!(app.keyring.is_loaded(&blob("k1")));
     app.keyring.turn_off();
-    assert_eq!(app.keyring.place_of(&blob("k1")), None);
+    assert!(!app.keyring.is_loaded(&blob("k1")));
 }
 
 // ------------------------------------------------- hostile clients
@@ -1760,8 +1538,7 @@ fn agent_panics() -> usize {
 fn hostile_clients_never_hang_or_panic() {
     let _timed = timed();
     let panics = agent_panics();
-    let a = Throwaway::start();
-    let app = app(Some(&a), Duration::from_millis(200));
+    let app = app(Duration::from_millis(200));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1770,8 +1547,15 @@ fn hostile_clients_never_hang_or_panic() {
         vec![],
     );
     load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
-    // Over 256 KiB, and zero length: closed.
-    for len in [262_145u32, 0, u32::MAX] {
+    // Over 256 KiB, sent whole: closed with no reply. Every byte arrived, so
+    // the close is the size rule, not the 2 s deadline; at exactly 256 KiB
+    // the same message is read and answered 5.
+    let mut c = app.client();
+    let _ = c.0.write_all(&zeros(262_145)); // the agent may close first
+    assert!(c.closed(), "262145: a reply came");
+    assert_eq!(app.client().call(&zeros(262_144)[4..]), [5], "262144");
+    // Zero length, and a length no message can have: closed.
+    for len in [0, u32::MAX] {
         let mut c = app.client();
         c.0.write_all(&len.to_be_bytes()).unwrap();
         assert!(c.closed(), "{len}");
@@ -1786,7 +1570,7 @@ fn hostile_clients_never_hang_or_panic() {
         took > Duration::from_millis(1500) && took < Duration::from_secs(3),
         "{took:?}"
     );
-    // Truncated and odd requests get 5 (or the system agent's answer).
+    // Truncated and odd requests get 5.
     let k1 = blob("k1");
     let mut c = app.client();
     for body in [
@@ -1832,7 +1616,7 @@ fn hostile_clients_never_hang_or_panic() {
 
 #[test]
 fn max_clients_one_more_is_closed_at_once() {
-    let app = app(None, Duration::from_secs(1));
+    let app = app(Duration::from_secs(1));
     let mut idle: Vec<Client> = (0..larsal_sshagent::MAX_CLIENTS)
         .map(|_| app.client())
         .collect();
@@ -1857,12 +1641,19 @@ fn max_clients_one_more_is_closed_at_once() {
 // ------------------------------------------------- ssh end to end
 
 /// A throwaway `sshd` on 127.0.0.1 (this user only, no PAM), stopped by
-/// its PID on drop. It lets in only `authorized`.
+/// its PID on drop. It lets in only `authorized`, read from an absolute
+/// path in this test's folder, never the account's `~/.ssh`. It starts no
+/// shell and runs no rc file (lead ruling (G), C1-11): every session is
+/// sshd's own `internal-sftp` (ForceCommand), and PermitUserRC is off.
+/// A sign-in is proven by sshd's "Accepted publickey" line in its log and
+/// by `ssh`'s exit ([`Sshd::sign_in`]). No penalties for refused sign-ins:
+/// the tests refuse on purpose, and OpenSSH 9.8 and later would then turn
+/// 127.0.0.1 away ("Not allowed at this time").
 struct Sshd {
     child: std::process::Child,
     port: u16,
     host_key_line: String,
-    _dir: Dir,
+    dir: Dir,
 }
 
 impl Sshd {
@@ -1878,18 +1669,42 @@ impl Sshd {
             .unwrap()
             .port();
         let d = dir.0.display();
-        fs::write(
-            dir.join("cfg"),
-            format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hk\nPidFile {d}/pid\nUsePAM no\n\
-                 StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-                 AuthorizedKeysFile {d}/authorized_keys\n"
-            ),
-        )
-        .unwrap();
+        let cfg = format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/hk\nPidFile {d}/pid\nUsePAM no\n\
+             StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+             AuthorizedKeysFile {d}/authorized_keys\nPerSourcePenalties no\n\
+             PermitUserRC no\nForceCommand internal-sftp\nSubsystem sftp internal-sftp\n"
+        );
+        eprintln!("sshd config:\n{cfg}");
+        fs::write(dir.join("cfg"), cfg).unwrap();
+        // Before any sshd serves: what sshd itself reads from the file
+        // (`-T`, extended test mode, starts no server).
+        let effective = std::process::Command::new("/usr/sbin/sshd")
+            .env_clear()
+            .arg("-T")
+            .arg("-f")
+            .arg(dir.join("cfg"))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let effective = String::from_utf8_lossy(&effective.stdout);
+        for want in [
+            "PermitUserRC no".to_owned(),
+            "ForceCommand internal-sftp".to_owned(),
+            format!("AuthorizedKeysFile {d}/authorized_keys"),
+        ] {
+            assert!(
+                effective.lines().any(|l| l.eq_ignore_ascii_case(&want)),
+                "sshd -T: no {want:?}\n{effective}"
+            );
+        }
         let child = std::process::Command::new("/usr/sbin/sshd")
             .env_clear()
-            .args(["-D", "-e", "-f"])
+            .arg("-D")
+            .arg("-E")
+            .arg(dir.join("log"))
+            .arg("-f")
             .arg(dir.join("cfg"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1903,7 +1718,7 @@ impl Sshd {
             child,
             port,
             host_key_line,
-            _dir: dir,
+            dir,
         };
         let t0 = Instant::now();
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -1911,6 +1726,61 @@ impl Sshd {
             thread::sleep(Duration::from_millis(20));
         }
         sshd
+    }
+}
+
+impl Sshd {
+    /// Lets in only `authorized` from now on (`sshd` reads the file at each
+    /// sign-in).
+    fn authorize(&self, authorized: &str) {
+        fs::write(self.dir.join("authorized_keys"), authorized).unwrap();
+    }
+
+    /// The "Accepted publickey" lines sshd logged so far, one per sign-in
+    /// it let in.
+    fn accepted(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("Accepted publickey for "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// One sign-in by `ssh` (a command with its options): it asks only for
+    /// the `sftp` subsystem, with no input, so a session that starts ends at
+    /// once. `Some(true)`: let in (`ssh` exits 0 and sshd logged one more
+    /// "Accepted publickey" line, naming `fingerprint`); `Some(false)`:
+    /// refused (`ssh` fails and sshd logged none); `None` for anything
+    /// else. With `ssh`'s own messages and the new lines.
+    fn sign_in(&self, mut ssh: std::process::Command, fingerprint: &str) -> (Option<bool>, String) {
+        let before = self.accepted().len();
+        let port = self.port.to_string();
+        let out = ssh
+            .args(["-n", "-T", "-p", &port, "-s", "127.0.0.1", "sftp"])
+            .output()
+            .unwrap();
+        // sshd writes the line before the session starts, so it is there
+        // once ssh exited 0; the wait only covers a slow disk.
+        let t0 = Instant::now();
+        let mut new = self.accepted().split_off(before);
+        while out.status.success() && new.is_empty() && t0.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(20));
+            new = self.accepted().split_off(before);
+        }
+        let got = match (out.status.success(), new.as_slice()) {
+            (true, [line]) if line.contains(fingerprint) => Some(true),
+            (false, []) => Some(false),
+            _ => None,
+        };
+        // Each sign-in's proof in the test's output (--nocapture).
+        eprintln!("sign-in: ssh exit {:?}; sshd: {new:?}", out.status.code());
+        let log = format!(
+            "ssh exit {:?}\n{}sshd: {new:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (got, log)
     }
 }
 
@@ -1923,12 +1793,7 @@ impl Drop for Sshd {
 
 #[test]
 fn t53_t57_ssh_signs_in_through_apps_socket() {
-    let a = Throwaway::start();
-    assert!(
-        run(a.tool("ssh-add").arg(keys().path("k2"))),
-        "a key Larsal does not hold"
-    );
-    let app = app(Some(&a), Duration::from_secs(20));
+    let app = app(Duration::from_secs(20));
     let v = vault(
         vec![e1(Settings {
             confirm: true,
@@ -1963,30 +1828,25 @@ fn t53_t57_ssh_signs_in_through_apps_socket() {
         ),
     )
     .unwrap();
-    let ssh_cmd = |extra: &[&str]| {
+    let ssh = || {
         let mut cmd = tool("ssh", &app.dir.0);
-        cmd.args(["-F", "ssh_config", "-o", "IdentityFile=none"])
-            .args(extra)
-            .args([
-                "-p",
-                &sshd.port.to_string(),
-                "127.0.0.1",
-                "echo",
-                "signed-in",
-            ]);
+        cmd.args(["-F", "ssh_config", "-o", "IdentityFile=none"]);
         cmd
     };
-    let shown = String::from_utf8(ssh_cmd(&["-G"]).output().unwrap().stdout).unwrap();
+    let port = sshd.port.to_string();
+    let shown = ssh().args(["-G", "-p", &port, "127.0.0.1"]).output();
+    let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
     assert!(shown.lines().any(|l| l == "identityfile none"), "{shown}");
     assert!(!shown.contains(".ssh/"), "nothing from ~/.ssh: {shown}");
     let agent_line = format!("identityagent {}", app.sock.display());
     assert!(shown.lines().any(|l| l == agent_line), "{shown}");
-    let ssh = || {
-        let out = ssh_cmd(&[]).output().unwrap();
-        String::from_utf8(out.stdout).unwrap().contains("signed-in")
-    };
     app.asker.answer(Some(true));
-    assert!(ssh(), "Allow Once: ssh signs in with Larsal's key");
+    let (got, log) = sshd.sign_in(ssh(), K1_FINGERPRINT);
+    assert_eq!(
+        got,
+        Some(true),
+        "Allow Once: ssh signs in with Larsal's key\n{log}"
+    );
     let q = app.asker.asked().pop().unwrap();
     assert_eq!(
         q.host.as_deref(),
@@ -1996,17 +1856,15 @@ fn t53_t57_ssh_signs_in_through_apps_socket() {
     assert!(!q.forwarded);
     assert_eq!(q.fingerprint, K1_FINGERPRINT);
     app.asker.answer(Some(false));
-    assert!(
-        !ssh(),
-        "Deny: no sign-in (K2 from the system agent is not let in)"
-    );
+    let (got, log) = sshd.sign_in(ssh(), K1_FINGERPRINT);
+    assert_eq!(got, Some(false), "Deny: no sign-in\n{log}");
     assert_eq!(app.asker.asked().len(), 2);
 }
 
 /// LD-209: OpenSSH stores K2s's private scalar in 31 bytes. Larsal reads the
-/// key plain and with its passphrase, adds it to the system agent and signs
-/// with it through Larsal's own agent (upstream ssh-key refused it: MI06-10
-/// for the plain key, MI06-15 for the protected one).
+/// key plain and with its passphrase, loads it into Larsal's own agent,
+/// which lists it, and signs with it there (upstream ssh-key refused it:
+/// MI06-10 for the plain key, MI06-15 for the protected one).
 #[test]
 fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
     use larsal_crypto::base64::{Form, decode};
@@ -2034,10 +1892,8 @@ fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
         "plain, and with its passphrase"
     );
 
-    // The plain key through an entry, to a throwaway system agent.
-    let a = Throwaway::start();
-    let k = Keyring::new();
-    k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
+    // The plain key through an entry: Larsal's agent holds and lists it.
+    let app = app(Duration::from_secs(10));
     let plain = entry(
         2,
         "Short",
@@ -2049,16 +1905,16 @@ fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
         ],
     );
     let v = vault(vec![plain], vec![]);
-    assert_eq!(load(&k, &session(1, "V"), &v, 2), Ok(Place::System));
-    let out = a.tool("ssh-add").arg("-l").output().unwrap();
+    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 2), Ok(()));
+    let out = app.tool("ssh-add").arg("-l").output().unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
     assert!(
         listed.contains(&format!("{K2S_FINGERPRINT} short@app (ECDSA)")),
         "{listed}"
     );
+    app.keyring.lock(1);
 
     // The protected key through an entry, asking first: Larsal's agent signs.
-    let app = app(None, Duration::from_secs(10));
     let protected = entry(
         3,
         "Short asks",
@@ -2073,7 +1929,7 @@ fn ld209_a_p256_key_with_a_31_byte_scalar_reads_adds_and_signs() {
         ],
     );
     let v = vault(vec![protected], vec![]);
-    assert_eq!(load(&app.keyring, &session(1, "V"), &v, 3), Ok(Place::Own));
+    assert_eq!(load(&app.keyring, &session(2, "V"), &v, 3), Ok(()));
     app.asker.answer(Some(true));
     assert!(keygen_sign(&app, "k2s"), "Allow Once signs");
     assert!(
@@ -2188,7 +2044,7 @@ fn e24_s06_ssh_keygen_reads_each_new_key_and_shows_what_larsal_shows() {
 }
 
 /// INT-06.E24.06: each new key, as New SSH Key adds it to an entry, goes to
-/// the agent through E9's path (INT-06.4 on the settings it wrote, the test
+/// Larsal's own agent (LD-385) through E9's path (INT-06.4 on the settings it wrote, the test
 /// that offers "Load into SSH Agent"; then INT-06.27's read, unlock and
 /// `Keyring::load`) and signs in to a loopback `sshd` that lets in only its
 /// public line; with the agent empty, the same `ssh` is refused. No private
@@ -2207,11 +2063,9 @@ fn e24_s06_each_new_key_signs_in_to_a_loopback_sshd_through_the_agent() {
             })
             .collect();
         let v = vault(vec![e], vec![]);
-        let a = Throwaway::start();
-        let k = Keyring::new();
-        k.set_agent_settings(a.agent.path().to_str().unwrap(), None);
+        let app = app(Duration::from_secs(5));
         let sshd = Sshd::start(&format!("{line}\n"));
-        let dir = Dir::new("o");
+        let dir = &app.dir;
         let mut host = sshd.host_key_line.split(' ');
         let (t, b64) = (host.next().unwrap(), host.next().unwrap());
         fs::write(
@@ -2226,38 +2080,44 @@ fn e24_s06_each_new_key_signs_in_to_a_loopback_sshd_through_the_agent() {
                 "Host *\n  BatchMode yes\n  UserKnownHostsFile {d}/ssh_known\n  \
                  GlobalKnownHostsFile /dev/null\n  IdentityAgent \"{sock}\"\n",
                 d = dir.0.display(),
-                sock = a.agent.path().display()
+                sock = app.sock.display()
             ),
         )
         .unwrap();
-        let signs_in = || {
-            let out = tool("ssh", &dir.0)
-                .args(["-F", "ssh_config", "-o", "IdentityFile=none", "-p"])
-                .arg(sshd.port.to_string())
-                .args(["127.0.0.1", "echo", "signed-in"])
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap().contains("signed-in")
+        let ssh = || {
+            let mut cmd = tool("ssh", &dir.0);
+            cmd.args(["-F", "ssh_config", "-o", "IdentityFile=none"]);
+            cmd
         };
-        assert!(!signs_in(), "{kind:?}: the agent is empty, no sign-in");
+        let (got, log) = sshd.sign_in(ssh(), &fingerprint);
+        assert_eq!(
+            got,
+            Some(false),
+            "{kind:?}: the agent is empty, no sign-in\n{log}"
+        );
         assert!(
             has_ssh_key(&v, e_of(&v, 9)).is_some(),
             "{kind:?}: INT-06.4, the entry has an SSH key"
         );
         assert_eq!(
-            load(&k, &session(1, "V"), &v, 9),
-            Ok(Place::System),
+            load(&app.keyring, &session(1, "V"), &v, 9),
+            Ok(()),
             "{kind:?}"
         );
-        let listed = a.tool("ssh-add").arg("-l").output().unwrap();
+        let listed = app.tool("ssh-add").arg("-l").output().unwrap();
         let listed = String::from_utf8(listed.stdout).unwrap();
         assert!(
             listed.contains(&format!("{fingerprint} e24@demo")),
             "{listed}"
         );
-        assert!(signs_in(), "{kind:?}: ssh signs in through the agent");
+        let (got, log) = sshd.sign_in(ssh(), &fingerprint);
+        assert_eq!(
+            got,
+            Some(true),
+            "{kind:?}: ssh signs in through the agent\n{log}"
+        );
         eprintln!("E24-S06 {}: signed in, {fingerprint}", kind.label());
-        for d in [&dir.0, &a.dir.0] {
+        for d in [&dir.0] {
             for f in fs::read_dir(d).unwrap() {
                 let bytes = fs::read(f.unwrap().path()).unwrap_or_default();
                 assert!(
@@ -2267,4 +2127,554 @@ fn e24_s06_each_new_key_signs_in_to_a_loopback_sshd_through_the_agent() {
             }
         }
     }
+}
+
+// ------------------------------------------------- E24-S3a: one agent
+
+/// A sign request with `flags`.
+fn sign_request_flags(blob: &[u8], data: &[u8], flags: u32) -> Vec<u8> {
+    [&[13u8][..], &s(blob), &s(data), &flags.to_be_bytes()].concat()
+}
+
+/// Takes one SSH `string` off the front of `rest`.
+fn take(rest: &mut &[u8]) -> Vec<u8> {
+    let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+    let out = rest[4..4 + len].to_vec();
+    *rest = &rest[4 + len..];
+    out
+}
+
+/// The algorithm name and the signature of a sign response (14).
+fn signature(reply: &[u8]) -> (String, Vec<u8>) {
+    assert_eq!(reply[0], 14, "a signature");
+    let mut rest = &reply[1..];
+    let blob = take(&mut rest);
+    let mut rest = &blob[..];
+    let name = String::from_utf8(take(&mut rest)).unwrap();
+    (name, take(&mut rest))
+}
+
+/// The public blob of a public key line.
+fn line_blob(line: &str) -> Vec<u8> {
+    use larsal_crypto::base64::{Form, decode};
+    decode(Form::Padded, line.split(' ').nth(1).unwrap()).unwrap()
+}
+
+/// Every management message Larsal's agent refuses (INT-06.E24.18), with a
+/// well-formed body: the adds (17, 25) carry an Ed25519 key, the smartcard
+/// messages (20, 21, 26) name a library, lock and unlock (22, 23) carry a
+/// password; then the `query` extension, an unknown one, an unknown message.
+fn refused_messages() -> Vec<(u8, Vec<u8>)> {
+    let key = [
+        s(b"ssh-ed25519"),
+        s(&[7; 32]),
+        s(&[9; 64]),
+        s(b"injected@elsewhere"),
+    ]
+    .concat();
+    let lib = [s(b"/tmp/provider.dylib"), s(b"0000")].concat();
+    let life = [&[1u8][..], &60u32.to_be_bytes()].concat();
+    vec![
+        (17, [&[17u8][..], &key].concat()),
+        (25, [&[25u8][..], &key, &life].concat()),
+        (20, [&[20u8][..], &lib].concat()),
+        (21, [&[21u8][..], &lib].concat()),
+        (26, [&[26u8][..], &lib, &life].concat()),
+        (22, [&[22u8][..], &s(b"pw")].concat()),
+        (23, [&[23u8][..], &s(b"pw")].concat()),
+        (27, [&[27u8][..], &s(b"query")].concat()),
+        (
+            27,
+            [&[27u8][..], &s(b"unknown@elsewhere"), &s(b"x")].concat(),
+        ),
+        (99, vec![99]),
+    ]
+}
+
+/// E24-S18, AT-KEY-12 (INT-06.E24.18): against an isolated Larsal socket,
+/// the adds, the smartcard add and remove, lock and unlock, the `query`
+/// extension, an unknown extension and an unknown message get failure and
+/// change nothing; remove one and remove all act on Larsal's loaded keys
+/// only (a key Larsal does not hold: failure).
+#[test]
+fn e24_s18_at_key_12_management_messages_fail_with_no_side_effect() {
+    let app = app(Duration::from_secs(5));
+    let e3 = entry(
+        3,
+        "File key",
+        "",
+        "",
+        vec![att("k2", keys().bytes("k2")), settings_att(&s_att("k2"))],
+    );
+    let v = vault(
+        vec![
+            e1(Settings {
+                confirm: true,
+                ..s_att("id_ed25519")
+            }),
+            e3,
+        ],
+        vec![],
+    );
+    load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    let mut c = app.client();
+    let before = identities(&c.call(&[11]));
+    assert_eq!(before.len(), 2);
+    for (kind, body) in refused_messages() {
+        assert_eq!(c.call(&body), [5], "message {kind}");
+        assert_eq!(identities(&c.call(&[11])), before, "message {kind}");
+    }
+    assert!(app.asker.asked().is_empty());
+    assert_eq!(c.call(&[&[18u8][..], &s(&unrelated_blob())].concat()), [5]);
+    assert_eq!(identities(&c.call(&[11])), before);
+    assert_eq!(c.call(&[&[18u8][..], &s(&blob("k2"))].concat()), [6]);
+    assert!(!app.keyring.is_loaded(&blob("k2")));
+    assert_eq!(c.call(&[19]), [6]);
+    assert!(identities(&c.call(&[11])).is_empty());
+    assert!(!app.keyring.is_loaded(&blob("k1")));
+}
+
+/// E24-S17, AT-KEY-12 (INT-06.E24.17, RFC 8332): through Larsal's socket an
+/// RSA key signs with rsa-sha2-256 for flag 2 and rsa-sha2-512 for flag 4
+/// only; no flag (SHA-1 `ssh-rsa`), both flags and unknown flags get
+/// failure; the other types take no flag.
+#[test]
+fn e24_s17_at_key_12_rsa_flags_through_larsals_socket() {
+    let app = app(Duration::from_secs(5));
+    let e = |n: u8, f: &str| {
+        entry(
+            n,
+            f,
+            "",
+            "",
+            vec![att(f, keys().bytes(f)), settings_att(&s_att(f))],
+        )
+    };
+    let v = vault(vec![e(3, "kr"), e(4, "k2")], vec![]);
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    load(&app.keyring, &session(1, "V"), &v, 4).unwrap();
+    let mut c = app.client();
+    let (kr, k2) = (blob("kr"), blob("k2"));
+    for (flags, name) in [(2, "rsa-sha2-256"), (4, "rsa-sha2-512")] {
+        let (got, sig) = signature(&c.call(&sign_request_flags(&kr, b"x", flags)));
+        assert_eq!((got.as_str(), sig.len()), (name, 384), "{flags}");
+    }
+    for flags in [0, 1, 6, 8, 10, 3, u32::MAX] {
+        assert_eq!(
+            c.call(&sign_request_flags(&kr, b"x", flags)),
+            [5],
+            "RSA {flags}"
+        );
+    }
+    for flags in [1, 2, 4] {
+        assert_eq!(
+            c.call(&sign_request_flags(&k2, b"x", flags)),
+            [5],
+            "P-256 {flags}"
+        );
+    }
+    assert_eq!(
+        signature(&c.call(&sign_request(&k2, b"x"))).0,
+        "ecdsa-sha2-nistp256"
+    );
+}
+
+/// E24-S17 (INT-06.E24.17, INT-06.E24.29): a key on a security key is not
+/// loaded until a reviewed backend exists (E24-S3d): the exact message, no
+/// key held, no library loaded, and a sign request for it gets failure.
+#[test]
+fn e24_s17_a_security_key_needs_a_reviewed_backend() {
+    let app = app(Duration::from_secs(5));
+    for (n, bytes) in [(5u8, sk_ed25519()), (6, sk_ecdsa())] {
+        let e = entry(
+            n,
+            "Security key",
+            "",
+            "",
+            vec![att("sk", bytes.clone()), settings_att(&s_att("sk"))],
+        );
+        let v = vault(vec![e], vec![]);
+        let err = load(&app.keyring, &session(1, "V"), &v, n).unwrap_err();
+        assert_eq!(err, Error::NeedsBackend);
+        assert_eq!(
+            err.message(&Names::default()),
+            "Key type needs a reviewed signing backend"
+        );
+        let blob = SshKey::read(&bytes).unwrap().public_blob().to_vec();
+        assert!(!app.keyring.is_loaded(&blob));
+        assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
+    }
+    assert!(app.listed().is_empty());
+}
+
+/// E24-S08 and E24-S15 (INT-06.E24.08, INT-06.E24.15): once the vault
+/// locks, Larsal's agent lists nothing and signs nothing, and asks nothing
+/// (no question, nothing that would unlock); after a new unlock the asking
+/// key asks again.
+#[test]
+fn e24_s08_s15_a_locked_vault_lists_nothing_signs_nothing_and_asks_nothing() {
+    let app = app(Duration::from_secs(5));
+    let e3 = entry(
+        3,
+        "File key",
+        "",
+        "",
+        vec![att("k2", keys().bytes("k2")), settings_att(&s_att("k2"))],
+    );
+    let v = vault(
+        vec![
+            e1(Settings {
+                confirm: true,
+                ..s_att("id_ed25519")
+            }),
+            e3,
+        ],
+        vec![],
+    );
+    load(&app.keyring, &session(1, "V"), &v, 1).unwrap();
+    load(&app.keyring, &session(1, "V"), &v, 3).unwrap();
+    assert_eq!(app.listed().len(), 2);
+    app.keyring.lock(1);
+    let mut c = app.client();
+    assert!(identities(&c.call(&[11])).is_empty());
+    for b in [blob("k1"), blob("k2")] {
+        assert_eq!(c.call(&sign_request(&b, b"x")), [5]);
+    }
+    assert!(app.asker.asked().is_empty(), "no question while locked");
+    load(&app.keyring, &session(2, "V"), &v, 1).unwrap();
+    app.asker.answer(Some(true));
+    assert_eq!(c.call(&sign_request(&blob("k1"), b"x"))[0], 14);
+    assert_eq!(app.asker.asked().len(), 1, "a new unlock asks again");
+}
+
+/// The child process `e24_s07_s18_no_connection_reaches_another_agent`
+/// starts.
+const CHILD: &str = "e24_s07_s18_child_serves_every_key_with_a_decoy_as_ssh_auth_sock";
+
+/// E24-S07, E24-S18 (INT-06.E24.07, INT-06.E24.18, LD-385): in a process
+/// whose SSH_AUTH_SOCK is a decoy agent holding an unrelated key, Larsal's
+/// agent serves an unlocked vault's ordinary and asking keys of every type
+/// (list through `ssh-add`, sign, the refused messages, remove one, remove
+/// all, the lock, the turn-off) and never connects to the decoy: nothing
+/// forwarded, nothing added there, its key never listed, nothing of it
+/// removed.
+#[test]
+fn e24_s07_s18_no_connection_reaches_another_agent() {
+    let dir = Dir::new("o");
+    let decoy = Decoy::start(&dir.join("decoy.sock"));
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir.0)
+        .env("SSH_AUTH_SOCK", &decoy.path)
+        .env("LARSAL_E24_CHILD_DIR", &dir.0)
+        .args(["--exact", CHILD, "--include-ignored", "--test-threads", "1"])
+        .arg("--nocapture")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    eprintln!("{text}");
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "the child run"
+    );
+    assert_eq!(decoy.connections(), 0, "nothing reached the decoy");
+    assert!(decoy.messages().is_empty());
+    let kept = identities(&call(&decoy.path, &[11]));
+    assert_eq!(kept, [(unrelated_blob(), "unrelated@elsewhere".to_owned())]);
+    assert_eq!(decoy.connections(), 1, "this test's own look");
+}
+
+#[test]
+#[ignore = "run by e24_s07_s18_no_connection_reaches_another_agent in a child process"]
+fn e24_s07_s18_child_serves_every_key_with_a_decoy_as_ssh_auth_sock() {
+    let Some(dir) = std::env::var_os("LARSAL_E24_CHILD_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let decoy = dir.join("decoy.sock");
+    assert_eq!(
+        std::env::var_os("SSH_AUTH_SOCK"),
+        Some(decoy.into_os_string())
+    );
+    let keyring = Arc::new(Keyring::new());
+    let asker = Arc::new(Script::default());
+    let sock = dir.join("Larsal/agent.sock");
+    let options = Options {
+        socket: sock.clone(),
+        known_hosts: dir.join("known_hosts"),
+        question_time: Duration::from_secs(10),
+    };
+    let agent = OwnAgent::start(options, Arc::clone(&keyring), asker.clone()).unwrap();
+    // K1 asks first; one ordinary key of each other kind New SSH Key makes.
+    let mut entries = vec![entry(
+        1,
+        "Asks",
+        "",
+        "",
+        vec![
+            att("k1", K1.as_bytes().to_vec()),
+            settings_att(&Settings {
+                confirm: true,
+                ..s_att("k1")
+            }),
+        ],
+    )];
+    let mut keys_held = vec![(
+        SshKey::read(K1.as_bytes()).unwrap().public_blob().to_vec(),
+        0,
+    )];
+    for (n, kind) in [
+        NewKeyKind::EcdsaP256,
+        NewKeyKind::EcdsaP384,
+        NewKeyKind::EcdsaP521,
+        NewKeyKind::Rsa3072,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = new_key(kind, &format!("child{n}@demo")).unwrap();
+        let flags = if kind == NewKeyKind::Rsa3072 { 2 } else { 0 };
+        keys_held.push((line_blob(key.public_line()), flags));
+        entries.push(entry(
+            10 + n as u8,
+            "Ordinary",
+            "",
+            "",
+            vec![
+                att("id", key.private().expose().to_vec()),
+                settings_att(&s_att("id")),
+            ],
+        ));
+    }
+    let v = vault(entries, vec![]);
+    let refused = keyring.add_on_unlock(&session(1, "V"), &v, &dir, &AtomicBool::new(false));
+    assert!(refused.is_empty(), "{refused:?}");
+    let listed = tool("ssh-add", &dir)
+        .env("SSH_AUTH_SOCK", &sock)
+        .arg("-l")
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert_eq!(listed.lines().count(), 5, "{listed}");
+    assert!(
+        !listed.contains(K2S_FINGERPRINT),
+        "the decoy's key: {listed}"
+    );
+    let held = identities(&call(&sock, &[11]));
+    assert_eq!(held.len(), 5);
+    assert!(held.iter().all(|(b, _)| *b != unrelated_blob()));
+    asker.answer(Some(true));
+    for (blob, flags) in &keys_held {
+        let reply = call(&sock, &sign_request_flags(blob, b"x", *flags));
+        assert_eq!(reply[0], 14, "{flags}");
+    }
+    assert_eq!(asker.asked().len(), 1, "only the asking key asked");
+    for (kind, body) in refused_messages() {
+        assert_eq!(call(&sock, &body), [5], "message {kind}");
+    }
+    assert_eq!(identities(&call(&sock, &[11])).len(), 5);
+    assert_eq!(
+        call(&sock, &[&[18u8][..], &s(&keys_held[1].0)].concat()),
+        [6]
+    );
+    assert_eq!(call(&sock, &[19]), [6]);
+    assert!(identities(&call(&sock, &[11])).is_empty());
+    keyring.add_on_unlock(&session(2, "V"), &v, &dir, &AtomicBool::new(false));
+    assert_eq!(identities(&call(&sock, &[11])).len(), 5);
+    keyring.lock(2);
+    assert!(identities(&call(&sock, &[11])).is_empty());
+    keyring.add_on_unlock(&session(3, "V"), &v, &dir, &AtomicBool::new(false));
+    keyring.turn_off();
+    assert!(identities(&call(&sock, &[11])).is_empty());
+    agent.stop();
+}
+
+/// DER of an ECDSA signature, SEQUENCE { INTEGER r, INTEGER s }, from the
+/// SSH form: two `mpint`s, already minimal two's complement.
+fn der_ecdsa(ssh_sig: &[u8]) -> Vec<u8> {
+    let mut rest = ssh_sig;
+    let (r, s_) = (take(&mut rest), take(&mut rest));
+    let int = |v: &[u8]| [&[2u8, v.len() as u8][..], v].concat();
+    let body = [int(&r), int(&s_)].concat();
+    let len = if body.len() < 128 {
+        vec![body.len() as u8]
+    } else {
+        vec![0x81, body.len() as u8]
+    };
+    [&[0x30u8][..], &len, &body].concat()
+}
+
+/// `openssl dgst -<hash> -verify` of `sig` over `data` with `pem`.
+fn openssl_verifies(dir: &Path, hash: &str, pem: &str, sig: &[u8], data: &[u8]) -> bool {
+    fs::write(dir.join("v.pem"), pem).unwrap();
+    fs::write(dir.join("v.sig"), sig).unwrap();
+    fs::write(dir.join("v.data"), data).unwrap();
+    let out = tool("openssl", dir)
+        .args([
+            "dgst",
+            hash,
+            "-verify",
+            "v.pem",
+            "-signature",
+            "v.sig",
+            "v.data",
+        ])
+        .output()
+        .unwrap();
+    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Verified OK")
+}
+
+/// E24-S17, AT-KEY-12 (INT-06.E24.17): one key of each type and size, made
+/// by New SSH Key or imported from `ssh-keygen`, in Larsal's agent: each
+/// signs in to a loopback `sshd` that lets in only that key, through
+/// Larsal's socket (RSA once with rsa-sha2-256 and once with rsa-sha2-512),
+/// with a decoy agent as `ssh`'s SSH_AUTH_SOCK that nobody reaches. A
+/// signature through the same socket checks independently: `openssl`
+/// against the public key `ssh-keygen -e` exports (ECDSA, RSA; a changed
+/// byte fails), `ssh-keygen -Y verify` for Ed25519 (this Mac's LibreSSL
+/// 3.3.6 has no Ed25519: `ssh-keygen -e` refuses the type).
+#[test]
+fn e24_s17_at_key_12_each_type_and_size_signs_in_and_checks_independently() {
+    let app = app(Duration::from_secs(5));
+    let decoy = Decoy::start(&app.dir.join("decoy.sock"));
+    let mut made: Vec<(String, Vec<u8>, String)> = Vec::new();
+    for kind in NewKeyKind::ALL {
+        let key = new_key(kind, "e24@demo").unwrap();
+        let name = format!("new-{}", kind.label().replace(' ', "-"));
+        made.push((
+            name,
+            key.private().expose().to_vec(),
+            key.public_line().to_owned(),
+        ));
+    }
+    for file in ["k1", "k2", "k384", "k521", "kr2", "kr"] {
+        let line = fs::read_to_string(keys().path(&format!("{file}.pub"))).unwrap();
+        made.push((
+            format!("imported-{file}"),
+            keys().bytes(file),
+            line.trim_end().to_owned(),
+        ));
+    }
+    let entries = made
+        .iter()
+        .enumerate()
+        .map(|(n, (_, private, _))| {
+            entry(
+                20 + n as u8,
+                "Key",
+                "",
+                "",
+                vec![att("id", private.clone()), settings_att(&s_att("id"))],
+            )
+        })
+        .collect();
+    let v = vault(entries, vec![]);
+    for n in 0..made.len() {
+        load(&app.keyring, &session(1, "V"), &v, 20 + n as u8).unwrap();
+    }
+    assert_eq!(app.listed().len(), made.len());
+    let sshd = Sshd::start(&format!("{}\n", made[0].2));
+    let mut host = sshd.host_key_line.split(' ');
+    let (t, b64) = (host.next().unwrap(), host.next().unwrap());
+    fs::write(
+        app.dir.join("ssh_known"),
+        format!("[127.0.0.1]:{} {t} {b64}\n", sshd.port),
+    )
+    .unwrap();
+    fs::write(
+        app.dir.join("ssh_config"),
+        format!(
+            "Host *\n  BatchMode yes\n  UserKnownHostsFile {d}/ssh_known\n  \
+             GlobalKnownHostsFile /dev/null\n  IdentityAgent \"{sock}\"\n  IdentitiesOnly yes\n",
+            d = app.dir.0.display(),
+            sock = app.sock.display()
+        ),
+    )
+    .unwrap();
+    // `ssh`'s own log (-v) comes back for the failure message.
+    let ssh = |name: &str, algorithm: &str| {
+        let mut cmd = tool("ssh", &app.dir.0);
+        cmd.env("SSH_AUTH_SOCK", &decoy.path)
+            .args(["-v", "-F", "ssh_config", "-i", &format!("{name}.pub")])
+            .args(["-o", &format!("PubkeyAcceptedAlgorithms={algorithm}")]);
+        cmd
+    };
+    let data = b"E24-S17 demo data".to_vec();
+    for (name, private, line) in &made {
+        fs::write(app.dir.join(&format!("{name}.pub")), format!("{line}\n")).unwrap();
+        sshd.authorize(&format!("{line}\n"));
+        let kind = line.split(' ').next().unwrap();
+        let blob = line_blob(line);
+        let fingerprint = SshKey::read(private).unwrap().fingerprint().to_owned();
+        let (algorithms, flags): (&[&str], &[u32]) = match kind {
+            "ssh-rsa" => (&["rsa-sha2-256", "rsa-sha2-512"], &[2, 4]),
+            _ => (&[kind][..], &[0][..]),
+        };
+        for algorithm in algorithms {
+            let (got, log) = sshd.sign_in(ssh(name, algorithm), &fingerprint);
+            assert_eq!(got, Some(true), "{name} {algorithm}: no sign-in\n{log}");
+        }
+        sshd.authorize("");
+        let (got, log) = sshd.sign_in(ssh(name, algorithms[0]), &fingerprint);
+        assert_eq!(got, Some(false), "{name}: let in without its key\n{log}");
+        let checked = if kind == "ssh-ed25519" {
+            fs::write(app.dir.join("data"), &data).unwrap();
+            let _ = fs::remove_file(app.dir.join("data.sig"));
+            let signed = run(app.tool("ssh-keygen").args([
+                "-Y",
+                "sign",
+                "-n",
+                "file",
+                "-f",
+                &format!("{name}.pub"),
+                "data",
+            ]));
+            fs::write(app.dir.join("signers"), format!("demo {line}\n")).unwrap();
+            let mut verify = tool("ssh-keygen", &app.dir.0);
+            verify
+                .args(["-Y", "verify", "-f", "signers", "-I", "demo", "-n", "file"])
+                .args(["-s", "data.sig"])
+                .stdin(fs::File::open(app.dir.join("data")).unwrap());
+            assert!(signed && run(&mut verify), "{name}: ssh-keygen -Y verify");
+            "ssh-keygen -Y verify".to_owned()
+        } else {
+            let out = tool("ssh-keygen", &app.dir.0)
+                .args(["-e", "-m", "PKCS8", "-f", &format!("{name}.pub")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}: ssh-keygen -e");
+            let pem = String::from_utf8(out.stdout).unwrap();
+            for flag in flags {
+                let reply = call(&app.sock, &sign_request_flags(&blob, &data, *flag));
+                let (got, sig) = signature(&reply);
+                let (sig, hash) = match got.as_str() {
+                    "rsa-sha2-256" => (sig, "-sha256"),
+                    "rsa-sha2-512" => (sig, "-sha512"),
+                    "ecdsa-sha2-nistp256" => (der_ecdsa(&sig), "-sha256"),
+                    "ecdsa-sha2-nistp384" => (der_ecdsa(&sig), "-sha384"),
+                    "ecdsa-sha2-nistp521" => (der_ecdsa(&sig), "-sha512"),
+                    other => panic!("{name}: {other}"),
+                };
+                assert!(
+                    openssl_verifies(&app.dir.0, hash, &pem, &sig, &data),
+                    "{name} {got}: openssl"
+                );
+                let mut changed = data.clone();
+                changed[0] ^= 1;
+                assert!(
+                    !openssl_verifies(&app.dir.0, hash, &pem, &sig, &changed),
+                    "{name} {got}: openssl accepts changed data"
+                );
+            }
+            "openssl dgst -verify".to_owned()
+        };
+        eprintln!("E24-S17 {name} ({kind}): signed in with {algorithms:?}; checked by {checked}");
+    }
+    assert_eq!(decoy.connections(), 0, "ssh never used the decoy");
 }

@@ -1,5 +1,10 @@
-//! The messages of spec INT-06 (MI06-01 to MI06-37), in the card's words, as
-//! data. ‹…› marks a placeholder. Swift shows them; Rust fills them.
+//! The messages of spec INT-06, in the card's words, as data. ‹…› marks a
+//! placeholder. Swift shows them; Rust fills them.
+//!
+//! E24-S3a (LD-385, LD-390): the system agent's messages are retired, never
+//! reused: MI06-01 to MI06-04, MI06-19, MI06-21, MI06-22, MI06-26, MI06-28,
+//! MI06-33 and MI06-34 ([`RETIRED`]). MI06-20, MI06-25 and MI06-32 take the
+//! own agent's words and MI06-38 and MI06-39 are new (proposed-cards.md).
 //!
 //! Guarantees: placeholders are filled in one pass, so text inside a value
 //! (an entry title, a path) is never expanded again; no message holds a
@@ -7,22 +12,8 @@
 
 use crate::Error;
 
-/// Every message of the card, by ID. MI06-04 holds its first sentence; its
-/// two hints are [`MI06_04_LIFETIME`] and [`MI06_04_SECURITY_KEY`].
-pub const MESSAGES: [(&str, &str); 37] = [
-    (
-        "MI06-01",
-        "No SSH agent was found. macOS normally provides one through SSH_AUTH_SOCK; you can also set a socket in SSH Agent settings.",
-    ),
-    ("MI06-02", "Larsal couldn't reach the SSH agent at ‹path›."),
-    (
-        "MI06-03",
-        "Larsal won't use ‹path›: it is not an SSH agent socket that belongs to you.",
-    ),
-    (
-        "MI06-04",
-        "The SSH agent did not take the key of “‹title›”.",
-    ),
+/// Every message of the card in use, by ID, rising.
+pub const MESSAGES: [(&str, &str); 28] = [
     (
         "MI06-05",
         "This key is already loaded from another open vault, ‹vault name›. Lock that vault or remove the key there first.",
@@ -64,45 +55,32 @@ pub const MESSAGES: [(&str, &str); 37] = [
         "MI06-18",
         "Some SSH keys were not loaded: ‹titles›. Button \"Details\" lists each title with its message.",
     ),
+    // LD-390: Remove All Keys removes Larsal's loaded keys only.
     (
-        "MI06-19",
-        "Larsal couldn't take the key of “‹title›” out of the SSH agent. Use Remove All Keys from SSH Agent… to clear it.",
+        "MI06-20",
+        "Every key Larsal loaded was removed from Larsal's SSH agent. Keys added to other agents stay there.",
     ),
-    ("MI06-20", "Every key was removed from the SSH agent."),
-    ("MI06-21", "The SSH agent did not remove its keys."),
-    ("MI06-22", "Connected / Not connected"),
     ("MI06-23", "Loaded in agent / Loaded / Not loaded"),
     (
         "MI06-24",
         "Larsal can't read this entry's SSH settings. Saving this page replaces them.",
     ),
+    // LD-387: every key leaves at lock, whatever the old remove-on-lock option.
     (
         "MI06-25",
-        "Removed when the vault locks / Stays loaded after the vault locks / , removed after ‹n› min",
+        "Removed when the vault locks / , removed after ‹n› min",
     ),
-    ("MI06-26", "Built-in / Choose a library…"),
     ("MI06-27", "Shown after the key is unlocked"),
-    (
-        "MI06-28",
-        "The SSH agent built into macOS has no built-in provider. To use keys that live on a security key, choose a provider library.",
-    ),
     ("MI06-29", "Allow ‹program› to use “‹entry title›”?"),
     (
         "MI06-30",
         "‹program› wants to sign in to ‹host› with this key.",
     ),
     ("MI06-31", "‹program› wants to sign with this key."),
+    // The frame `ssh-agent` (E24 proposals): socket, setup line, Copy Setup Line.
     (
         "MI06-32",
-        "Larsal's agent · ‹path› · Ready. Button \"Copy Setup Line\"; toast after copying: Setup line copied. Add it to ~/.ssh/config for the hosts that should use keys that ask first.",
-    ),
-    (
-        "MI06-33",
-        "Asking before each use works with Ed25519 and ECDSA P-256 keys.",
-    ),
-    (
-        "MI06-34",
-        "The SSH agent in macOS can't ask you. With this on, every use of the key is refused unless the agent has an askpass helper.",
+        "Socket · ‹path›. Setup for selected hosts: IdentityAgent \"‹path›\". Button \"Copy Setup Line\"; toast after copying: Setup line copied.",
     ),
     ("MI06-35", "Public key copied / Fingerprint copied"),
     (
@@ -114,15 +92,24 @@ pub const MESSAGES: [(&str, &str); 37] = [
         "MI06-37",
         "‹program› wants to sign in to ‹host› through a forwarded connection.",
     ),
+    // INT-06.E24.29's fixed message for a key type with no reviewed backend.
+    ("MI06-38", "Key type needs a reviewed signing backend"),
+    // The frame `ssh-agent`'s note (LD-385: earlier copies are disclosed).
+    (
+        "MI06-39",
+        "No system-agent keys are forwarded. Existing copies elsewhere must be removed or revoked separately.",
+    ),
 ];
 
-/// MI06-04's hint when a lifetime was sent.
-pub const MI06_04_LIFETIME: &str = "It may not accept a time limit.";
-/// MI06-04's hint for `sk-` keys.
-pub const MI06_04_SECURITY_KEY: &str =
-    "Keys on a security key need a provider the agent accepts. Check SSH Agent settings.";
+/// The system agent's messages E24-S3a retired (LD-385, LD-390). Their IDs
+/// are never reused.
+pub const RETIRED: [&str; 11] = [
+    "MI06-01", "MI06-02", "MI06-03", "MI06-04", "MI06-19", "MI06-21", "MI06-22", "MI06-26",
+    "MI06-28", "MI06-33", "MI06-34",
+];
 
-/// The card's text for `id`, placeholders unfilled; `None` for an unknown ID.
+/// The card's text for `id`, placeholders unfilled; `None` for an unknown or
+/// retired ID.
 #[must_use]
 pub fn text(id: &str) -> Option<&'static str> {
     MESSAGES.iter().find(|(i, _)| *i == id).map(|(_, t)| *t)
@@ -144,10 +131,6 @@ impl Error {
     #[must_use]
     pub fn id(&self) -> &'static str {
         match self {
-            Self::NoAgent => "MI06-01",
-            Self::Unreachable { .. } => "MI06-02",
-            Self::NotOurSocket { .. } => "MI06-03",
-            Self::AddRefused { .. } => "MI06-04",
             Self::TooLarge => "MI06-08",
             Self::Empty => "MI06-09",
             Self::NotAKey => "MI06-10",
@@ -158,25 +141,20 @@ impl Error {
             Self::WrongPassphrase => "MI06-15",
             Self::TooManyRounds(_) => "MI06-16",
             Self::Lifetime => "MI06-17",
-            Self::RemoveAllRefused => "MI06-21",
             Self::OtherVault(_) => "MI06-05",
             Self::NoAttachment => "MI06-06",
             Self::CannotOpen { .. } => "MI06-07",
             Self::SettingsUnreadable => "MI06-24",
-            Self::CannotAsk => "MI06-33",
+            Self::NeedsBackend => "MI06-38",
         }
     }
 
     /// The message the screen shows, in the card's words, filled from this
-    /// error and `names`. MI06-04 adds the hints that apply.
+    /// error and `names`.
     #[must_use]
     pub fn message(&self, names: &Names<'_>) -> String {
         let (path, what, rounds) = match self {
-            Self::Unreachable { path, .. }
-            | Self::NotOurSocket { path }
-            | Self::CannotOpen { path } => {
-                (path.display().to_string(), String::new(), String::new())
-            }
+            Self::CannotOpen { path } => (path.display().to_string(), String::new(), String::new()),
             Self::Unsupported(what) | Self::OtherVault(what) => {
                 (String::new(), what.clone(), String::new())
             }
@@ -192,23 +170,7 @@ impl Error {
             ("‹vault name›", what.as_str()),
             ("‹n›", rounds.as_str()),
         ];
-        let mut out = fill(text(self.id()).unwrap_or_default(), &values);
-        if let Self::AddRefused {
-            lifetime,
-            security_key,
-        } = self
-        {
-            for (on, hint) in [
-                (*lifetime, MI06_04_LIFETIME),
-                (*security_key, MI06_04_SECURITY_KEY),
-            ] {
-                if on {
-                    out.push(' ');
-                    out.push_str(hint);
-                }
-            }
-        }
-        out
+        fill(text(self.id()).unwrap_or_default(), &values)
     }
 }
 
@@ -243,11 +205,28 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// E24-S3a: every ID once, rising; the retired ones are gone for good.
     #[test]
     fn table_has_every_id_once_in_order() {
-        for (n, (id, text)) in MESSAGES.iter().enumerate() {
-            assert_eq!(*id, format!("MI06-{:02}", n + 1));
+        let ids: Vec<&str> = MESSAGES.iter().map(|(id, _)| *id).collect();
+        for pair in ids.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        for (id, text) in MESSAGES {
+            assert!(id.starts_with("MI06-") && id.len() == 7, "{id}");
             assert!(!text.is_empty());
+        }
+        for id in RETIRED {
+            assert_eq!(text(id), None, "{id} is retired");
+        }
+        // Every number from 1 to the last is in use or retired.
+        let last: usize = ids.last().unwrap()[5..].parse().unwrap();
+        for n in 1..=last {
+            let id = format!("MI06-{n:02}");
+            assert!(
+                text(&id).is_some() != RETIRED.contains(&id.as_str()),
+                "{id}"
+            );
         }
     }
 
@@ -263,21 +242,18 @@ mod tests {
             "This key's passphrase protection uses 1001 rounds; Larsal allows at most 1,000. Protect it again with fewer rounds, for example \"ssh-keygen -p -a 100 -f /tmp/k\"."
         );
         assert_eq!(
-            Error::AddRefused {
-                lifetime: true,
-                security_key: true
-            }
-            .message(&names),
-            "The SSH agent did not take the key of “Server root · web-01”. It may not accept a time limit. Keys on a security key need a provider the agent accepts. Check SSH Agent settings."
-        );
-        assert_eq!(
             Error::Unsupported("3des-cbc".into()).message(&names),
             "id_ed25519 uses 3des-cbc, which Larsal can't read."
         );
-        let path = PathBuf::from("/tmp/a.sock");
+        let path = PathBuf::from("/tmp/a.key");
         assert_eq!(
-            Error::NotOurSocket { path }.message(&names),
-            "Larsal won't use /tmp/a.sock: it is not an SSH agent socket that belongs to you."
+            Error::CannotOpen { path }.message(&names),
+            "Larsal can't open the key file /tmp/a.key."
+        );
+        // INT-06.E24.29's exact words.
+        assert_eq!(
+            Error::NeedsBackend.message(&names),
+            "Key type needs a reviewed signing backend"
         );
     }
 

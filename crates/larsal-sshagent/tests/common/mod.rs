@@ -1,15 +1,16 @@
-//! Shared by the E9-S1 and E9-S2 tests: demo keys made by `ssh-keygen` in
-//! `CARGO_TARGET_TMPDIR`, throwaway `ssh-agent` processes and fake agents
-//! in /tmp. Never the user's own agent: every child process runs with a
-//! cleared environment and, where it needs one, the throwaway's own
-//! SSH_AUTH_SOCK; each throwaway is stopped by its PID; each folder is
-//! removed on drop.
+//! Shared by the key tests and the tests of Larsal's own agent: demo keys
+//! made by `ssh-keygen` in `CARGO_TARGET_TMPDIR`, folders in /tmp and a
+//! decoy agent. Never the user's own agent: every child process runs with a
+//! cleared environment and, where it needs one, Larsal's socket or the
+//! decoy as SSH_AUTH_SOCK; each folder is removed on drop. E24-S3a
+//! (LD-385): Larsal is no agent's client, so the throwaway `ssh-agent` and
+//! the fake agents E9-S1 tested it against are gone.
 #![allow(dead_code, unused_imports)]
 
 use larsal_crypto::base64::{Form, decode, encode};
 use larsal_crypto::secret::SecretString;
 use larsal_sshagent::messages::{Names, text};
-use larsal_sshagent::{Agent, AgentKey, Error, Failure, Identity, Limits, SshKey};
+use larsal_sshagent::{AgentKey, Error, SshKey};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -196,6 +197,18 @@ pub fn keys() -> &'static Keys {
             "-t", "rsa", "-b", "3072", "-N", "", "-C", "rsa@app", "-f", "kr",
         ]);
         new(&[
+            "-t",
+            "rsa",
+            "-b",
+            "2048",
+            "-N",
+            "",
+            "-C",
+            "rsa2048@app",
+            "-f",
+            "kr2",
+        ]);
+        new(&[
             "-t", "rsa", "-b", "2048", "-m", "PEM", "-N", PASS, "-f", "kp",
         ]);
         new(&[
@@ -292,116 +305,6 @@ pub fn k1_unlocked() -> AgentKey {
         .unwrap()
 }
 
-/// Waits until `agent` answers a list request (F-109): `ssh-agent` makes
-/// its socket file at bind(), before listen(), so the file alone is not
-/// enough under load.
-pub fn answers(agent: &Agent) {
-    let t0 = Instant::now();
-    while agent.list().is_err() {
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "agent did not start"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// A throwaway OpenSSH agent in its own /tmp folder, in the foreground
-/// (`-D`), so the PID we hold is the agent's. Stopped by that PID on drop.
-pub struct Throwaway {
-    pub child: Child,
-    pub dir: Dir,
-    pub agent: Agent,
-}
-
-impl Throwaway {
-    pub fn start() -> Self {
-        let dir = Dir::new("a");
-        let sock = dir.join("s");
-        let child = tool("ssh-agent", &dir.0)
-            .args(["-D", "-a"])
-            .arg(&sock)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let agent = Agent::at(&sock);
-        answers(&agent);
-        Self { child, dir, agent }
-    }
-
-    pub fn tool(&self, name: &str) -> Command {
-        let mut cmd = tool(name, &self.dir.0);
-        cmd.env("SSH_AUTH_SOCK", self.agent.path());
-        cmd
-    }
-
-    pub fn blobs(&self) -> Vec<Vec<u8>> {
-        self.agent
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|i| i.blob)
-            .collect()
-    }
-}
-
-impl Drop for Throwaway {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // Then `dir` drops and removes the folder.
-    }
-}
-
-/// A hung agent at `path`: it accepts every connection, reads nothing and
-/// never answers; it counts the connections. Stopped on drop.
-pub struct Silent {
-    count: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    server: Option<thread::JoinHandle<()>>,
-}
-
-pub fn silent(path: &Path) -> Silent {
-    let listener = UnixListener::bind(path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (seen, end) = (Arc::clone(&count), Arc::clone(&stop));
-    let server = thread::spawn(move || {
-        let mut held = Vec::new();
-        while !end.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    held.push(stream);
-                }
-                Err(_) => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-    });
-    Silent {
-        count,
-        stop,
-        server: Some(server),
-    }
-}
-
-impl Silent {
-    pub fn connections(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Silent {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(server) = self.server.take() {
-            let _ = server.join();
-        }
-    }
-}
-
 pub fn read_msg(stream: &mut UnixStream) -> Vec<u8> {
     let mut len = [0; 4];
     stream.read_exact(&mut len).unwrap();
@@ -410,54 +313,121 @@ pub fn read_msg(stream: &mut UnixStream) -> Vec<u8> {
     msg
 }
 
-/// A fake agent: answers each connection with the next scripted reply (raw
-/// bytes, so it can be malformed) and returns the requests it read. It also
-/// checks INT-06.12: after one reply the client closes and sends nothing more.
-pub fn fake(replies: Vec<Vec<u8>>) -> Fake {
-    let dir = Dir::new("f");
-    let path = dir.join("s");
-    let listener = UnixListener::bind(&path).unwrap();
-    let server = thread::spawn(move || {
-        let mut seen = Vec::new();
-        for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            seen.push(read_msg(&mut stream));
-            if reply.is_empty() {
-                continue; // closes without a reply
+/// One request on a new connection to `sock`; the reply body.
+pub fn call(sock: &Path, body: &[u8]) -> Vec<u8> {
+    let mut c = UnixStream::connect(sock).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+    c.write_all(body).unwrap();
+    read_msg(&mut c)
+}
+
+/// The keys of an identities answer (12): (blob, comment), in order.
+pub fn identities(reply: &[u8]) -> Vec<(Vec<u8>, String)> {
+    assert_eq!(reply[0], 12, "an identities answer");
+    let mut rest = &reply[5..];
+    let mut take = || {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let out = rest[4..4 + len].to_vec();
+        rest = &rest[4 + len..];
+        out
+    };
+    let count = u32::from_be_bytes(reply[1..5].try_into().unwrap());
+    let out: Vec<(Vec<u8>, String)> = (0..count)
+        .map(|_| (take(), String::from_utf8(take()).unwrap()))
+        .collect();
+    assert!(rest.is_empty(), "nothing after the last key");
+    out
+}
+
+/// The unrelated key the decoy holds: K2s's public blob.
+pub fn unrelated_blob() -> Vec<u8> {
+    decode(Form::Padded, K2S_PUBLIC.split(' ').nth(1).unwrap()).unwrap()
+}
+
+/// A decoy agent at `path` (E24-S07, E24-S18): it holds one unrelated key,
+/// answers a list with it and every other message with failure, and keeps
+/// the count of connections and the type of every message it read. Larsal
+/// must never reach it. Stopped on drop.
+pub struct Decoy {
+    pub path: PathBuf,
+    connections: Arc<AtomicUsize>,
+    messages: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Decoy {
+    pub fn start(path: &Path) -> Self {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (count, seen, end) = (
+            Arc::clone(&connections),
+            Arc::clone(&messages),
+            Arc::clone(&stop),
+        );
+        let server = thread::spawn(move || {
+            while !end.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                loop {
+                    let mut len = [0; 4];
+                    if stream.read_exact(&mut len).is_err() {
+                        break;
+                    }
+                    let mut msg = vec![0; (u32::from_be_bytes(len) as usize).min(1 << 18)];
+                    if stream.read_exact(&mut msg).is_err() || msg.is_empty() {
+                        break;
+                    }
+                    seen.lock().unwrap().push(msg[0]);
+                    let reply = if msg[0] == 11 {
+                        [
+                            &[12u8, 0, 0, 0, 1][..],
+                            &s(&unrelated_blob()),
+                            &s(b"unrelated@elsewhere"),
+                        ]
+                        .concat()
+                    } else {
+                        vec![5]
+                    };
+                    let framed = [&(reply.len() as u32).to_be_bytes()[..], &reply].concat();
+                    if stream.write_all(&framed).is_err() {
+                        break;
+                    }
+                }
             }
-            let _ = stream.write_all(&reply);
-            let mut more = Vec::new();
-            let _ = stream.read_to_end(&mut more);
-            assert!(more.is_empty(), "a second message on one connection");
+        });
+        Self {
+            path: path.to_path_buf(),
+            connections,
+            messages,
+            stop,
+            server: Some(server),
         }
-        seen
-    });
-    Fake {
-        agent: Agent::at(path),
-        server,
-        _dir: dir,
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    pub fn messages(&self) -> Vec<u8> {
+        self.messages.lock().unwrap().clone()
     }
 }
 
-pub struct Fake {
-    pub agent: Agent,
-    pub server: thread::JoinHandle<Vec<Vec<u8>>>,
-    pub _dir: Dir,
-}
-
-impl Fake {
-    /// The requests the fake read; its folder goes when this returns.
-    pub fn seen(self) -> Vec<Vec<u8>> {
-        self.server.join().unwrap()
+impl Drop for Decoy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
     }
-}
-
-pub const OK: [u8; 5] = [0, 0, 0, 1, 6];
-
-pub fn no_connection(listener: &UnixListener) -> bool {
-    listener.set_nonblocking(true).unwrap();
-    matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock)
 }

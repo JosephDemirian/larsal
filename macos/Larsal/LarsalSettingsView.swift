@@ -358,5 +358,5 @@ enum LarsalSettingsWaits {
     static let touchID = Later.touchID
     static let autoType = "Changing the shortcut comes with Auto-Type (E8)."
     static let opera = "Opera waits for a check of the folder it reads (V-INT01-1)."
-    static let socket = "Choosing a socket and a provider waits for the SSH page's new frames (W-05)."
+    static let approvals = "Program approvals come with E24-S3b."
 }

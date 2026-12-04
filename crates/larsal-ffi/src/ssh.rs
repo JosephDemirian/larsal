@@ -1,28 +1,32 @@
-//! E9-S2 wiring (spec INT-06): the session and the SSH agents. When a vault
-//! unlocks, its keys go to the agents off the caller's thread (INT-06.22);
-//! a lock, close or lock-all runs INT-06.24 at once (AT-H01), its removals
-//! from the system agents on a thread of their own (F-108); Larsal's own
+//! E9-S2 and E24-S3a wiring (spec INT-06, LD-385, LD-387): the session and
+//! Larsal's own SSH agent, the only place Larsal's keys are served from
+//! (INT-06.E24.07). When a vault unlocks, its keys load into Larsal's agent
+//! off the caller's thread (INT-06.22); a lock, close or lock-all drops and
+//! wipes them before it waits for anything else (INT-06.E24.15); Larsal's
 //! agent runs while the feature is on (INT-06.32) and asks through the
-//! window, one question at a time (INT-06.34).
+//! window, one question at a time, before each use of a key that asks
+//! first (INT-06.34).
 //!
-//! Guarantees: while the feature is off no agent is contacted and no socket
-//! is opened (INT-06.21); the vault is held only to plan and to resolve one
-//! passphrase at a time, never while a key is decrypted or sent; Swift gets
-//! a question's words and an error's message only, never a key, a
+//! Guarantees: Larsal never connects to another agent, whatever
+//! `SSH_AUTH_SOCK` names: it adds no key there, forwards nothing there and
+//! removes nothing there (LD-385); while the feature is off no socket is
+//! opened (INT-06.21); the vault is held only to plan and to resolve one
+//! passphrase at a time, never while a key is decrypted or loaded; Swift
+//! gets a question's words and an error's message only, never a key, a
 //! passphrase or the data to sign (AGENTS rule 4).
 
-use crate::session::{self, LarsalError, MAX_TEXT, Session};
+use crate::session::{self, LarsalError, Session};
+use crate::views::Copied;
 use larsal_crypto::secret::SecretString;
 use larsal_model::{Uuid, Vault};
 use larsal_sshagent::messages::{Names, text};
 use larsal_sshagent::{
-    Asker, EntryKey, Keyring, Leaving, Options, OwnAgent, Question, Refused, Settings, Source,
-    key_path, unlock_plan,
+    Asker, EntryKey, Keyring, Options, OwnAgent, Question, Settings, Source, key_path, unlock_plan,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -50,15 +54,18 @@ pub struct SshFailure {
     pub message: String,
 }
 
-/// Larsal's own agent for the settings row of INT-06.36 (MI06-32; the row
-/// waits for the owner's frame, D-INT06-7).
+/// Larsal's own agent for the Settings page's setup (frame `ssh-agent`,
+/// MI06-32, LD-385).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SshAgentInfo {
-    /// The socket path.
+    /// The socket path: where Larsal's agent listens, or will listen once
+    /// the feature is on.
     pub socket: String,
     /// `IdentityAgent "<socket>"` for `~/.ssh/config`.
     pub setup_line: String,
-    /// Why it does not run; `None` is "Ready".
+    /// Larsal's agent listens now.
+    pub running: bool,
+    /// Why it does not run while the feature is on; `None` otherwise.
     pub error: Option<String>,
 }
 
@@ -81,8 +88,9 @@ struct State {
     open: Vec<Open>,
     next: u64,
     failures: Vec<SshFailure>,
-    /// The locks' system-agent removals still running (F-108).
-    removing: Vec<JoinHandle<()>>,
+    /// The adds a lock or the turn-off stopped, for [`Session::ssh_settled`]:
+    /// each ends after the key it decrypts and loads nothing.
+    stopping: Vec<JoinHandle<()>>,
 }
 
 /// The session's SSH agent part.
@@ -181,20 +189,6 @@ impl Asker for Ask {
     }
 }
 
-/// The system-agent half of a lock (F-108), off the window's thread: each
-/// vault's marked keys leave the agents they went to; MI06-19 for the keys
-/// that could not be removed.
-fn remove_marked(keyring: &Keyring, me: &Weak<Session>, leaving: Vec<Leaving>) {
-    let refused: Vec<Refused> = leaving
-        .into_iter()
-        .flat_map(|l| keyring.remove_left(l))
-        .collect();
-    if let (Some(text), Some(session)) = (not_removed(&refused), me.upgrade()) {
-        session.set_banner(text);
-        session::changed();
-    }
-}
-
 /// The vault file's folder: `{DB_DIR}` and relative key paths.
 fn folder(path: &Path) -> &Path {
     path.parent().unwrap_or(path)
@@ -204,20 +198,6 @@ fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
-}
-
-/// MI06-19 for each key Larsal could not take out of the system agent.
-fn not_removed(refused: &[Refused]) -> Option<String> {
-    let lines: Vec<String> = refused
-        .iter()
-        .map(|r| {
-            larsal_sshagent::messages::fill(
-                text("MI06-19").unwrap_or_default(),
-                &[("‹title›", &r.title)],
-            )
-        })
-        .collect();
-    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 /// The key's name and file for a failure's message (INT-06.5): the
@@ -241,8 +221,8 @@ fn key_names(vault: &Vault, dir: &Path, entry: Uuid) -> (String, String) {
     }
 }
 
-/// INT-06.22 on a thread of its own: plans and adds the keys of vault
-/// `vault`; MI06-18 when some were not added.
+/// INT-06.22 on a thread of its own: plans and loads the keys of vault
+/// `vault` into Larsal's agent; MI06-18 when some were not loaded.
 fn add_on_unlock(
     me: &Weak<Session>,
     vault: u64,
@@ -301,12 +281,16 @@ fn add_on_unlock(
 
 impl Session {
     /// The "vault unlocked" step (APP-06.22 step 10): while the feature is
-    /// on, the vault's keys start to go to the agents off this thread.
-    /// Called with the session's state lock held, so a later lock always
-    /// finds this vault.
+    /// on and Larsal's agent runs, the vault's keys start to load into it
+    /// off this thread. While its start failed nothing loads: no key is
+    /// decrypted or held that nothing can serve, and no lifetime runs
+    /// without the agent's timer; once a later start succeeds, keys load
+    /// from each vault's next unlock on, as for a turn-on with vaults open
+    /// (lead ruling (D)). Called with the session's state lock held, so a
+    /// later lock always finds this vault.
     pub(crate) fn ssh_unlocked(&self, vault: u64, name: String) {
         let mut s = self.ssh.state();
-        if !s.on {
+        if !s.on || s.agent.is_none() {
             return;
         }
         s.next = s.next.wrapping_add(1);
@@ -325,57 +309,30 @@ impl Session {
         });
     }
 
-    /// Step 10 of the lock (APP-02.15, INT-06.24): the adds of `vault` stop
-    /// after the current key, Larsal's own agent drops its keys and the
-    /// records go at once; the marked keys leave the system agents on a
-    /// thread of their own (F-108: an agent may take 2 s to answer, and the
-    /// window locks on the main thread), then MI06-19 shows for keys that
-    /// could not be removed. [`Session::ssh_settled`] and quit's
-    /// [`Session::stop_ssh_agent`] wait for that thread. Call it without
-    /// the state lock.
+    /// The lock's first step (APP-02.15, INT-06.24, INT-06.E24.15, LD-387)
+    /// for `vault`, or for every vault with `None`: its adds stop after the
+    /// current key, and Larsal's agent drops and wipes every key of it in
+    /// one step, whatever the key's old remove-on-lock option: an open
+    /// question about one ends as Deny, a request waiting for its turn
+    /// finds nothing, a signature being made is never sent, and a load on
+    /// its way adds nothing. Memory only: it never waits on a client, a
+    /// file or another agent. Lock, close and lock-all call it before they
+    /// wait for the session's state, so a save or any slow work holding the
+    /// state never delays it, and again after, for an unlock that ended in
+    /// between. Call it without the state lock.
     pub(crate) fn ssh_locked(&self, vault: Option<u64>) {
-        let gone: Vec<Open> = {
-            let mut s = self.ssh.state();
-            let (gone, keep) = std::mem::take(&mut s.open)
-                .into_iter()
-                .partition(|o| vault.is_none_or(|v| o.vault == v));
-            s.open = keep;
-            gone
-        };
-        if gone.is_empty() {
-            return;
+        let mut s = self.ssh.state();
+        let (gone, keep): (Vec<Open>, Vec<Open>) = std::mem::take(&mut s.open)
+            .into_iter()
+            .partition(|o| vault.is_none_or(|v| o.vault == v));
+        s.open = keep;
+        for open in &gone {
+            open.stop.store(true, Ordering::SeqCst);
+            self.ssh.keyring.lock(open.session.id);
         }
-        let leaving: Vec<Leaving> = gone
-            .iter()
-            .map(|open| {
-                open.stop.store(true, Ordering::SeqCst);
-                self.ssh.keyring.leave(open.session.id)
-            })
-            .collect();
-        let (keyring, me) = (Arc::clone(&self.ssh.keyring), self.me.clone());
-        let (give, take) = mpsc::channel::<Vec<Leaving>>();
-        let worker = std::thread::Builder::new()
-            .name("ssh-lock".into())
-            .spawn(move || {
-                if let Ok(leaving) = take.recv() {
-                    remove_marked(&keyring, &me, leaving);
-                }
-            });
-        let leaving = match worker {
-            Ok(worker) => {
-                let mut s = self.ssh.state();
-                s.removing.retain(|w| !w.is_finished());
-                s.removing.push(worker);
-                drop(s);
-                match give.send(leaving) {
-                    Ok(()) => return,
-                    Err(mpsc::SendError(leaving)) => leaving,
-                }
-            }
-            Err(_) => leaving,
-        };
-        // No thread: here, as before.
-        remove_marked(&self.ssh.keyring, &self.me, leaving);
+        s.stopping.retain(|w| !w.is_finished());
+        s.stopping
+            .extend(gone.into_iter().filter_map(|open| open.worker));
     }
 
     /// Tests: the agent socket, `known_hosts` and question time Larsal's own
@@ -390,17 +347,17 @@ impl Session {
         });
     }
 
-    /// Tests: waits until the adds of every unlocked vault and the
-    /// removals of every lock have ended.
+    /// Tests: waits until the adds of every unlocked vault and the adds a
+    /// lock or the turn-off stopped have ended.
     #[doc(hidden)]
     pub fn ssh_settled(&self) {
         let workers: Vec<JoinHandle<()>> = {
             let mut s = self.ssh.state();
-            let removing = std::mem::take(&mut s.removing);
+            let stopping = std::mem::take(&mut s.stopping);
             s.open
                 .iter_mut()
                 .filter_map(|o| o.worker.take())
-                .chain(removing)
+                .chain(stopping)
                 .collect()
         };
         for w in workers {
@@ -411,35 +368,12 @@ impl Session {
 
 #[uniffi::export]
 impl Session {
-    /// S-SSH-01 to S-SSH-03 (APP-01, INT-06.38; E5-S9 stores them): the
-    /// feature switch, the socket override and the security key provider
-    /// (empty: `SSH_SK_PROVIDER` from Larsal's environment, else `internal`).
+    /// S-SSH-01 (APP-01, INT-06.38; E5-S9 stores it): the feature switch.
     /// Turning it on starts Larsal's own agent (INT-06.32); turning it off
-    /// removes every key Larsal added, with or without remove-on-lock, stops
-    /// the adds in progress and Larsal's agent (INT-06.26, LD-63). Off by
-    /// default: until then no agent is contacted (INT-06.21).
-    ///
-    /// # Errors
-    /// `TooLong` for a text over the limit.
-    pub fn set_ssh_agent(
-        &self,
-        enabled: bool,
-        socket_override: String,
-        sk_provider: String,
-    ) -> Result<(), LarsalError> {
-        if socket_override.len() > MAX_TEXT || sk_provider.len() > MAX_TEXT {
-            return Err(LarsalError::TooLong);
-        }
-        let provider = Some(sk_provider.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                std::env::var("SSH_SK_PROVIDER")
-                    .ok()
-                    .filter(|p| !p.is_empty())
-            });
-        self.ssh
-            .keyring
-            .set_agent_settings(&socket_override, provider.as_deref());
+    /// stops the adds in progress and Larsal's agent, and every key leaves
+    /// it, wiped (INT-06.26). Off by default: until then no socket is opened
+    /// (INT-06.21). No other agent is contacted, on or off (LD-385).
+    pub fn set_ssh_agent(&self, enabled: bool) {
         let mut s = self.ssh.state();
         let was = std::mem::replace(&mut s.on, enabled);
         if enabled && s.agent.is_none() {
@@ -457,31 +391,27 @@ impl Session {
             }
         }
         if enabled || !was {
-            return Ok(());
+            return;
         }
-        for open in std::mem::take(&mut s.open) {
+        let gone = std::mem::take(&mut s.open);
+        for open in &gone {
             open.stop.store(true, Ordering::SeqCst);
         }
+        s.stopping.retain(|w| !w.is_finished());
+        s.stopping
+            .extend(gone.into_iter().filter_map(|open| open.worker));
         let agent = s.agent.take();
         drop(s);
         if let Some(agent) = agent {
             agent.stop();
         }
-        if let Some(text) = not_removed(&self.ssh.keyring.turn_off()) {
-            self.set_banner(text);
-        }
-        Ok(())
+        self.ssh.keyring.turn_off();
     }
 
-    /// At quit, after [`Session::lock_all`] (INT-06.25, INT-06.32): the
-    /// locks' removals from the system agent end first (F-108); Larsal's own
-    /// agent stops and its socket goes; keys without remove-on-lock stay in
-    /// the system agent.
+    /// At quit, after [`Session::lock_all`] dropped every key (INT-06.25,
+    /// INT-06.32): Larsal's own agent stops and its socket goes. No other
+    /// agent is touched (LD-385).
     pub fn stop_ssh_agent(&self) {
-        let removing = std::mem::take(&mut self.ssh.state().removing);
-        for w in removing {
-            let _ = w.join();
-        }
         let agent = self.ssh.state().agent.take();
         if let Some(agent) = agent {
             agent.stop();
@@ -518,13 +448,12 @@ impl Session {
         std::mem::take(&mut self.ssh.state().failures)
     }
 
-    /// Larsal's own agent while the feature is on (INT-06.36).
+    /// Larsal's own agent for the Settings page's setup (frame `ssh-agent`,
+    /// MI06-32): its socket and the line that points a host at it, whether
+    /// it runs, and why not while the feature is on.
     #[must_use]
-    pub fn ssh_agent_info(&self) -> Option<SshAgentInfo> {
+    pub fn ssh_agent_info(&self) -> SshAgentInfo {
         let s = self.ssh.state();
-        if !s.on {
-            return None;
-        }
         let socket = s.agent.as_ref().map_or_else(
             || {
                 s.options
@@ -534,11 +463,22 @@ impl Session {
             },
             |a| a.socket().to_path_buf(),
         );
-        Some(SshAgentInfo {
+        SshAgentInfo {
             socket: socket.display().to_string(),
             setup_line: larsal_sshagent::setup_line(&socket),
-            error: s.agent_error.clone(),
-        })
+            running: s.agent.is_some(),
+            error: s.agent_error.clone().filter(|_| s.on),
+        }
+    }
+
+    /// Copy Setup Line (frame `ssh-agent`, MI06-32): the line that points a
+    /// host at Larsal's agent, copied under Copy's APP-03 rules. Public.
+    ///
+    /// # Errors
+    /// `NotAvailable` when the clipboard could not be written.
+    pub fn copy_ssh_setup_line(&self) -> Result<Copied, LarsalError> {
+        let line = self.ssh_agent_info().setup_line;
+        self.copy_value("Setup line".to_owned(), &line)
     }
 }
 

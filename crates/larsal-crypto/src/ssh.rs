@@ -226,25 +226,70 @@ impl AgentKey {
     }
 }
 
+/// The sign request's flag for an `rsa-sha2-256` signature (RFC 8332 section
+/// 3.2; draft-ietf-sshm-ssh-agent `SSH_AGENT_RSA_SHA2_256`).
+pub const RSA_SHA2_256: u32 = 2;
+/// The sign request's flag for an `rsa-sha2-512` signature
+/// (`SSH_AGENT_RSA_SHA2_512`).
+pub const RSA_SHA2_512: u32 = 4;
+
 impl AgentKey {
-    /// Signs `data` for Larsal's own SSH agent (E9-S2, INT-06.33) and returns
-    /// the SSH signature: `string` algorithm name, `string` signature blob.
-    /// Ed25519 signs `data` itself (RFC 8709); ECDSA P-256 signs its SHA-256
-    /// with a deterministic nonce (RFC 6979; blob `mpint r`, `mpint s`, RFC
-    /// 5656). Any other key type is [`Error::Unsupported`]; private fields
-    /// that do not parse, or whose public half does not match, are
-    /// [`Error::KeyLength`]. The signing key lives in the signing crates'
-    /// self-wiping types; the stack is overwritten afterwards.
-    pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        scrubbed(|| sign_fields(self.fields.expose(), data))
+    /// Signs `data` for Larsal's own SSH agent (E9-S2, E24-S3a; INT-06.33,
+    /// INT-06.E24.17) and returns the SSH signature: `string` algorithm name,
+    /// `string` signature blob. `flags` are the sign request's flags.
+    ///
+    /// - Ed25519 signs `data` itself (RFC 8709).
+    /// - ECDSA signs with a deterministic nonce (RFC 6979; blob `mpint r`,
+    ///   `mpint s`, RFC 5656): P-256 over SHA-256, P-384 over SHA-384, P-521
+    ///   over SHA-512.
+    /// - RSA signs RSASSA-PKCS1-v1_5 (RFC 8332): exactly [`RSA_SHA2_256`]
+    ///   gives `rsa-sha2-256`, exactly [`RSA_SHA2_512`] gives `rsa-sha2-512`;
+    ///   no flag, both flags or any other flag is [`Error::Unsupported`], so
+    ///   SHA-1 (`ssh-rsa` signatures) never runs. Every RSA signature goes
+    ///   through the rsa crate's blinded private operation with a generator
+    ///   over the OS source (RUSTSEC-2023-0071, lead ruling (4) of E24-S3a);
+    ///   a failed draw is [`Error::RandomSource`] and the result is dropped.
+    /// - Every other key type, and any flag for a key that is not RSA, is
+    ///   [`Error::Unsupported`]; private fields that do not parse, or whose
+    ///   public half does not match, are [`Error::KeyLength`].
+    ///
+    /// The signing key lives in the signing crates' self-wiping types, made
+    /// and dropped on a short-lived worker thread whose stack is overwritten
+    /// before it ends: no key value is moved on the caller's stack.
+    pub fn sign(&self, data: &[u8], flags: u32) -> Result<Vec<u8>, Error> {
+        self.sign_with(data, flags, crate::random::os_unfailing())
+    }
+
+    /// [`AgentKey::sign`] with `rng` as RSA's blinding source (tests count
+    /// and break it).
+    fn sign_with<R>(
+        &self,
+        data: &[u8],
+        flags: u32,
+        mut rng: crate::random::Unfailing<R>,
+    ) -> Result<Vec<u8>, Error>
+    where
+        R: crate::random::TrySource + Send,
+    {
+        let fields = self.fields.expose();
+        crate::secret::scrubbed_thread(Error::Unsupported, move || {
+            let signed = sign_fields(fields, data, flags, &mut rng);
+            if rng.failed() {
+                return Err(Error::RandomSource);
+            }
+            signed
+        })?
     }
 }
 
-/// True when Larsal's own agent can sign with keys of this type (INT-06.33):
-/// `ssh-ed25519` and `ecdsa-sha2-nistp256`. Others get MI06-33.
+/// True when Larsal's own agent signs with keys of this type (INT-06.33,
+/// INT-06.E24.17): `ssh-ed25519`, `ecdsa-sha2-nistp256`,
+/// `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa`. Keys on a
+/// security key (`sk-…`) are not signed until a reviewed backend exists
+/// (E24-S3d).
 #[must_use]
 pub fn can_sign(algorithm: &str) -> bool {
-    algorithm == ED25519 || algorithm == NISTP256
+    [ED25519, NISTP256, NISTP384, NISTP521, RSA].contains(&algorithm)
 }
 
 /// Checks an SSH signature (`string` algorithm, `string` blob) over `data`
@@ -287,7 +332,10 @@ pub fn verify(public_blob: &[u8], data: &[u8], signature: &[u8]) -> Option<bool>
         let Some(mut blob) = blob else {
             return Some(false);
         };
-        let (Some(r), Some(s)) = (mpint32(take(&mut blob)), mpint32(take(&mut blob))) else {
+        let (Some(r), Some(s)) = (
+            mpint_fixed::<32>(take(&mut blob)),
+            mpint_fixed::<32>(take(&mut blob)),
+        ) else {
             return Some(false);
         };
         let ok = blob.is_empty()
@@ -301,14 +349,66 @@ pub fn verify(public_blob: &[u8], data: &[u8], signature: &[u8]) -> Option<bool>
 
 const ED25519: &str = "ssh-ed25519";
 const NISTP256: &str = "ecdsa-sha2-nistp256";
+const NISTP384: &str = "ecdsa-sha2-nistp384";
+const NISTP521: &str = "ecdsa-sha2-nistp521";
+const RSA: &str = "ssh-rsa";
 
 /// Signs with the agent form of a key: `string` type, then the private
-/// fields of INT-06.15's table. Every copy of secret bytes is wiped.
-fn sign_fields(fields: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+/// fields of INT-06.15's table. Every copy of secret bytes is wiped. The
+/// ECDSA scalar is read as any `mpint` of at most the curve's size, minimal
+/// or not: ssh-key writes it at the full size, with a leading zero byte
+/// whenever its top byte is zero (LD-209 row carried to E24-S7); nothing
+/// here depends on either form.
+fn sign_fields<R: crate::random::TrySource>(
+    fields: &[u8],
+    data: &[u8],
+    flags: u32,
+    rng: &mut crate::random::Unfailing<R>,
+) -> Result<Vec<u8>, Error> {
     use p256::ecdsa::signature::Signer as _;
     let mut rest = fields;
     let kind = take(&mut rest).ok_or(Error::KeyLength)?;
     let mut out = Vec::new();
+    if kind == RSA.as_bytes() {
+        return sign_rsa(rest, data, flags, rng);
+    }
+    // RFC 8332's flags name RSA hashes only; any flag on another key fails.
+    if flags != 0 {
+        return Err(Error::Unsupported);
+    }
+    macro_rules! ecdsa {
+        ($curve:ident, $name:expr, $id:literal, $size:literal) => {{
+            if take(&mut rest) != Some($id.as_slice()) {
+                return Err(Error::KeyLength);
+            }
+            let public = take(&mut rest).ok_or(Error::KeyLength)?;
+            let scalar =
+                Zeroizing::new(mpint_fixed::<$size>(take(&mut rest)).ok_or(Error::KeyLength)?);
+            let key = $curve::ecdsa::SigningKey::from_bytes(&(*scalar).into())
+                .map_err(|_| Error::KeyLength)?;
+            if $curve::ecdsa::VerifyingKey::from_sec1_bytes(public)
+                .ok()
+                .as_ref()
+                != Some(key.verifying_key())
+            {
+                return Err(Error::KeyLength);
+            }
+            let sig: $curve::ecdsa::Signature = key.sign(data);
+            let (r, s) = sig.split_bytes();
+            let mut blob = Vec::new();
+            put_mpint(&mut blob, &r);
+            put_mpint(&mut blob, &s);
+            put(&mut out, $name.as_bytes());
+            put(&mut out, &blob);
+            return Ok(out);
+        }};
+    }
+    if kind == NISTP384.as_bytes() {
+        ecdsa!(p384, NISTP384, b"nistp384", 48);
+    }
+    if kind == NISTP521.as_bytes() {
+        ecdsa!(p521, NISTP521, b"nistp521", 66);
+    }
     if kind == ED25519.as_bytes() {
         let public = take(&mut rest).ok_or(Error::KeyLength)?;
         let pair = take(&mut rest).ok_or(Error::KeyLength)?;
@@ -326,30 +426,60 @@ fn sign_fields(fields: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
         return Ok(out);
     }
     if kind == NISTP256.as_bytes() {
-        if take(&mut rest) != Some(b"nistp256".as_slice()) {
-            return Err(Error::KeyLength);
-        }
-        let public = take(&mut rest).ok_or(Error::KeyLength)?;
-        let scalar = Zeroizing::new(mpint32(take(&mut rest)).ok_or(Error::KeyLength)?);
-        let key =
-            p256::ecdsa::SigningKey::from_bytes(&(*scalar).into()).map_err(|_| Error::KeyLength)?;
-        if p256::ecdsa::VerifyingKey::from_sec1_bytes(public)
-            .ok()
-            .as_ref()
-            != Some(key.verifying_key())
-        {
-            return Err(Error::KeyLength);
-        }
-        let sig: p256::ecdsa::Signature = key.sign(data);
-        let (r, s) = sig.split_bytes();
-        let mut blob = Vec::new();
-        put_mpint(&mut blob, &r);
-        put_mpint(&mut blob, &s);
-        put(&mut out, NISTP256.as_bytes());
-        put(&mut out, &blob);
-        return Ok(out);
+        ecdsa!(p256, NISTP256, b"nistp256", 32);
     }
     Err(Error::Unsupported)
+}
+
+/// RSA (RFC 8332): the flag picks the hash before any private work; then
+/// `mpint n, e, d, iqmp, p, q` become the rsa crate's checked key, which
+/// signs RSASSA-PKCS1-v1_5 through its blinded private operation with `rng`
+/// (`try_sign_with_rng`, never the unblinded `try_sign`). The blob is the
+/// signature at exactly the modulus length.
+fn sign_rsa<R: crate::random::TrySource>(
+    mut rest: &[u8],
+    data: &[u8],
+    flags: u32,
+    rng: &mut crate::random::Unfailing<R>,
+) -> Result<Vec<u8>, Error> {
+    use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
+    use rsa::traits::PublicKeyParts as _;
+    use ssh_key::encoding::Decode as _;
+    let name = match flags {
+        RSA_SHA2_256 => "rsa-sha2-256",
+        RSA_SHA2_512 => "rsa-sha2-512",
+        _ => return Err(Error::Unsupported),
+    };
+    let pair = ssh_key::private::RsaKeypair::decode(&mut rest).map_err(|_| Error::KeyLength)?;
+    let private = rsa::RsaPrivateKey::try_from(&pair).map_err(|_| Error::KeyLength)?;
+    drop(pair);
+    let size = private.size();
+    let signed = if flags == RSA_SHA2_256 {
+        rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private)
+            .try_sign_with_rng(rng, data)
+            .map(|s| s.to_bytes())
+    } else {
+        rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha512>::new(private)
+            .try_sign_with_rng(rng, data)
+            .map(|s| s.to_bytes())
+    }
+    .map_err(|_| Error::KeyLength)?;
+    // RFC 8332 section 3: S has the modulus's length in octets.
+    let lead = signed.len().saturating_sub(size);
+    let value = signed.get(lead..).unwrap_or_default();
+    if signed
+        .get(..lead)
+        .is_some_and(|z| z.iter().any(|b| *b != 0))
+        || value.len() > size
+    {
+        return Err(Error::KeyLength);
+    }
+    let mut blob = vec![0u8; size.saturating_sub(value.len())];
+    blob.extend_from_slice(value);
+    let mut out = Vec::new();
+    put(&mut out, name.as_bytes());
+    put(&mut out, &blob);
+    Ok(out)
 }
 
 /// Takes one SSH `string` from the front of `rest`.
@@ -366,22 +496,23 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// A non-negative `mpint` (RFC 4251) of at most 32 value bytes, left-padded
-/// to 32. Negative values and longer ones are `None`.
-fn mpint32(bytes: Option<&[u8]>) -> Option<[u8; 32]> {
+/// A non-negative `mpint` (RFC 4251) of at most `N` value bytes after its
+/// leading zero bytes, left-padded to `N`. Negative values and longer ones
+/// are `None`.
+fn mpint_fixed<const N: usize>(bytes: Option<&[u8]>) -> Option<[u8; N]> {
     let bytes = bytes?;
     if bytes.first().is_some_and(|b| b & 0x80 != 0) {
         return None;
     }
     let value = bytes.get(bytes.iter().take_while(|b| **b == 0).count()..)?;
-    let mut out = [0u8; 32];
-    out.get_mut(32usize.checked_sub(value.len())?..)?
+    let mut out = [0u8; N];
+    out.get_mut(N.checked_sub(value.len())?..)?
         .copy_from_slice(value);
     Some(out)
 }
 
-/// Appends a non-negative number of 32 big-endian bytes as an SSH `mpint`:
-/// no leading zero bytes, one zero byte when the top bit is set.
+/// Appends a non-negative big-endian number as an SSH `mpint`: no leading
+/// zero bytes, one zero byte when the top bit is set.
 fn put_mpint(out: &mut Vec<u8>, value: &[u8]) {
     let trimmed = value
         .get(value.iter().take_while(|b| **b == 0).count()..)
@@ -746,7 +877,7 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         put(&mut fields, b"ssh-ed25519");
         put(&mut fields, &public);
         put(&mut fields, &[seed, public.clone()].concat());
-        let sig = agent_key(fields, ED25519).sign(b"").unwrap();
+        let sig = agent_key(fields, ED25519).sign(b"", 0).unwrap();
         let mut want = Vec::new();
         put(&mut want, b"ssh-ed25519");
         put(
@@ -787,7 +918,7 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         put(&mut fields, b"nistp256");
         put(&mut fields, &point);
         put(&mut fields, &[vec![0], x].concat()); // mpint: top bit set
-        let sig = agent_key(fields, NISTP256).sign(b"sample").unwrap();
+        let sig = agent_key(fields, NISTP256).sign(b"sample", 0).unwrap();
         let r = hex("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716");
         let s = hex("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8");
         let mut inner = Vec::new();
@@ -811,25 +942,312 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         let k1 = key
             .agent_key(&SecretString::new(String::new()), 1000)
             .unwrap();
-        let sig = k1.sign(b"demo").unwrap();
+        let sig = k1.sign(b"demo", 0).unwrap();
         assert_eq!(verify(key.public_blob(), b"demo", &sig), Some(true));
-        assert!(can_sign("ssh-ed25519") && can_sign("ecdsa-sha2-nistp256"));
-        assert!(!can_sign("ssh-rsa") && !can_sign("ecdsa-sha2-nistp384"));
+        // E24-S3a (INT-06.E24.17): every E9 type but the security-key ones.
+        for kind in [ED25519, NISTP256, NISTP384, NISTP521, RSA] {
+            assert!(can_sign(kind), "{kind}");
+        }
+        for kind in [
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            "ssh-dss",
+            "",
+        ] {
+            assert!(!can_sign(kind), "{kind}");
+        }
         let mut rsa = Vec::new();
         put(&mut rsa, b"ssh-rsa");
         assert_eq!(
-            agent_key(rsa.clone(), "ssh-rsa").sign(b""),
+            agent_key(rsa.clone(), "ssh-rsa").sign(b"", RSA_SHA2_256),
+            Err(Error::KeyLength)
+        );
+        let mut dss = Vec::new();
+        put(&mut dss, b"ssh-dss");
+        assert_eq!(
+            agent_key(dss, "ssh-dss").sign(b"", 0),
             Err(Error::Unsupported)
         );
         assert_eq!(verify(&rsa, b"", &sig), None);
         // A public half that does not match the seed.
         let mut f = k1.fields().expose().to_vec();
         f[20] ^= 1;
-        assert_eq!(agent_key(f, ED25519).sign(b""), Err(Error::KeyLength));
+        assert_eq!(agent_key(f, ED25519).sign(b"", 0), Err(Error::KeyLength));
         assert_eq!(
-            agent_key(vec![0, 0], ED25519).sign(b""),
+            agent_key(vec![0, 0], ED25519).sign(b"", 0),
             Err(Error::KeyLength)
         );
+    }
+
+    /// The agent form of an ECDSA key made from the scalar `x`, with its
+    /// public point; `pad` puts that many zero bytes before the scalar's
+    /// `mpint` (a non-minimal form).
+    fn ecdsa_fields(name: &str, curve: &[u8], point: &[u8], x: &[u8], pad: usize) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put(&mut fields, name.as_bytes());
+        put(&mut fields, curve);
+        put(&mut fields, point);
+        put(&mut fields, &[vec![0; pad], x.to_vec()].concat());
+        fields
+    }
+
+    /// The `mpint r`, `mpint s` blob of an ECDSA signature, back as fixed
+    /// bytes.
+    fn ecdsa_rs<const N: usize>(sig: &[u8], name: &str) -> ([u8; N], [u8; N]) {
+        let mut rest = sig;
+        assert_eq!(take(&mut rest).unwrap(), name.as_bytes());
+        let mut blob = take(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        let r = mpint_fixed::<N>(take(&mut blob)).unwrap();
+        let s = mpint_fixed::<N>(take(&mut blob)).unwrap();
+        assert!(blob.is_empty());
+        (r, s)
+    }
+
+    /// E24-S17 (INT-06.E24.17): RFC 6979 appendix A.2.6, P-384 with SHA-384,
+    /// message "sample", through the agent form, also with a scalar written
+    /// with extra leading zero bytes; RFC 5656's `ecdsa-sha2-nistp384`.
+    #[test]
+    fn e24_s17_p384_signs_rfc6979_a_2_6_sample_with_sha384() {
+        let x = hex(
+            "6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5",
+        );
+        let x48: [u8; 48] = x.clone().try_into().unwrap();
+        let point = p384::ecdsa::SigningKey::from_bytes(&x48.into())
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(false);
+        let want_r = hex(
+            "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46",
+        );
+        let want_s = hex(
+            "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8",
+        );
+        for pad in [0, 1, 3] {
+            let fields = ecdsa_fields(NISTP384, b"nistp384", point.as_bytes(), &x, pad);
+            let sig = agent_key(fields, NISTP384).sign(b"sample", 0).unwrap();
+            let (r, s) = ecdsa_rs::<48>(&sig, NISTP384);
+            assert_eq!((r.to_vec(), s.to_vec()), (want_r.clone(), want_s.clone()));
+        }
+        // A scalar longer than the curve's size, or a public point of
+        // another key, is refused.
+        let long = ecdsa_fields(
+            NISTP384,
+            b"nistp384",
+            point.as_bytes(),
+            &[&[1u8][..], &x].concat(),
+            0,
+        );
+        assert_eq!(
+            agent_key(long, NISTP384).sign(b"", 0),
+            Err(Error::KeyLength)
+        );
+        let mut other = point.as_bytes().to_vec();
+        other[5] ^= 1;
+        let wrong = ecdsa_fields(NISTP384, b"nistp384", &other, &x, 0);
+        assert_eq!(
+            agent_key(wrong, NISTP384).sign(b"", 0),
+            Err(Error::KeyLength)
+        );
+    }
+
+    /// E24-S17: RFC 6979 appendix A.2.7, P-521 with SHA-512, message
+    /// "sample". The 66-byte scalar's first byte is zero and its second has
+    /// the top bit set, so that is the minimal `mpint`; with one more zero
+    /// byte it is a non-minimal one, also read.
+    #[test]
+    fn e24_s17_p521_signs_rfc6979_a_2_7_sample_with_sha512() {
+        let x = hex(
+            "00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538",
+        );
+        let x66: [u8; 66] = x.clone().try_into().unwrap();
+        let point = p521::ecdsa::SigningKey::from_bytes(&x66.into())
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(false);
+        let want_r = hex(
+            "00C328FAFCBD79DD77850370C46325D987CB525569FB63C5D3BC53950E6D4C5F174E25A1EE9017B5D450606ADD152B534931D7D4E8455CC91F9B15BF05EC36E377FA",
+        );
+        let want_s = hex(
+            "00617CCE7CF5064806C467F678D3B4080D6F1CC50AF26CA209417308281B68AF282623EAA63E5B5C0723D8B8C37FF0777B1A20F8CCB1DCCC43997F1EE0E44DA4A67A",
+        );
+        for pad in [0, 1] {
+            let fields = ecdsa_fields(NISTP521, b"nistp521", point.as_bytes(), &x, pad);
+            let sig = agent_key(fields, NISTP521).sign(b"sample", 0).unwrap();
+            let (r, s) = ecdsa_rs::<66>(&sig, NISTP521);
+            assert_eq!((r.to_vec(), s.to_vec()), (want_r.clone(), want_s.clone()));
+        }
+    }
+
+    /// The agent form of a key New SSH Key makes (E24-S2), as Larsal's
+    /// agent holds it.
+    fn made(kind: NewKeyKind) -> (NewSshKey, AgentKey) {
+        let key = new_key(kind, "demo@larsal").unwrap();
+        let agent = OpenSshKey::parse(key.private().expose())
+            .unwrap()
+            .agent_key(&SecretString::new(String::new()), 1)
+            .unwrap();
+        (key, agent)
+    }
+
+    /// The rsa crate's public key of an `ssh-rsa` public blob (`string`
+    /// type, `mpint e`, `mpint n`), for the checks below only.
+    fn rsa_public(blob: &[u8]) -> rsa::RsaPublicKey {
+        let mut rest = blob;
+        assert_eq!(take(&mut rest).unwrap(), b"ssh-rsa");
+        let e = take(&mut rest).unwrap();
+        let n = take(&mut rest).unwrap();
+        // The mpint's sign byte goes: the rsa crate sizes the number by its bytes.
+        let n = &n[n.iter().take_while(|b| **b == 0).count()..];
+        let e = &e[e.iter().take_while(|b| **b == 0).count()..];
+        rsa::RsaPublicKey::new(
+            rsa::BoxedUint::from_be_slice_vartime(n),
+            rsa::BoxedUint::from_be_slice_vartime(e),
+        )
+        .unwrap()
+    }
+
+    /// E24-S17 (INT-06.E24.17, RFC 8332): flag 2 signs `rsa-sha2-256`, flag
+    /// 4 `rsa-sha2-512`, each a PKCS#1 v1.5 signature of the modulus's
+    /// length that checks with the public key and that hash only.
+    #[test]
+    fn e24_s17_rsa_signs_rsa_sha2_256_for_flag_2_and_rsa_sha2_512_for_flag_4() {
+        use rsa::signature::Verifier as _;
+        for kind in [NewKeyKind::Rsa3072, NewKeyKind::Rsa4096] {
+            let (key, agent) = made(kind);
+            let public = rsa_public(key.public_blob());
+            let size = if kind == NewKeyKind::Rsa3072 {
+                384
+            } else {
+                512
+            };
+            for (flags, name) in [
+                (RSA_SHA2_256, "rsa-sha2-256"),
+                (RSA_SHA2_512, "rsa-sha2-512"),
+            ] {
+                let sig = agent.sign(b"E24-S17 demo data", flags).unwrap();
+                let mut rest = sig.as_slice();
+                assert_eq!(take(&mut rest).unwrap(), name.as_bytes(), "{kind:?}");
+                let s = take(&mut rest).unwrap();
+                assert!(rest.is_empty());
+                assert_eq!(s.len(), size, "{kind:?} {name}: S has the modulus's length");
+                let s = rsa::pkcs1v15::Signature::try_from(s).unwrap();
+                let v256 = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(public.clone());
+                let v512 = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha512>::new(public.clone());
+                let (ok256, ok512) = (
+                    v256.verify(b"E24-S17 demo data", &s).is_ok(),
+                    v512.verify(b"E24-S17 demo data", &s).is_ok(),
+                );
+                assert_eq!(
+                    (ok256, ok512),
+                    (flags == RSA_SHA2_256, flags == RSA_SHA2_512)
+                );
+                assert!(v256.verify(b"other data", &s).is_err());
+            }
+        }
+    }
+
+    /// E24-S17 (INT-06.E24.17, AT-KEY-12): no flag, both flags and unknown
+    /// flags fail for RSA, so no `ssh-rsa` (SHA-1) signature is ever made;
+    /// any flag fails for a key that is not RSA.
+    #[test]
+    fn e24_s17_rsa_without_one_sha2_flag_fails_and_sha1_never_runs() {
+        let (_, rsa) = made(NewKeyKind::Rsa3072);
+        for flags in [0, 1, 2 | 4, 8, 2 | 8, 4 | 1, u32::MAX] {
+            assert_eq!(
+                rsa.sign(b"demo", flags),
+                Err(Error::Unsupported),
+                "flags {flags}"
+            );
+        }
+        for kind in [
+            NewKeyKind::Ed25519,
+            NewKeyKind::EcdsaP256,
+            NewKeyKind::EcdsaP384,
+            NewKeyKind::EcdsaP521,
+        ] {
+            let (_, agent) = made(kind);
+            assert!(agent.sign(b"demo", 0).is_ok(), "{kind:?}");
+            for flags in [RSA_SHA2_256, RSA_SHA2_512, 1] {
+                assert_eq!(
+                    agent.sign(b"demo", flags),
+                    Err(Error::Unsupported),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+
+    /// E24-S17, lead ruling (4) of E24-S3a (RUSTSEC-2023-0071): every RSA
+    /// signature draws from the random source it is given (the blinding
+    /// factor of the rsa crate's blinded private operation); a source that
+    /// fails gives no signature. Ed25519 and ECDSA nonces are deterministic
+    /// (RFC 8032, RFC 6979) and draw nothing.
+    #[test]
+    fn e24_s17_each_rsa_signature_draws_from_the_random_source() {
+        let (_, rsa) = made(NewKeyKind::Rsa3072);
+        let (_, draws) = fails_after(usize::MAX);
+        for flags in [RSA_SHA2_256, RSA_SHA2_512, RSA_SHA2_256] {
+            let source = FailsAfter(usize::MAX, std::sync::Arc::clone(&draws));
+            let before = draws.load(std::sync::atomic::Ordering::SeqCst);
+            rsa.sign_with(b"demo", flags, Unfailing::new(source))
+                .unwrap();
+            let after = draws.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                after > before,
+                "flags {flags}: the signature drew from the source"
+            );
+        }
+        let (down, tried) = fails_after(0);
+        assert_eq!(
+            rsa.sign_with(b"demo", RSA_SHA2_256, Unfailing::new(down)),
+            Err(Error::RandomSource)
+        );
+        assert!(tried.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        for kind in [NewKeyKind::Ed25519, NewKeyKind::EcdsaP384] {
+            let (_, agent) = made(kind);
+            let (down, tried) = fails_after(0);
+            assert!(agent.sign_with(b"demo", 0, Unfailing::new(down)).is_ok());
+            assert_eq!(
+                tried.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// E24-S17: a key of every type New SSH Key makes signs through the
+    /// agent form, and the signature checks with its public key: Ed25519
+    /// and P-256 through [`verify`], P-384 and P-521 through their crates'
+    /// verifiers, RSA in the test above.
+    #[test]
+    fn e24_s17_every_new_key_type_signs_through_the_agent_form() {
+        use p256::ecdsa::signature::Verifier as _;
+        for kind in [NewKeyKind::Ed25519, NewKeyKind::EcdsaP256] {
+            let (key, agent) = made(kind);
+            let sig = agent.sign(b"E24-S17", 0).unwrap();
+            assert_eq!(verify(key.public_blob(), b"E24-S17", &sig), Some(true));
+        }
+        for _ in 0..8 {
+            let (key, agent) = made(NewKeyKind::EcdsaP384);
+            let sig = agent.sign(b"E24-S17", 0).unwrap();
+            let (r, s) = ecdsa_rs::<48>(&sig, NISTP384);
+            let mut blob = key.public_blob();
+            take(&mut blob).unwrap();
+            take(&mut blob).unwrap();
+            let k = p384::ecdsa::VerifyingKey::from_sec1_bytes(take(&mut blob).unwrap()).unwrap();
+            let s = p384::ecdsa::Signature::from_scalars(r, s).unwrap();
+            assert!(k.verify(b"E24-S17", &s).is_ok());
+            let (key, agent) = made(NewKeyKind::EcdsaP521);
+            let sig = agent.sign(b"E24-S17", 0).unwrap();
+            let (r, s) = ecdsa_rs::<66>(&sig, NISTP521);
+            let mut blob = key.public_blob();
+            take(&mut blob).unwrap();
+            take(&mut blob).unwrap();
+            let k = p521::ecdsa::VerifyingKey::from_sec1_bytes(take(&mut blob).unwrap()).unwrap();
+            let s = p521::ecdsa::Signature::from_scalars(r, s).unwrap();
+            assert!(k.verify(b"E24-S17", &s).is_ok());
+        }
     }
 
     proptest::proptest! {
@@ -991,7 +1409,7 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
                 .unwrap()
                 .agent_key(&SecretString::new(String::new()), 1)
                 .unwrap();
-            let sig = agent.sign(b"E24-S02 demo data").unwrap();
+            let sig = agent.sign(b"E24-S02 demo data", 0).unwrap();
             assert_eq!(
                 verify(key.public_blob(), b"E24-S02 demo data", &sig),
                 Some(true)

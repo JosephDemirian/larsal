@@ -17,7 +17,7 @@ struct BrowserSetupTests {
         let browsers = Browsers.inFolder(settings: session.settings(), folder: folder)
         return LarsalSettingsModel(
             session: session, loginItem: FakeLoginItem(), loginEditable: true, accessibility: { true },
-            sshProbe: { _ in frameSshStatus }, browsers: browsers)
+            browsers: browsers)
     }
 
     @Test("T27 INT-01.15: an unsigned build shows the Safari switch disabled with MI01-04")

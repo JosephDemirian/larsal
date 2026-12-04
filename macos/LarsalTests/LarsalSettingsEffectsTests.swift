@@ -146,4 +146,39 @@ struct LarsalSettingsEffectsTests {
         Appearance.apply(session.settings(), environment: [:])
         #expect(app.appearance?.name == .darkAqua)
     }
+
+    /// The guarded lane lets tests bind sockets only in its temp folders, so
+    /// a started agent is proven by the Rust suites (larsal-ffi `ssh`); here
+    /// OK reaches Rust's agent and the page shows what it says.
+    @Test("E24-S3a MI06-32 LD-385: the SSH page reads Larsal's own socket and setup line; OK applies S-SSH-01")
+    func sshSetup() async throws {
+        let session = Session()
+        let model = settingsModel(session)
+        let info = model.sshInfo
+        #expect(info.socket.hasSuffix("/Library/Application Support/Larsal/agent.sock"), "\(info.socket)")
+        #expect(info.setupLine == "IdentityAgent \"\(info.socket)\"")
+        #expect(!info.running && info.error == nil, "INT-06.21: off by default, no socket")
+        // Copy Setup Line: Rust's copy, to the session's private pasteboard.
+        model.copySetupLine()
+        #expect(model.sshCopied && model.error == nil)
+        PasteboardProof.expectOnlyPrivate(session)
+        // INT-06.32: Larsal's agent never removes a plain file in the
+        // socket's place; it does not start, and the page says so.
+        let files = FileManager.default
+        try files.createDirectory(
+            atPath: (info.socket as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        #expect(files.createFile(atPath: info.socket, contents: Data()))
+        defer { try? files.removeItem(atPath: info.socket) }
+        model.go(.ssh)
+        let screen = SettingsScreen(model)
+        model.setFlag("ssh.enabled", true)
+        #expect(!model.sshCopied, "the note goes with a change")
+        #expect(model.ok() && !model.sshInfo.running && model.sshInfo.error != nil)
+        await screen.settle()
+        #expect(screen.node("Not running") != nil && files.fileExists(atPath: info.socket))
+        model.setFlag("ssh.enabled", false)
+        #expect(model.ok() && model.sshInfo.error == nil)
+        await screen.settle()
+        #expect(screen.node("Not running") == nil)
+    }
 }

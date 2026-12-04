@@ -21,7 +21,6 @@ use crate::SettingsFiles;
 use crate::generator::{GeneratorOptions, WordCase};
 use crate::session::Session;
 use larsal_model::json::{self, Map, Value};
-use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
@@ -225,10 +224,10 @@ const DEFS: &[Def] = &[
     d("S-DEBUG-01", "browser.debug_extension_id", P, Text("")),
     // Shortcuts: only values that differ from the default (APP-01.29).
     d("S-KEYS-01", "shortcuts.custom", P, Pairs),
-    // SSH Agent.
+    // SSH Agent. S-SSH-02 and S-SSH-03 (the system agent's socket and the
+    // security key provider sent to it) are retired with the system agent
+    // (E24-S3a, LD-385); a stored value stays on disk unread (D-01-1).
     d("S-SSH-01", "ssh.enabled", P, Flag(false)),
-    d("S-SSH-02", "ssh.socket_override", M, Text("")),
-    d("S-SSH-03", "ssh.sk_provider_override", M, Text("")),
     // Shared groups: the key pair is in the Keychain (D-01-6), only the
     // signer name is here.
     d("S-SHARE-01", "share.import", P, Flag(false)),
@@ -1082,14 +1081,9 @@ impl LarsalSettingsStore {
         });
     }
 
-    /// S-SSH-01 to S-SSH-03 as `set_ssh_agent` takes them.
-    fn ssh(&self) -> (bool, String, String) {
-        let i = self.inner();
-        (
-            i.flag("ssh.enabled"),
-            i.text("ssh.socket_override"),
-            i.text("ssh.sk_provider_override"),
-        )
+    /// S-SSH-01, as `set_ssh_agent` takes it.
+    fn ssh(&self) -> bool {
+        self.inner().flag("ssh.enabled")
     }
 
     /// Reads an import file (D-01-11): Larsal's own export format, at most
@@ -1368,7 +1362,7 @@ impl Session {
         let before = self.settings.ssh();
         let shares = self.settings.share_flags();
         self.settings.save(&changes)?;
-        self.apply_ssh(&before);
+        self.apply_ssh(before);
         self.share_flags_changed(shares);
         Ok(())
     }
@@ -1382,7 +1376,7 @@ impl Session {
         let before = self.settings.ssh();
         let shares = self.settings.share_flags();
         self.settings.reset()?;
-        self.apply_ssh(&before);
+        self.apply_ssh(before);
         self.share_flags_changed(shares);
         Ok(())
     }
@@ -1430,7 +1424,7 @@ impl Session {
             inner.portable = next.portable;
             inner.mac = next.mac;
         }
-        self.apply_ssh(&before_ssh);
+        self.apply_ssh(before_ssh);
         self.share_flags_changed(shares);
         Ok(SettingsImport {
             applied: true,
@@ -1447,77 +1441,20 @@ impl Session {
 }
 
 impl Session {
-    /// S-SSH-01 to -03 changed: Larsal's agent follows (APP-01.31, INT-06.38).
-    fn apply_ssh(&self, before: &(bool, String, String)) {
+    /// S-SSH-01 changed: Larsal's agent follows (APP-01.31, INT-06.38).
+    fn apply_ssh(&self, before: bool) {
         let now = self.settings.ssh();
-        if now != *before {
-            let (on, socket, provider) = now;
-            // The store's texts are at most 4 KiB: never `TooLong` here.
-            let _ = self.set_ssh_agent(on, socket, provider);
+        if now != before {
+            self.set_ssh_agent(now);
         }
     }
 }
 
 /// Start-up (APP-09.1): turns Larsal's SSH agent on when S-SSH-01 is stored
-/// on (INT-06.21: off by default, no agent contacted then).
+/// on (INT-06.21: off by default, no socket opened then).
 pub(crate) fn start_ssh(session: &Session) {
-    let (on, socket, provider) = session.settings.ssh();
-    if on {
-        let _ = session.set_ssh_agent(true, socket, provider);
-    }
-}
-
-/// The SSH page's status row (APP-01.31): the socket in use and whether
-/// the agent answers a key listing, or the agent's error in INT-06's words.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct SshAgentStatus {
-    /// S-SSH-02 when set, else `SSH_AUTH_SOCK`; empty when neither is.
-    pub socket: String,
-    /// The agent listed its keys.
-    pub connected: bool,
-    /// MI06-01 when there is no socket, else the agent's error.
-    pub message: Option<String>,
-}
-
-/// APP-01.31: asks the agent at S-SSH-02 (or `SSH_AUTH_SOCK`) for its keys.
-/// Contacts the user's agent: the window calls it only while S-SSH-01 is on,
-/// off the main thread; tests never call it.
-#[uniffi::export]
-#[must_use]
-pub fn ssh_agent_status(socket_override: String) -> SshAgentStatus {
-    ssh_status(
-        &socket_override,
-        std::env::var_os("SSH_AUTH_SOCK").as_deref(),
-    )
-}
-
-fn ssh_status(socket_override: &str, auth_sock: Option<&OsStr>) -> SshAgentStatus {
-    let names = larsal_sshagent::messages::Names {
-        title: "",
-        name: "",
-        file: "",
-    };
-    match larsal_sshagent::Agent::choose(socket_override, auth_sock) {
-        Err(e) => SshAgentStatus {
-            socket: String::new(),
-            connected: false,
-            message: Some(e.message(&names)),
-        },
-        Ok(agent) => {
-            let socket = agent.path().display().to_string();
-            match agent.list() {
-                Ok(_) => SshAgentStatus {
-                    socket,
-                    connected: true,
-                    message: None,
-                },
-                Err(e) => SshAgentStatus {
-                    socket,
-                    connected: false,
-                    message: Some(e.message(&names)),
-                },
-            }
-        }
+    if session.settings.ssh() {
+        session.set_ssh_agent(true);
     }
 }
 
@@ -1890,12 +1827,7 @@ mod tests {
         let s = store(&dir);
         s.save(&[
             number("clipboard.clear.seconds", 30),
-            LarsalSetting {
-                key: "ssh.socket_override".into(),
-                value: LarsalSettingValue::Text {
-                    text: "/tmp/x.sock".into(),
-                },
-            },
+            number("ui.font_size", 3),
         ])
         .unwrap();
         s.note_opened(Path::new("/tmp/spec-app01/a.larsalvault"));
@@ -1904,7 +1836,7 @@ mod tests {
         let text = fs::read_to_string(&out).unwrap();
         let exported: Value = json::from_str(&text).unwrap();
         assert_eq!(exported["settings"]["clipboard.clear.seconds"], 30);
-        assert!(!text.contains("state.") && !text.contains("/tmp/x.sock"));
+        assert!(!text.contains("state.") && !text.contains("ui.font_size"));
     }
 
     fn import_file(dir: &Path, settings: &str) -> String {
@@ -1946,7 +1878,7 @@ mod tests {
             .unwrap();
         let path = import_file(
             &dir,
-            r#"{"clipboard.clear.seconds":45,"X-99":true,"state.recent":["/a"],"ssh.socket_override":"/x"}"#,
+            r#"{"clipboard.clear.seconds":45,"X-99":true,"state.recent":["/a"],"ui.font_size":3}"#,
         );
         let asked = s.import_settings(path.clone(), false).unwrap();
         assert!(!asked.applied);
@@ -1973,8 +1905,8 @@ mod tests {
             "missing reads as default"
         );
         assert_eq!(
-            store.text("ssh.socket_override".into()),
-            "",
+            store.number("ui.font_size".into()),
+            0,
             "this-Mac values ignored"
         );
         assert!(store.recent_vaults().is_empty());
@@ -2150,17 +2082,6 @@ mod tests {
     }
 
     #[test]
-    fn app01_31_ssh_status_without_and_with_a_dead_socket() {
-        let none = ssh_status("", None);
-        assert!(!none.connected && none.socket.is_empty());
-        assert!(none.message.unwrap().contains("No SSH agent was found"));
-        let dir = folder("ssh");
-        let dead = ssh_status(&dir.join("agent.sock").display().to_string(), None);
-        assert!(!dead.connected && dead.message.is_some());
-        assert!(dead.socket.ends_with("agent.sock"));
-    }
-
-    #[test]
     fn s_ssh_01_ok_turns_apps_agent_on_and_off() {
         let dir = folder("sshon");
         let s = session_in(&dir);
@@ -2170,9 +2091,9 @@ mod tests {
             std::time::Duration::from_secs(1),
         );
         s.save_settings(vec![flag("ssh.enabled", true)]).unwrap();
-        assert!(s.ssh_agent_info().is_some());
+        assert!(s.ssh_agent_info().running);
         s.save_settings(vec![flag("ssh.enabled", false)]).unwrap();
-        assert!(s.ssh_agent_info().is_none());
+        assert!(!s.ssh_agent_info().running);
         s.stop_ssh_agent();
     }
 

@@ -27,8 +27,11 @@ final class LarsalSettingsModel {
     var query = ""
     /// APP-01.12 and failed actions: the error shown on the page.
     var error: String?
-    /// The SSH page's status row (APP-01.31), while S-SSH-01 is on.
-    var sshStatus: SshAgentStatus?
+    /// The SSH page's setup (frame `ssh-agent`, MI06-32): the socket of
+    /// Larsal's own agent and its setup line, read again after OK.
+    private(set) var sshInfo: SshAgentInfo
+    /// MI06-32: the setup line was copied.
+    private(set) var sshCopied = false
     /// Accessibility access for Auto-Type (INT-05.35): checked again when
     /// the Auto-Type page shows and when Larsal becomes active.
     var accessibility: Bool
@@ -49,16 +52,11 @@ final class LarsalSettingsModel {
     var safariNote: String?
     /// MI01-02, MI01-05 and MI01-06 while S-BRW-01 is on.
     var browserNotes: [String] = []
-    /// Asks the agent for the status row; tests pass a fake (never the
-    /// user's agent).
-    private let sshProbe: @Sendable (String) -> SshAgentStatus
-
     init(
         session: Session,
         loginItem: LoginItem = SystemLoginItem(),
         loginEditable: Bool = !coreIsDebug(),
         accessibility trusted: @escaping () -> Bool = { AXIsProcessTrusted() },
-        sshProbe: @escaping @Sendable (String) -> SshAgentStatus = { sshAgentStatus(socketOverride: $0) },
         browsers: Browsers? = LarsalBrowsers.shared
     ) {
         self.session = session
@@ -67,7 +65,7 @@ final class LarsalSettingsModel {
         self.loginEditable = loginEditable
         self.trusted = trusted
         accessibility = trusted()
-        self.sshProbe = sshProbe
+        sshInfo = session.sshAgentInfo()
         self.browsers = browsers
         load()
     }
@@ -166,8 +164,7 @@ final class LarsalSettingsModel {
         "menubar_icon.style": "menubar_icon.show", "menubar_icon.minimize_to": "menubar_icon.show",
         "autotype.skip_ask_main_window": "autotype.always_ask", "clipboard.clear.seconds": "clipboard.clear.enabled",
         "lock.idle.seconds": "lock.idle.enabled", "search.clear_after_minutes": "search.clear_when_idle",
-        "browser.custom_proxy.path": "browser.custom_proxy", "ssh.socket_override": "ssh.enabled",
-        "ssh.sk_provider_override": "ssh.enabled",
+        "browser.custom_proxy.path": "browser.custom_proxy",
     ]
 
     /// APP-01.5, .6, .8: disabled controls keep their values.
@@ -287,6 +284,8 @@ final class LarsalSettingsModel {
         // INT-01.6, INT-01.13: the sockets follow S-BRW-01 and the Safari switch.
         _ = browsers?.apply()
         refreshBrowsers()
+        // INT-06.32: S-SSH-01 started or stopped Larsal's agent.
+        refreshSsh()
         NotificationCenter.default.post(name: .larsalSettingsApplied, object: session)
     }
 
@@ -331,17 +330,20 @@ final class LarsalSettingsModel {
         }
     }
 
-    /// APP-01.31: the status row, asked off the main thread.
+    /// The SSH page's setup, from Larsal's own agent (MI06-32). Larsal
+    /// never asks another agent (LD-385).
     func refreshSsh() {
-        guard flag("ssh.enabled") else {
-            sshStatus = nil
-            return
-        }
-        let socket = text("ssh.socket_override")
-        let probe = sshProbe
-        Task { [weak self] in
-            let status = await Task.detached { probe(socket) }.value
-            self?.sshStatus = status
+        sshInfo = session.sshAgentInfo()
+        sshCopied = false
+    }
+
+    /// Copy Setup Line (MI06-32): Rust's copy of the public setup line.
+    func copySetupLine() {
+        do {
+            _ = try session.copySshSetupLine()
+            sshCopied = true
+        } catch {
+            self.error = Self.message(error)
         }
     }
 }

@@ -430,6 +430,13 @@ impl Session {
         self.state.try_lock().is_err()
     }
 
+    /// Tests (INT-06.E24.15, LD-387): holds the session's state, as a long
+    /// save or unlock does, until the result drops.
+    #[doc(hidden)]
+    pub fn hold_state_for_tests(&self) -> impl Sized + '_ {
+        self.state()
+    }
+
     fn with_clipboard(
         clipboard: Clipboard,
         settings: Arc<crate::larsal_settings::LarsalSettingsStore>,
@@ -1218,14 +1225,18 @@ impl Session {
         Ok(())
     }
 
-    /// Locks vault `vault`: first Larsal's clipboard copy is cleared, whichever
-    /// vault it came from (APP-03.15); then its contents and any waiting
-    /// credentials are wiped; an unlock in progress drops its result
+    /// Locks vault `vault`: first its SSH keys leave Larsal's agent, wiped
+    /// (INT-06.E24.15, LD-387); then Larsal's clipboard copy is cleared,
+    /// whichever vault it came from (APP-03.15); then its contents and any
+    /// waiting credentials are wiped; an unlock in progress drops its result
     /// (APP-06.16).
     ///
     /// # Errors
     /// `UnknownVault`.
     pub fn lock(&self, vault: u64) -> Result<(), LarsalError> {
+        // INT-06.E24.15, LD-387: the vault's SSH keys go first, before
+        // anything that may wait for the state.
+        self.ssh_locked(Some(vault));
         // D-02-5: the generator's value goes with any lock.
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
@@ -1251,6 +1262,8 @@ impl Session {
     /// Clears Larsal's clipboard copy (APP-03.15), then locks every open vault
     /// (APP-02, APP-09.12 `lock`).
     pub fn lock_all(&self) {
+        // INT-06.E24.15, LD-387: every SSH key goes first.
+        self.ssh_locked(None);
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
@@ -1310,6 +1323,8 @@ impl Session {
     /// # Errors
     /// `UnknownVault`.
     pub fn close(&self, vault: u64) -> Result<(), LarsalError> {
+        // INT-06.E24.15, LD-387: the vault's SSH keys go first.
+        self.ssh_locked(Some(vault));
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
