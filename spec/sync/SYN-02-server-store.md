@@ -1,7 +1,7 @@
 # SYN-02 Server store
 
 Status: reviewed
-Epics: E16-S3 (data folder, certificate files), E16-S4 (store, vault files, compare-and-swap, old versions, sweep), E16-S5 (account, device, challenge and session rows); E17 and E18 add rows
+Epics: E16-S3 (data folder, certificate files), E16-S4 (store, vault files, compare-and-swap, old versions, sweep), E16-S5 (account, device, challenge and session rows); E17 and E18 add rows; E20-S5, E20-S7 and E20-S9 add the browser's columns and rows (SYN-02.3)
 Parity rows: none in the reference app (it has no server). Larsal's own rows: SV-01 and SV-03 (plan/security.md); AT-L02 and AT-L09 (plan/attacks-and-checks.md)
 
 ## What it does
@@ -27,7 +27,7 @@ SYN-02.1 **Data folder.** One folder, given at start (a test uses a temp folder,
 - `tls/cert.der` and `tls/key.der`: the demo certificate and its key (SYN-01.2).
 The folder and its subfolders have mode 0700, every file 0600. The server refuses to start, with a plain error, when the folder or a file in it can be written by the group or others, or belongs to another user, or when `tls/key.der` can be read by the group or others (as SSH servers refuse a private host key that others can read; LD-309). Known limit: the check reads the mode bits and the owner, as SSH servers do for their keys; it does not read access control lists, so an inherited ACL that lets others read is not seen (LD-314).
 
-SYN-02.2 **SQLite settings** (P15; sqlite.org "Write-Ahead Logging"). At open: `journal_mode=WAL`, `synchronous=FULL` (each commit syncs the log, so a power cut never rolls back a commit the server answered), `fullfsync=ON` (on macOS, commits and checkpoints sync with `F_FULLFSYNC`, which SQLite does only when this is on; sqlite.org "Pragma statements", F-222), `foreign_keys=ON`, `busy_timeout=5000` (5 s, the value Litestream's tips advise). `user_version` holds the schema version: 3 from E17-S2 (2 from E17-S1, 1 before). There is no migration (LD-327 (5)): a store whose `user_version` is neither 0 nor 3 (1 and 2 older, 4 and up newer) is refused at start and its folder is not changed; a store with none gets the schema of SYN-02.3. SQLite is built from its bundled source (`libsqlite3-sys` `bundled`, P22).
+SYN-02.2 **SQLite settings** (P15; sqlite.org "Write-Ahead Logging"). At open: `journal_mode=WAL`, `synchronous=FULL` (each commit syncs the log, so a power cut never rolls back a commit the server answered), `fullfsync=ON` (on macOS, commits and checkpoints sync with `F_FULLFSYNC`, which SQLite does only when this is on; sqlite.org "Pragma statements", F-222), `foreign_keys=ON`, `busy_timeout=5000` (5 s, the value Litestream's tips advise). `user_version` holds the schema version: 3 from E17-S2 (2 from E17-S1, 1 before). There is no migration (LD-327 (5)): a store whose `user_version` is neither 0 nor 3 (1 and 2 older, 4 and up newer) is refused at start and its folder is not changed; a store with none gets the schema of SYN-02.3. SQLite is built from its bundled source (`libsqlite3-sys` `bundled`, P22). Each later story that changes the schema raises `user_version` by one from the value its base holds, and this rule and T03, T04 then read with that number (P-WEB-11): E20-S5 (the browser's device columns, challenge kinds 2 and 3, the approval's credential record), E20-S7 (the device approval signature, recovery sessions) and E20-S9 (the PRF blob), each only if its base does not hold its columns yet; E17-S3 may raise it first.
 
 SYN-02.3 **Rows.** Ids are 16-byte blobs drawn from larsal-crypto's random source (P20); times are whole seconds UTC.
 - `accounts`: id; created; from E17-S1 the identity public key, the receiving public key and its binding (CRY-05.8's `kem_public_key` and `kem_signature`), the recovery public key and the account blob (SYN-06.6), empty before and written once.
@@ -38,6 +38,11 @@ SYN-02.3 **Rows.** Ids are 16-byte blobs drawn from larsal-crypto's random sourc
 - `vault_versions`: the same fields for each old version kept (SYN-02.5).
 - `keyparts`: vault id (of a vault of the account, so after its first upload); the wrap record of SYN-06.9 (from E17-S1), one per vault, a new PUT in place of the one before.
 - `approvals`: the state of SYN-06.11 (from E17-S2): `id`, `account`, `code_hash` (the SHA-256 of the approval code, unique; never the code), `expires`, `state` (the stage, 0 to 5), the claim's `device_public_key` and `device_name`, `commitment`, `keys_r`, `nonce_r`, `keys_c`, `nonce_c`, `seal` and `device` (the device the seal registered). The row goes when the request ends; a lapsed request is swept when the next one is made (E17-S3 also sweeps at start, at sign-in and at every approval route: the lead's ruling (f)).
+E20 adds (WEB-03, SYN-04.12, SYN-06.15 to SYN-06.18):
+- `devices`: a kind (0 a Mac, 1 a browser); for a browser, the passkey's credential id (16 to 1,023 bytes, unique over the store), its user handle (64 bytes), its sign count, its BE and BS flags, the device approval signature (3,373 bytes) and the id it covers (SYN-06.19), and the PRF blob (62 bytes, empty until the first `PUT /v1/web/prf`). Every column of a Mac's row keeps its meaning.
+- `challenges`: kind 2, a web sign-in challenge, with no device id and no account id; kind 3, a registration challenge, bound to one approval id or one registration id, with the user handle the server drew for that registration (WEB-03.3, WEB-03.4).
+- `approvals`: for a claim through `POST /v1/web/approvals/claim`, the passkey's credential record (credential id, user handle, sign count, BE, BS), so that the seal can make a browser's row; for `claim-existing`, the browser's own device id, so that the seal makes no row (SYN-06.17).
+- `recovery_sessions`: the SHA-256 of the token (the key); the account id; the registration id (16 bytes, unique, used once); expires. Never the token. A row goes when its registration ends, when it is signed out, or when it expires (swept as the approvals are).
 E18 adds (SHR-01 to SHR-04): `groups` (id; kind; head seq and hash; created); `member_entries` (group id; seq; the record; hash); `wraps` (group id; vault id; epoch; member id; the wrap record; the current and previous epoch only, SHR-01.12); `invites` (id; group id; the SHA-256 of the code, never the code; role; inviter; invitee; expiry; the compare's messages, SHR-03.6). For a shared vault, `vaults` and `vault_versions` also hold the group id, the epoch and the uploader's list head (SHR-03.10).
 
 SYN-02.4 **Writing a new version** (P15). In this order:
@@ -58,7 +63,7 @@ SYN-02.8 **One writer** (P14; sqlite.org "Appropriate Uses"). Every write runs o
 
 SYN-02.9 **The store is blind** (P16). The server never parses vault bytes: the only checks are the length and the hash. `cargo tree -p larsal-server` holds none of `larsal-format`, `larsal-core`, `larsal-platform`, `larsal-ffi`, `larsal-sync` (the "server blind" line in `scripts/check.sh`); `larsal-model` `json.rs` and `larsal-crypto` are allowed (LD-263 (14)).
 
-SYN-02.10 **What the store never holds.** No password and no value made from one, except the account blob of SYN-06.4, which also needs the 256-bit account secret (P6); no session token, only its SHA-256; no private key, key-file part or vault key, except inside a wrap record or the account blob.
+SYN-02.10 **What the store never holds.** No password and no value made from one, except the account blob of SYN-06.4, which also needs the 256-bit account secret (P6); no session token, only its SHA-256; no private key, key-file part or vault key, except inside a wrap record or the account blob. From E20: no passkey private key and no PRF output; the account secret only inside the PRF blob, which also needs the passkey's PRF output (SYN-06.18).
 
 ## Edge cases and errors
 
@@ -96,6 +101,8 @@ SYN-02.10 **What the store never holds.** No password and no value made from one
 | T14 SYN-02.10 no secrets | A full demo run: sign-up (E17-S1), sync, a key-file part wrap | Search every row and file for the demo master password, the account password, the key-file part and the account secret (and their SHA-256) | None found |
 | T15 SYN-02.8 one writer | Server with 50 vaults; test rate limit raised to 200 POST, PUT and DELETE requests a minute (SYN-01.12) | 50 PUTs to different vaults at once | All succeed with no busy error; a test counter shows every write ran on the one writer connection |
 | T16 SYN-02.1 key others can read | Data folder whose `tls/key.der` has mode 0644 | Start | Refused with a plain error that names the file; nothing written |
+| T17 SYN-02.2, SYN-02.3 browser rows (E20-S5, E20-S7, E20-S9) | A store after WEB-03's T10, T12 and T15 | Read `PRAGMA user_version` and every new column and table | `user_version` one above the story's base; a browser's row holds the rule's columns; open challenges have kinds 2 and 3 with the rule's bindings; `recovery_sessions` holds only token hashes; a Mac's row is unchanged |
+| T18 SYN-02.10 no passkey secrets (E20-S9) | As T17, with the virtual authenticator's private key and PRF output read through CDP | Search every row and file, raw, hex and base64 | Neither found; the account secret is not found outside the account blob and the PRF blob |
 
 ## How this was learned
 

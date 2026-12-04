@@ -161,14 +161,24 @@ Status: INT-04 and INT-10 written (draft). INT-08 reviewed 2026-10-31 (E11-S1: V
 
 | ID | Card | Built in |
 |---|---|---|
-| SYN-01 | Wire protocol | E16-S3, E16-S4, E16-S5, E16-S7a |
-| SYN-02 | Server store | E16-S3, E16-S4, E16-S5 |
+| SYN-01 | Wire protocol | E16-S3, E16-S4, E16-S5, E16-S7a, E20-S4, E20-S5, E20-S7, E20-S9 |
+| SYN-02 | Server store | E16-S3, E16-S4, E16-S5, E20-S5, E20-S7, E20-S9 |
 | SYN-03 | Client sync and the rollback guard | E16-S7a, E16-S7b, E16-S9 |
-| SYN-04 | Devices, sign-in and sessions | E16-S5, E16-S6, E16-S7a, E17-S3 |
-| SYN-05 | The code two screens compare | E17-S2, E18-S4 |
-| SYN-06 | Accounts, the account secret, the Recovery Kit and a new Mac | E17-S1, E17-S2, E17-S4 |
+| SYN-04 | Devices, sign-in and sessions | E16-S5, E16-S6, E16-S7a, E17-S3, E20-S5, E20-S7 |
+| SYN-05 | The code two screens compare | E17-S2, E18-S4, E20-S7 |
+| SYN-06 | Accounts, the account secret, the Recovery Kit and a new Mac | E17-S1, E17-S2, E17-S4, E20-S5, E20-S7, E20-S9 |
 
-Status: SYN-01 to SYN-06 written 2026-10-31 (draft, E16-S1, from spec/research/sync-server.md and public standards; the reference app has no server); reviewed 2026-10-31 (six Spec reviews, Verify signed). D-SYN06-1 decided: (a), spec/decisions.md LD-273 (2).
+Status: SYN-01 to SYN-06 written 2026-10-31 (draft, E16-S1, from spec/research/sync-server.md and public standards; the reference app has no server); reviewed 2026-10-31 (six Spec reviews, Verify signed). D-SYN06-1 decided: (a), spec/decisions.md LD-273 (2). E20-S1 (2026-11-23, draft; the findings of its first, second and third Spec reviews fixed, 2026-11-23, 2026-12-04 and 2026-12-04; waiting for the review again) adds a browser as a device: SYN-04.11 amended and SYN-04.12 to SYN-04.15, SYN-06.2 amended and SYN-06.15 to SYN-06.19, and the browser's parts of SYN-01, SYN-02 and SYN-05. A Mac's existing flows and words do not change; a Mac gains Add a Browser, the browser items of its device list and five new messages (four in SYN-06, one in SYN-05), and while its server serves the web vault it pins the certificate given at the server's start, with WEB-02.3's known limit (P-WEB-16).
+
+### Web (`spec/web/`)
+
+| ID | Card | Built in |
+|---|---|---|
+| WEB-01 | [The web vault pages](web/WEB-01-pages.md) | E20-S3, E20-S8a, E20-S8b, E20-S6, E20-S11 |
+| WEB-02 | [Serving the web vault](web/WEB-02-serving.md) | E20-S4, E20-S8a, E20-S6, E20-S11, E20-S12 |
+| WEB-03 | [Signing in with a passkey and adding a browser](web/WEB-03-passkey-sign-in.md) | E20-S5, E20-S7, E20-S9, E20-S6, E20-S11 |
+
+Status: WEB-01 to WEB-03 written 2026-11-23 (draft, E20-S1, from spec/research/browser-and-web.md B13 to B29 and public standards: WebAuthn Level 3, CSP Level 3, Trusted Types, Subresource Integrity, the W3C Clipboard API, the WebAssembly JavaScript and Web APIs; the reference app has no web vault). WEB-01: 23 rules, 26 test cases; WEB-02: 13 rules, 14 test cases; WEB-03: 16 rules, 17 test cases; the findings of the first, second and third Spec reviews fixed (2026-11-23, 2026-12-04, 2026-12-04). Its rows wait for the lead (placeholders P-WEB-1 and on); the Argon2 ceiling is an open value E20-S3 measures (P-WEB-5).
 
 ### Sharing (`spec/sharing/`)
 

@@ -1,7 +1,7 @@
 # SYN-05 The code two screens compare
 
 Status: reviewed
-Epics: E17-S2 (its first use: approving a new Mac), E18-S4 (invites; SHR-03 builds on this card), E16-S8 and E17-S4 (the frames and screens)
+Epics: E17-S2 (its first use: approving a new Mac), E18-S4 (invites; SHR-03 builds on this card), E16-S8 and E17-S4 (the frames and screens), E20-S7 (approving a browser: the Mac's words in SYN-05.5) and E20-S6 (their frame)
 Parity rows: none in the reference app (it has no server or sharing). Larsal's own row: AT-L10 (plan/attacks-and-checks.md)
 
 ## What it does
@@ -29,7 +29,7 @@ SYN-05.3 **Check of the reveal.** R recomputes `commit` from message (3) and com
 
 SYN-05.4 **The code.** `h = SHA-256(field list ("sync-compare-code-v1", ctx, K_R, K_C, n_R, n_C))`; the code is the first 8 bytes of `h` read as a u64 big endian, modulo 1,000,000, written as 6 digits with leading zeros in two groups of 3 (`042 917`). The order of the fields is fixed by role, so both sides compute the same value. The modulo bias (2^64 mod 10^6 over 2^64) is below 10^-13.
 
-SYN-05.5 **The screens.** Each Mac shows the code with `MSG-CODE-COMPARE` (Check that the other screen shows the same code: <code>) and two buttons, Codes match and Codes differ (neither is the default). There is no option to skip the compare and no "never ask" setting (E18-S7). Codes differ ends the request on both sides and nothing is sealed, signed or pinned. A side acts on the other's keys (seals, signs, pins) only after its own user chose Codes match.
+SYN-05.5 **The screens.** Each Mac shows the code with `MSG-CODE-COMPARE` (Check that the other screen shows the same code: <code>) and two buttons, Codes match and Codes differ (neither is the default). There is no option to skip the compare and no "never ask" setting (E18-S7). Codes differ ends the request on both sides and nothing is sealed, signed or pinned. A side acts on the other's keys (seals, signs, pins) only after its own user chose Codes match. When the Mac approves a browser (SYN-06.15), it shows the same `MSG-CODE-COMPARE`, whose words name no Mac, and `MSG-CODE-FAILED-BROWSER` in place of `MSG-CODE-FAILED`; the browser shows WEB-03's words (`MSG-WEB-COMPARE`, `MSG-WEB-COMPARE-FAILED`). The protocol does not change.
 
 SYN-05.6 **Lifetime.** A request lives as long as the card that uses it says (SYN-06.11: 15 minutes) and is used once. The nonces and the stored `commit` are wiped when the request ends, whichever way.
 
@@ -41,6 +41,7 @@ SYN-05.7 **What the server sees.** The commitment, both key lists and both nonce
 |---|---|---|
 | `MSG-CODE-COMPARE` | Check that the other screen shows the same code: <code> | Codes match, Codes differ |
 | `MSG-CODE-FAILED` | The check did not work. Nothing was shared. Start again on both Macs. | OK |
+| `MSG-CODE-FAILED-BROWSER` | The check did not work. Nothing was shared. Start again on your Mac and in the browser. | OK |
 
 ## Edge cases and errors
 
@@ -70,6 +71,7 @@ SYN-05.7 **What the server sees.** The commitment, both key lists and both nonce
 | T08 SYN-05.5 codes differ | An honest run | One user picks Codes differ | Both sides end; nothing sealed, signed or pinned |
 | T09 SYN-05.6 wiped | A request that ended | Read the client's state and the server's rows | No nonce and no commitment left |
 | T10 SYN-05.4 leading zeros | A test seam that fixes the nonces so the value is 417 | Show | `000 417` |
+| T11 SYN-05.5 a browser's words (E20-S7) | A Mac approving a browser (SYN-06.15) | Run once with Codes match, once with Codes differ in the page | The Mac shows `MSG-CODE-COMPARE` with the page's code, then `MSG-CODE-FAILED-BROWSER`; `MSG-CODE-FAILED`'s words are unchanged on a Mac-to-Mac run |
 
 ## How this was learned
 
