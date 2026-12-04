@@ -14,18 +14,20 @@ mkdirSync(join(out, 'Assets'), { recursive: true });
 const TAU = Math.PI * 2;
 const G = {
   a: 36, b: 0.18,           // log spiral r = a * e^(b t)
-  from: 1.0 * Math.PI,      // first chamber starts here (inner bits sit under the pearl)
+  from: 1.4 * Math.PI,      // first chamber starts here (inner bits sit under the pearl)
   to: 4 * Math.PI,          // the lip
-  step: Math.PI / 3,        // one chamber per 60 degrees
+  step: Math.PI / 2.6,      // one chamber per 69 degrees: 7 chambers
   bulge: 0.35,              // how far each chamber wall curves forward (radians)
   turn: -24,                // tilt of the whole shell (degrees)
   box: 580,                 // shell size on the 1024 canvas (about 57 percent)
   gap: 16,                  // gap between chambers, px on the canvas
-  pearl: 60,                // pearl radius, px on the canvas
-  pearlGap: 16,             // clear ring between pearl and shell, px
-  inner: '#3a97ab',         // chamber colour at the centre
-  outer: '#bfeaf1',         // chamber colour at the lip
+  pearl: 64,                // pearl radius, px on the canvas
+  pearlGap: 18,             // clear ring between pearl and shell, px
+  inner: '#5cb5c7',         // chamber colour at the centre
+  outer: '#e8f8fb',         // chamber colour at the lip
   tile: '#1b6c80',          // Larsal teal, the background fill
+  tileDark: '#0c3540',      // the background in dark mode: deep teal, not black
+  pearlFill: '#ffffff',
 };
 
 const r = (t) => G.a * Math.exp(G.b * t);
@@ -69,14 +71,20 @@ for (let i = 0; i < n; i++) {
   chambers.push(`  <path fill="${mix(G.inner, G.outer, i / (n - 1))}" d="${d(chamber(t1, t2).map(clamp))}"/>`);
 }
 writeFileSync(join(out, 'Assets', 'shell.svg'), svg(chambers.join('\n')));
-writeFileSync(join(out, 'Assets', 'pearl.svg'), svg(`  <circle cx="${pcx.toFixed(2)}" cy="${pcy.toFixed(2)}" r="${G.pearl}" fill="#ffffff"/>`));
+writeFileSync(join(out, 'Assets', 'pearl.svg'), svg(`  <circle cx="${pcx.toFixed(2)}" cy="${pcy.toFixed(2)}" r="${G.pearl}" fill="${G.pearlFill}"/>`));
 
 const srgb = (hex) => 'srgb:' + [0, 2, 4].map((i) => (parseInt(hex.slice(1 + i, 3 + i), 16) / 255).toFixed(5)).join(',') + ',1.00000';
 writeFileSync(join(out, 'icon.json'), JSON.stringify({
-  fill: { 'automatic-gradient': srgb(G.tile) },
+  'fill-specializations': [
+    { value: { 'automatic-gradient': srgb(G.tile) } },
+    { appearance: 'dark', value: { 'automatic-gradient': srgb(G.tileDark) } },
+  ],
   groups: [
-    { layers: [{ glass: true, 'image-name': 'pearl.svg', name: 'pearl' }], shadow: { kind: 'neutral', opacity: 0.5 }, translucency: { enabled: false, value: 0.5 } },
-    { layers: [{ glass: true, 'image-name': 'shell.svg', name: 'shell' }], shadow: { kind: 'neutral', opacity: 0.5 }, translucency: { enabled: true, value: 0.3 } },
+    { layers: [{ glass: true, 'image-name': 'pearl.svg', name: 'pearl',
+        // the pearl stays white in every look (dark mode would otherwise recolour a white layer)
+        'fill-specializations': [{ value: { solid: srgb(G.pearlFill) } }, { appearance: 'dark', value: { solid: srgb(G.pearlFill) } }] }],
+      shadow: { kind: 'neutral', opacity: 0.5 }, translucency: { enabled: false, value: 0.5 } },
+    { layers: [{ glass: true, 'image-name': 'shell.svg', name: 'shell' }], shadow: { kind: 'neutral', opacity: 0.5 }, translucency: { enabled: false, value: 0.5 } },
   ],
   'supported-platforms': { squares: ['macOS'] },
 }, null, 2) + '\n');

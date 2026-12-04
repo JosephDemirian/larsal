@@ -1,14 +1,37 @@
 {
-  "fill": {
-    "automatic-gradient": "srgb:0.10588,0.42353,0.50196,1.00000"
-  },
+  "fill-specializations": [
+    {
+      "value": {
+        "automatic-gradient": "srgb:0.10588,0.42353,0.50196,1.00000"
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "automatic-gradient": "srgb:0.04706,0.20784,0.25098,1.00000"
+      }
+    }
+  ],
   "groups": [
     {
       "layers": [
         {
           "glass": true,
           "image-name": "pearl.svg",
-          "name": "pearl"
+          "name": "pearl",
+          "fill-specializations": [
+            {
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
         }
       ],
       "shadow": {
@@ -33,8 +56,8 @@
         "opacity": 0.5
       },
       "translucency": {
-        "enabled": true,
-        "value": 0.3
+        "enabled": false,
+        "value": 0.5
       }
     }
   ],
