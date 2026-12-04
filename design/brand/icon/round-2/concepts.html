@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larsal icon · round 2</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font: 14px/1.4 var(--font-sans, -apple-system, system-ui, sans-serif); color: var(--foreground, #131416); }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.card { background: var(--card, #fff); border: 1px solid var(--border, #e2e5e6); border-radius: var(--radius, 12px); padding: 16px; display: flex; flex-direction: column; gap: 6px; }
+.hero { display: grid; place-items: center; padding: 2px 0 8px; }
+.hero svg { width: 100%; max-width: 184px; height: auto; filter: drop-shadow(0 8px 14px rgba(0, 0, 0, .2)); }
+.card b { font-size: 15px; font-weight: 600; }
+.why { font-size: 13px; color: var(--muted-foreground, #5d6062); }
+.sizes { display: flex; align-items: flex-end; gap: 10px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border, #e2e5e6); }
+.sizes small { white-space: nowrap; font-size: 11px; color: var(--muted-foreground, #5d6062); margin-left: auto; align-self: center; }
+h3 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; }
+.wall { border-radius: var(--radius, 12px); padding: 16px; display: grid; place-items: center; }
+.wall.l { background: linear-gradient(135deg, #8fb8e6, #c3b0ea 60%, #f3c7d6); }
+.wall.d { background: linear-gradient(135deg, #10172e, #2a1d4d 60%, #3b1f3a); margin-top: 8px; }
+.dock { display: flex; align-items: flex-end; gap: 10px; padding: 8px 12px; border-radius: 18px; background: rgba(255, 255, 255, .38); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .5); }
+.wall.d .dock { background: rgba(255, 255, 255, .12); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16); }
+.dock svg { width: 48px; height: 48px; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .25)); }
+.dock i { width: 1px; height: 40px; background: rgba(0, 0, 0, .2); margin: 0 2px; align-self: center; }
+.wall.d .dock i { background: rgba(255, 255, 255, .25); }
+.legend { font-size: 12px; color: var(--muted-foreground, #5d6062); margin-top: 8px; }
+@media (max-width: 560px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<svg id="lib" width="0" height="0" style="position:absolute" aria-hidden="true"></svg>
+<div class="grid" id="grid"></div>
+<h3>In the Dock, beside the usual password-app look</h3>
+<div class="wall l"><div class="dock" id="dock1"></div></div>
+<div class="wall d"><div class="dock" id="dock2"></div></div>
+<p class="legend">Round 2 rule: one soft shape, two dot eyes, no props, no padlock, shield or keyhole. Left of the line: the category look.</p>
+<script>
+// 1024 macOS icon canvas: tile 824 at 100, corner 186. Each shape: base gradient, blurred colour pools and a soft
+// inner rim clipped to the outline (so the edge stays crisp), a sharp highlight, then the eyes.
+const lg = (id, x1, y1, x2, y2, stops, user) => `<linearGradient id="${id}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"${user ? ' gradientUnits="userSpaceOnUse"' : ''}>${stops.map(([o, c]) => `<stop offset="${o}" stop-color="${c}"/>`).join('')}</linearGradient>`;
+const blur = (id, s) => `<filter id="${id}" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="${s}"/></filter>`;
+const tile = (g) => `<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#${g})"/>`;
+const shadow = (cx, cy, rx, ry, o, c = '#000') => `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${c}" opacity="${o}" filter="url(#b30)"/>`;
+const spec = (x, y, rx, ry, r, o = .62) => `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="#fff" opacity="${o}" transform="rotate(${r} ${x} ${y})"/>`;
+const ew = (x, y, rx, ry, r = 0) => `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="url(#eyeW)" transform="rotate(${r} ${x} ${y})"/>`;
+const ed = (x, y, rx, ry, r, c) => `<g transform="rotate(${r} ${x} ${y})"><ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="${c}"/><ellipse cx="${x - rx * .22}" cy="${y - ry * .46}" rx="${rx * .34}" ry="${ry * .22}" fill="#fff" opacity=".9"/></g>`;
+const body = (k, d, grad, pools, rimO = .45) => `<clipPath id="k-${k}"><path d="${d}"/></clipPath><path d="${d}" fill="url(#${grad})"/>
+  <g clip-path="url(#k-${k})"><g filter="url(#b60)">${pools}</g><path d="${d}" fill="none" stroke="#fff" stroke-width="70" stroke-opacity="${rimO}" filter="url(#b16)"/></g>`;
+const pool = (cx, cy, rx, ry, c, o = 1) => `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="${c}" opacity="${o}"/>`;
+
+const defs = `<defs>
+<clipPath id="tileclip"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+${blur('b16', 16)}${blur('b30', 30)}${blur('b60', 60)}
+${lg('eyeW', 0, 0, 0, 1, [[0, '#ffffff'], [1, '#dde8ff']])}
+${lg('gold', 0, 0, 1, 1, [[0, '#ffec6e'], [1, '#ff9a1f']])}
+${lg('gold2', 0, 0, 1, 1, [[0, '#ffc63a'], [1, '#ef7612']])}
+${lg('a-tile', 0, 0, 0, 1, [[0, '#ffffff'], [1, '#d9f0f8']])}
+${lg('a-base', -200, -380, 220, 430, [[0, '#72f6e6'], [.5, '#22b2ff'], [1, '#4f57ff']], 1)}
+${lg('b-tile', 0, 0, 0, 1, [[0, '#127082'], [1, '#052b35']])}
+${lg('b-base', 300, 380, 820, 1000, [[0, '#ffe04a'], [.5, '#ff9a2a'], [1, '#ff4f72']], 1)}
+${lg('c-tile', 0, 0, 0, 1, [[0, '#231a5c'], [1, '#0b0824']])}
+${lg('c-base', -300, -300, 300, 300, [[0, '#b25cff'], [.5, '#5f6bff'], [1, '#2fe0ff']], 1)}
+${lg('d-tile', 0, 0, 0, 1, [[0, '#fffaf0'], [1, '#ffe1ab']])}
+${lg('d-base', -300, -270, 330, 300, [[0, '#6cf7d6'], [.5, '#1fc2e6'], [1, '#2a78ff']], 1)}
+${lg('e-tile', 0, 0, 0, 1, [[0, '#ffd950'], [1, '#ff982a']])}
+${lg('e-base', 236, 168, 900, 950, [[0, '#55f0ff'], [.55, '#2a9cff'], [1, '#5a55ff']], 1)}
+${lg('f-tile', 0, 0, 0, 1, [[0, '#0c5664'], [1, '#04222a']])}
+${lg('f-base', 170, 390, 880, 856, [[0, '#f6f8ff'], [1, '#dce4ff']], 1)}
+${lg('u-blue', 0, 0, 0, 1, [[0, '#4a8fe6'], [1, '#2152b0']])}
+${lg('u-teal', 0, 0, 0, 1, [[0, '#3a98a8'], [1, '#1d5d6c']])}
+</defs>`;
+
+const A_D = 'M-40-380C140-390 240-250 230-60C222 100 250 200 220 300C190 400 80 440-40 430C-180 420-240 320-235 160C-230 20-260-120-220-240C-190-330-120-376-40-380Z';
+const B_D = 'M80 1000C90 720 230 420 460 380C690 340 880 500 930 760C945 840 950 920 950 1000Z';
+const C_D = 'M-60-300C-20-350 20-350 60-300C160-170 250-30 320 160C350 240 310 296 230 296C80 310-80 310-230 296C-310 296-350 240-320 160C-250-30-160-170-60-300Z';
+const D_D = 'M-300 40C-310-170-120-280 60-270C250-260 340-120 330 60C320 230 170 300 0 300C-180 300-292 210-300 40Z';
+const E_D = 'M236 320C236 214 302 168 392 168C486 168 552 226 552 330L552 520C552 596 598 636 676 636L730 636C846 636 904 704 904 790C904 880 840 950 730 950L376 950C286 950 236 900 236 800Z';
+const F_D = 'M170 700C160 520 300 400 470 390C650 380 860 470 880 650C895 790 800 856 640 856L380 856C240 856 175 800 170 700Z';
+
+const ICONS = {
+  A: tile('a-tile') + `<g clip-path="url(#tileclip)"><g transform="translate(530 610) rotate(14)">
+    ${body('A', A_D, 'a-base', pool(-130, -260, 190, 150, '#a4fff2') + pool(150, 320, 240, 170, '#9a5cff') + pool(230, 20, 150, 220, '#1570ff', .8))}
+    ${spec(-150, -250, 62, 26, -35)}${ed(-100, -140, 40, 58, -6, '#0b1846')}${ed(24, -160, 36, 54, -6, '#0b1846')}</g></g>`,
+  B: tile('b-tile') + `<g clip-path="url(#tileclip)">
+    ${body('B', B_D, 'b-base', pool(380, 470, 230, 130, '#fff47c') + pool(820, 900, 280, 190, '#ff3f8e') + pool(760, 560, 160, 120, '#ffb13a', .7))}
+    ${spec(330, 472, 72, 26, -25)}${ed(360, 580, 42, 62, -8, '#3a1206')}${ed(500, 558, 40, 60, -8, '#3a1206')}</g>`,
+  C: tile('c-tile') + `<g clip-path="url(#tileclip)">${shadow(520, 884, 250, 26, .7)}<g transform="translate(520 560) rotate(-12)">
+    ${body('C', C_D, 'c-base', pool(200, -40, 170, 150, '#ff6ad5') + pool(-210, 230, 220, 140, '#37f2e0') + pool(-20, -250, 120, 90, '#ffd36b', .8))}
+    ${spec(-150, -40, 24, 76, 30)}${ew(10, 40, 38, 56, 4)}${ew(130, 20, 36, 54, 4)}</g></g>`,
+  D: tile('d-tile') + `<g clip-path="url(#tileclip)">${shadow(520, 900, 280, 28, .3, '#7a4a00')}<g transform="translate(510 600) rotate(-8)">
+    <path d="M20-250C30-330 90-400 190-410C178-320 120-272 30-250Z" fill="url(#gold)"/><path d="M10-250C-10-316-66-352-132-344C-108-288-56-258 10-250Z" fill="url(#gold2)"/>
+    ${body('D', D_D, 'd-base', pool(-160, -170, 200, 130, '#b8fff0') + pool(200, 220, 240, 150, '#2a6dff'))}
+    ${spec(-190, -120, 64, 24, -30)}${ed(-125, -10, 36, 54, -6, '#08243f')}${ed(-5, -30, 34, 52, -6, '#08243f')}</g></g>`,
+  E: tile('e-tile') + `<g clip-path="url(#tileclip)">
+    ${body('E', E_D, 'e-base', pool(380, 250, 160, 100, '#a8fff8') + pool(800, 880, 220, 140, '#7a4dff') + pool(300, 700, 120, 160, '#25c8ff', .7))}
+    ${spec(290, 300, 24, 70, 0)}${ed(366, 342, 36, 54, 0, '#0a1a48')}${ed(474, 334, 34, 52, 0, '#0a1a48')}</g>`,
+  F: tile('f-tile') + `<g clip-path="url(#tileclip)">${shadow(525, 884, 300, 28, .7)}
+    ${body('F', F_D, 'f-base', pool(300, 760, 200, 120, '#48eee6') + pool(740, 760, 200, 130, '#8d5cff') + pool(600, 470, 160, 90, '#ffb08a', .8) + pool(430, 600, 120, 80, '#ff8ad0', .5), .8)}
+    <path d="${F_D}" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="6"/>
+    ${spec(330, 470, 72, 24, -20, .7)}${ed(596, 566, 32, 48, -4, '#14102a')}${ed(694, 558, 30, 46, -4, '#14102a')}</g>`,
+  U1: tile('u-blue') + `<path d="M392 480V404C392 334 446 286 512 286C578 286 632 334 632 404V480" fill="none" stroke="#fff" stroke-width="56"/><rect x="336" y="460" width="352" height="290" rx="44" fill="#fff"/><circle cx="512" cy="580" r="34" fill="#2152b0"/><rect x="498" y="590" width="28" height="80" rx="14" fill="#2152b0"/>`,
+  U2: tile('u-teal') + `<circle cx="512" cy="430" r="110" fill="#fff"/><path d="M450 480L574 480L620 740L404 740Z" fill="#fff"/>`,
+};
+
+const CONCEPTS = [
+  ['A', 'Tall Bean', 'Leans in from below to take a look.'],
+  ['B', 'Sunrise', 'A warm dome rising off the bottom edge.'],
+  ['C', 'Gummy Triangle', 'A soft rice-ball shape, colour shifting inside.'],
+  ['D', 'Sprout', 'A pebble with one amber sprout on top.'],
+  ['E', 'Soft L', 'Its body is the L of Larsal.'],
+  ['F', 'Mochi', 'Pearl glass, colour swirling inside.'],
+];
+
+document.getElementById('lib').innerHTML = defs + Object.entries(ICONS).map(([k, v]) => `<symbol id="i${k}" viewBox="0 0 1024 1024">${v}</symbol>`).join('');
+const use = (k, s) => `<svg viewBox="0 0 1024 1024"${s ? ` width="${s}" height="${s}"` : ''} role="img" aria-label="Concept ${k}"><use href="#i${k}"/></svg>`;
+document.getElementById('grid').innerHTML = CONCEPTS.map(([k, name, why]) => `<div class="card"><div class="hero">${use(k)}</div>
+  <b>${k} · ${name}</b><span class="why">${why}</span>
+  <div class="sizes">${use(k, 64)}${use(k, 32)}${use(k, 16)}<small>64 · 32 · 16</small></div></div>`).join('');
+const dock = use('U1') + use('U2') + '<i></i>' + CONCEPTS.map(([k]) => use(k)).join('');
+document.getElementById('dock1').innerHTML = dock;
+document.getElementById('dock2').innerHTML = dock;
+</script>
+</body>
+</html>
