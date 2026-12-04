@@ -98,7 +98,7 @@ FIL-03.23 Owner-frame approval is separate from Spec/Verify. Static headless ill
 | MSG-FILE-INPUT | Choose one local file. Folders and links are not supported here. | User selection; no file work. |
 | MSG-FILE-PASSPHRASE | Enter a passphrase within the allowed size. | Empty/over-limit explicit user credential; no KDF. |
 | MSG-FILE-REPEAT | The passphrases do not match. | Repeat field; focus it. |
-| MSG-FILE-RECIPIENT | Add a valid native X25519 recipient key. | Invalid or unsupported explicit public key; help explains classical profile. |
+| MSG-FILE-RECIPIENT | Add a valid native recipient key. | Invalid or unsupported explicit public key, hybrid (`age1pq`) or X25519 (FIL-01.11, FIL-01.23); no "quantum" (CRY-05.18). |
 | MSG-FILE-EXISTS | A file already exists with this name. Choose a different name. | No overwrite offered; Choose Another Name… / Cancel. |
 | MSG-FILE-DESTINATION | This location cannot be used. Choose another folder and a new file name. | Unsafe path/type/access; no target changed. |
 | MSG-FILE-CHANGED | The source file changed. Choose it again and try once more. | Capture change; no output. |
