@@ -3,6 +3,7 @@
 
 mod flow;
 mod format;
+mod hybrid;
 mod limits;
 mod redteam;
 mod scratch;
@@ -18,7 +19,7 @@ use crate::decrypt::{
 use crate::encrypt::{Lock, encrypt_stream_with, seal_file_key};
 use crate::error::{Error, Failure};
 use crate::fsio::watch::{self, Event};
-use crate::keys::{Identities, Recipient};
+use crate::keys::{Identities, Key, Recipient};
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::bridge::Secret;
 use larsal_crypto::secret::{SecretBytes, SecretString};
@@ -34,6 +35,16 @@ pub(super) const ID_A: &str =
 pub(super) const ID_B: &str =
     "AGE-SECRET-KEY-1YY3ZXFP9YCNJS2F29VKZ6T30XQCNYVE5X5MRWWPE8GANC0F78AQQ2X9KSF";
 pub(super) const REC_A: &str = "age1q73he0q5yzfu3d64msd3p6rvksnrwjk3d2598mgtmlqt9wrdr37q2vrn72";
+/// A hybrid demo identity, made once by the approved peer tool's
+/// `age-keygen -pq` (E25-S4); `PQ_B` is the published testkit's.
+pub(super) const PQ_A: &str =
+    "AGE-SECRET-KEY-PQ-1AN9RMTF6X8HZWEKJCW88E002R667LR663JCKAJGHQSLTQEF0PTCQATEAR8";
+pub(super) const PQ_B: &str =
+    "AGE-SECRET-KEY-PQ-1HZLGZUPT4ETPKDEV8HSGFDCYZ4E522W0A7PU2LHT8EH9W6YLNC3SW78XKG";
+/// The start and the SHA-256 of `PQ_A`'s recipient text as the tool wrote it.
+pub(super) const PQ_A_REC_START: &str = "age1pq1p4gqp8pfp3fkj6cmffefrpqsrmsjclysy6ju5rxkexx87zvtk";
+pub(super) const PQ_A_REC_SHA256: &str =
+    "b8ec7b150e23f77cf3f178da7098a3c448152030e8f794556b4f7b2bb4e52bc4";
 /// A work factor that keeps the tests quick. Reads take it as a weak file.
 pub(super) const LOW: u8 = 4;
 pub(super) const PASS: &str = "demo passphrase";
@@ -48,7 +59,21 @@ pub(super) fn ids(text: &str) -> Identities {
 }
 
 pub(super) fn rec(identity: &str) -> Recipient {
-    Recipient(ids(identity).keys[0].public)
+    Recipient(Key::X25519(ids(identity).keys[0].public))
+}
+
+/// The recipient of a hybrid identity.
+pub(super) fn pq_rec(identity: &str) -> Recipient {
+    let public = larsal_crypto::pq::xwing_public(&ids(identity).hybrid[0]).unwrap();
+    Recipient(Key::Hybrid(public.into_boxed_slice()))
+}
+
+/// The 32 bytes of an X25519 recipient.
+pub(super) fn x25519_of(to: &Recipient) -> [u8; 32] {
+    match &to.0 {
+        Key::X25519(key) => *key,
+        Key::Hybrid(_) => panic!("an X25519 recipient"),
+    }
 }
 
 /// Bytes that do not repeat within a chunk, so a swap or a cut always shows.
@@ -168,9 +193,10 @@ pub(super) fn raw_stanza(args: &str, body: &[u8]) -> Vec<u8> {
 pub(super) fn x_stanza(file_key: &SecretBytes, to: &Recipient, seed: u8) -> Vec<u8> {
     let ephemeral = Secret::from_bytes(SecretBytes::new(vec![seed; 32])).unwrap();
     let share = ephemeral.public();
-    let shared = ephemeral.agree(&to.0).unwrap();
+    let to = x25519_of(to);
+    let shared = ephemeral.agree(&to).unwrap();
     let mut salt = share.to_vec();
-    salt.extend_from_slice(&to.0);
+    salt.extend_from_slice(&to);
     let key = wrap::hkdf_sha256(&salt, &shared, X25519_LABEL).unwrap();
     let body = seal_file_key(&key, file_key).unwrap();
     raw_stanza(&format!("X25519 {}", b64(&share)), &body)

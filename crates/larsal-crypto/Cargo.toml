@@ -63,6 +63,10 @@ aes-gcm = { workspace = true, features = ["aes", "zeroize"] }
 # E7-S1 (INT-01.49): bridge.rs, the browser bridge channel's X25519; the
 # features hpke already turns on, so the build does not change.
 x25519-dalek = { workspace = true, features = ["static_secrets", "zeroize"] }
+# E25-S4 (CRY-05.12, FIL-01.11): x-wing's rejecting decapsulation key, for the
+# file format's check of a hybrid enc (pq.rs check_enc); the copy and the
+# features hpke already turns on, so the build does not change.
+x-wing = { workspace = true, features = ["hazmat", "zeroize"] }
 
 # E22-S2 / E23-S2: defaults off; retain explicit key-state wiping.
 scrypt.workspace = true

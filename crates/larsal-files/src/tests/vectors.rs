@@ -10,9 +10,11 @@
 //!
 //! A row is compared before normalizing: the expected stage against the internal
 //! cause, the plaintext's hash, the prefix's hash, and the file key against the
-//! payload key it gives. A row the profile does not support, and a row over a
-//! limit of the cards that the corpus expects to open, are counted apart, open, and
-//! are never a pass. A row marked `armored: yes` goes through the armor route.
+//! payload key it gives. A row the profile does not support (a plugin identity),
+//! and a row over a limit of the cards that the corpus expects to open, are
+//! counted apart, open, and are never a pass. Since E25-S4 the hybrid rows are in
+//! the profile (FIL-01.23) and pass by the stage they name. A row marked
+//! `armored: yes` goes through the armor route.
 
 use super::*;
 use crate::armor::Source;
@@ -27,17 +29,21 @@ const DERIVED: &str = "testdata/derived";
 /// C2SP/CCTV at the commit `SOURCE.md` names (FIL-03.18).
 const PUBLISHED_FILES: usize = 147;
 const PUBLISHED_HASH: &str = "461c15f61ce87a16ef71f22080a5d7876a1fa21b00c62a6a077883fb4a73555b";
-/// What must pass in profile age-classic-1, by the stage each row names.
+/// What must pass in the profile, by the stage each row names: age-classic-1
+/// (LD-366) and the hybrid recipient (FIL-01.23), 128 and 19 rows.
 const PUBLISHED_PASSES: [(&str, usize); 6] = [
-    ("Success", 21),
-    ("NoMatch", 8),
+    ("Success", 26),
+    ("NoMatch", 13),
     ("HmacFailure", 1),
-    ("HeaderFailure", 53),
+    ("HeaderFailure", 62),
     ("PayloadFailure", 19),
     ("ArmorFailure", 26),
 ];
-/// Outside the profile (LD-366): recorded OPEN by name, never a pass.
-const PUBLISHED_OPEN: [&str; 19] = [
+/// Outside the profile: recorded OPEN by name, never a pass. None since E25-S4.
+const PUBLISHED_OPEN: [&str; 0] = [];
+/// The hybrid rows (FIL-01.23), OPEN until E25-S4: each reaches the stage it
+/// names, success 5, no match 5, header failure 9.
+const HYBRID_ROWS: [&str; 19] = [
     "armor_hybrid",
     "hybrid",
     "hybrid_and_x25519",
@@ -189,20 +195,9 @@ fn expected_failure(expect: Expect) -> Option<Failure> {
     }
 }
 
-/// True for a row the classical profile refuses by rule (FIL-01.20).
+/// True for a row the profile refuses by rule: a plugin identity. A hybrid
+/// stanza or identity is in the profile (FIL-01.23).
 fn outside_profile(vector: &Vector) -> Option<String> {
-    let body = &vector.body;
-    let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
-    if has(b"-> mlkem768x25519") {
-        return Some("native post-quantum recipient".into());
-    }
-    if vector
-        .identities
-        .iter()
-        .any(|i| i.starts_with("AGE-SECRET-KEY-PQ-"))
-    {
-        return Some("native post-quantum identity".into());
-    }
     if vector
         .identities
         .iter()
@@ -346,7 +341,7 @@ fn run(vector: &Vector) -> Outcome {
 
 /// A list line for a supported identity, or the row's outcome.
 fn ids_checked(identity: &str) -> Result<String, Outcome> {
-    if identity.starts_with("AGE-SECRET-KEY-PQ-") || identity.starts_with("AGE-PLUGIN-") {
+    if identity.starts_with("AGE-PLUGIN-") {
         return Err(Outcome::Unsupported(format!(
             "identity type {}",
             identity.split('1').next().unwrap_or("")
@@ -471,7 +466,7 @@ fn corpus_hash(dir: &Path) -> (usize, String) {
 /// test passes; this stream is not.
 fn print_open(open: &[(String, String)]) {
     let mut text = format!(
-        "age-testkit: {} rows OPEN, outside profile age-classic-1 (LD-366), not passes:\n",
+        "age-testkit: {} rows OPEN, outside the profile (FIL-01.1, FIL-01.23), not passes:\n",
         open.len()
     );
     for (name, why) in open {
@@ -511,7 +506,7 @@ fn fil03_t17_a_thin_or_foreign_corpus_does_not_pass() {
     check_published(&run_all(&all)).unwrap();
 
     // Only rows outside the profile: nothing fails, and it is no pass.
-    let tally = run_all(&[derived("native_pq_only")]);
+    let tally = run_all(&[plugin_row()]);
     assert!(tally.failed.is_empty());
     assert_eq!(tally.unsupported.len(), 1);
     assert!(check_published(&tally).is_err());
@@ -533,7 +528,7 @@ fn fil03_t17_a_thin_or_foreign_corpus_does_not_pass() {
 
     // One open row more.
     let mut more = all;
-    more.push(derived("native_pq_only"));
+    more.push(plugin_row());
     let why = check_published(&run_all(&more)).unwrap_err();
     assert!(why.contains("open rows"), "{why}");
 
@@ -855,24 +850,100 @@ fn fil03_t17_a_valid_prefix_is_accounted_for_and_external_output_is_zero() {
     );
 }
 
-#[test]
-fn fil03_t17_a_native_pq_row_is_recorded_open_and_never_a_pass() {
-    let vector = derived("native_pq_only");
-    assert_eq!(
-        vector.expect,
-        Expect::Success,
-        "as a published row would say"
-    );
-    let Outcome::Unsupported(why) = run(&vector) else {
-        panic!("a native post-quantum row must be counted apart");
-    };
-    assert!(why.contains("post-quantum"));
-    // Identities of those kinds are recorded the same way, with no attempt.
+/// A row of a kind the profile still leaves out: a plugin identity.
+fn plugin_row() -> Vector {
     let mut row = derived("x25519_basic");
-    row.identities = vec!["AGE-SECRET-KEY-PQ-1DEMO".to_string()];
-    assert!(matches!(run(&row), Outcome::Unsupported(_)));
     row.identities = vec!["AGE-PLUGIN-DEMO-1DEMO".to_string()];
-    assert!(matches!(run(&row), Outcome::Unsupported(_)));
+    row
+}
+
+/// The stage a row reaches, as the internal cause names it, and the SHA-256
+/// of the plaintext that came out on the way.
+fn reached(vector: &Vector) -> (String, String) {
+    let keys = Identities::from_list(vector.identities.join("\n").as_bytes()).unwrap();
+    let unlock = Unlock::Identities(&keys);
+    let mut prefix = Vec::new();
+    let stage = match snapshot(&vector.body).unlock_inner(&unlock) {
+        Err(cause) => format!("{cause:?}"),
+        Ok(unwrapped) => {
+            let mut sink = |bytes: &[u8]| {
+                prefix.extend_from_slice(bytes);
+                Ok(())
+            };
+            match unwrapped.validate_inner(&mut sink, &mut keep) {
+                Err(cause) => format!("{cause:?}"),
+                Ok(_) => "Success".to_string(),
+            }
+        }
+    };
+    (stage, hex(hash::sha256(&[&prefix]).expose()))
+}
+
+/// FIL-01.23, replacing FIL-03-T17's unsupported-PQ mapping: each published
+/// hybrid row reaches the stage it names, with the payload hash it names.
+#[test]
+fn fil01_t23_fil03_t17_the_19_hybrid_rows_reach_their_named_stage() {
+    let all = load(&folder(PUBLISHED));
+    let rows: Vec<&Vector> = all
+        .iter()
+        .filter(|v| HYBRID_ROWS.contains(&v.name.as_str()))
+        .collect();
+    assert_eq!(rows.len(), HYBRID_ROWS.len());
+    let mut table = String::from(
+        "age-testkit hybrid rows (FIL-01.23): name | stage named | stage reached | payload sha256\n",
+    );
+    let mut by_stage: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &rows {
+        assert_eq!(outside_profile(row), None, "{}", row.name);
+        assert_eq!(run(row), Outcome::Pass, "{}", row.name);
+        let (stage, sum) = reached(row);
+        let named =
+            expected_failure(row.expect).map_or("Success".to_string(), |f| format!("{f:?}"));
+        assert_eq!(stage, named, "{}", row.name);
+        if let Some(want) = &row.payload {
+            assert_eq!(sum, hex(want), "{}", row.name);
+        }
+        let shown = row
+            .payload
+            .as_ref()
+            .map_or("-".to_string(), |_| sum.clone());
+        table.push_str(&format!(
+            "  {} | {:?} | {stage} | {shown}\n",
+            row.name, row.expect
+        ));
+        *by_stage.entry(format!("{:?}", row.expect)).or_default() += 1;
+    }
+    std::io::stderr().write_all(table.as_bytes()).unwrap();
+    assert_eq!(
+        by_stage.into_iter().collect::<Vec<_>>(),
+        [
+            ("HeaderFailure".to_string(), 9),
+            ("NoMatch".to_string(), 5),
+            ("Success".to_string(), 5)
+        ]
+    );
+}
+
+#[test]
+fn fil01_t23_fil03_t17_a_hybrid_row_runs_in_profile_and_a_plugin_row_stays_open() {
+    // The derived row with a hybrid stanza whose enc is not 1,120 bytes: in the
+    // profile, a header failure before any work.
+    let vector = derived("native_pq_only");
+    assert_eq!(vector.expect, Expect::HeaderFailure);
+    assert_eq!(outside_profile(&vector), None);
+    assert_eq!(run(&vector), Outcome::Pass);
+    // A hybrid identity is tried, not counted apart: here it opens nothing.
+    let mut row = derived("x25519_basic");
+    row.identities = vec![PQ_A.to_string()];
+    row.expect = Expect::NoMatch;
+    row.payload = None;
+    row.file_key = None;
+    assert_eq!(run(&row), Outcome::Pass);
+    // A plugin identity stays outside: recorded open, never a pass.
+    let Outcome::Unsupported(why) = run(&plugin_row()) else {
+        panic!("a plugin row must be counted apart");
+    };
+    assert!(why.contains("AGE-PLUGIN-"), "{why}");
 }
 
 #[test]

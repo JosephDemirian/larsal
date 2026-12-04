@@ -121,7 +121,7 @@ pub enum FileEnd {
     },
     /// A failure or a cancel, in FIL-03's words.
     Failed {
-        /// The message's id, `MSG-FILE-…`.
+        /// The message's id, `MSG-FILE-…`, or `W-QS-07` (CRY-05.12).
         id: String,
         /// Its fixed words; never a path, a value or a system's text.
         text: String,
@@ -574,6 +574,7 @@ fn error_id(e: Error) -> &'static str {
         Error::CleanupEmpty => "MSG-FILE-CLEANUP-EMPTY",
         Error::Uncertain => "MSG-FILE-UNCERTAIN",
         Error::Cancelled => "MSG-FILE-CANCELLED",
+        Error::MixedRecipients => "W-QS-07",
     }
 }
 
@@ -757,10 +758,37 @@ pub fn file_name_suggestion(source_name: String, encrypt: bool) -> String {
     "Decrypted file".to_owned()
 }
 
-/// FIL-02.8: a valid native X25519 recipient (FIL-01.9); no lookup.
+/// FIL-02.8: a valid native recipient, hybrid or X25519 (FIL-01.9,
+/// FIL-01.23); no lookup.
 #[uniffi::export]
 pub fn file_recipient_valid(text: String) -> bool {
-    text.len() <= MAX_TEXT && Recipient::parse(text.trim()).is_ok()
+    file_recipient_kind(text) != FileRecipientKind::Invalid
+}
+
+/// What a recipient text is, for its label on the screen (CRY-05.12,
+/// FIL-01.23): W-QS-05 by a hybrid one, MSG-FILE-QUANTUM by a classical one;
+/// a list with both gets W-QS-07. Public text in, a kind out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FileRecipientKind {
+    /// Not a native recipient (FIL-01.9).
+    Invalid,
+    /// An `age1pq` recipient: `mlkem768x25519`, labelled W-QS-05.
+    QuantumSafe,
+    /// An X25519 recipient, labelled MSG-FILE-QUANTUM.
+    Classical,
+}
+
+/// The kind of one recipient text (CRY-05.12); no lookup.
+#[uniffi::export]
+pub fn file_recipient_kind(text: String) -> FileRecipientKind {
+    if text.len() > MAX_TEXT {
+        return FileRecipientKind::Invalid;
+    }
+    match Recipient::parse(text.trim()) {
+        Ok(r) if r.is_hybrid() => FileRecipientKind::QuantumSafe,
+        Ok(_) => FileRecipientKind::Classical,
+        Err(_) => FileRecipientKind::Invalid,
+    }
 }
 
 /// FIL-02.17: a file operation runs (its cleanup included).
@@ -943,6 +971,8 @@ impl Session {
 
     /// FIL-02.9, FIL-01.17: a new file key, its private string saved as a
     /// protected field of a new entry, its public recipient as a plain one.
+    /// The key is a hybrid one, `AGE-SECRET-KEY-PQ-` and `age1pq`
+    /// (CRY-05.12, FIL-01.23); its seed stays in Rust and in the vault.
     /// The recipient comes back only once the vault is saved on disk. Runs
     /// the vault's key derivation: call it off the screen thread.
     ///

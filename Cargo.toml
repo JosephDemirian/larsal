@@ -129,6 +129,9 @@ ml-dsa = { version = "=0.1.1", default-features = false }
 # larsal-crypto's known-answer tests (a dev-dependency) can run CRY-05.16's ML-KEM
 # vectors on the same copy. 14-day rule (LD-266 (5)): 0.3.4 is too young.
 ml-kem = { version = "=0.3.3", default-features = false }
+# E25-S4 (CRY-05.12): X-Wing, already in the tree through hpke; named here for
+# larsal-crypto's check of a hybrid enc (pq.rs check_enc). Same version.
+x-wing = { version = "=0.1.1", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false }
 # E7-S1 (LD-274 (1), LD-307): X25519 of the browser bridge channel (larsal-crypto bridge.rs);
 # already in the tree through hpke, with the same features.

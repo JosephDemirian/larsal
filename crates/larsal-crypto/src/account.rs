@@ -170,7 +170,7 @@ fn binding(account_id: &[u8; 16], kem_public_key: &[u8]) -> Result<Vec<u8>, Erro
 }
 
 /// Checks another account's receiving key binding (CRY-05.8, CRY-05.7): the
-/// receiving key passes [`pq::seal`]'s key check (1,216 bytes, and FIPS 203
+/// receiving key passes `pq::receiving_key`'s check (1,216 bytes, and FIPS 203
 /// section 7.2's type and modulus check on its ML-KEM part), then
 /// `kem_signature` is a composite signature by `identity_public_key` over
 /// (`sync-kem-key-v1`, `account_id`, `kem_public_key`).
@@ -196,7 +196,7 @@ pub fn check_kem_binding(
 /// True when an account's keys equal its pin (CRY-05.8, SYN-06.6,
 /// SHR-02.11): the whole 1,984-byte identity key and the whole 1,216-byte
 /// receiving key, each compared in constant time (CRY-04.11), and the
-/// receiving key passes [`pq::seal`]'s key check.
+/// receiving key passes `pq::receiving_key`'s check.
 ///
 /// Guarantees: a pin of any other size, or a receiving key that fails FIPS
 /// 203's check, never matches; the compare does not stop at the first

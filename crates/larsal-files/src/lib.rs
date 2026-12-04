@@ -1,7 +1,8 @@
 //! File encryption (E22-S3; spec FIL-01, FIL-03): one file in the public age v1
 //! format, in the passphrase mode or the public key mode. The profile is
 //! binary writes, binary and strict armor reads, one scrypt recipient or 1 to
-//! 1,024 native X25519 recipients. This crate arranges the format and the
+//! 1,024 native recipients, all X25519 or all age's hybrid `mlkem768x25519`
+//! (FIL-01.23). This crate arranges the format and the
 //! flow; every primitive and random byte comes through `larsal-crypto`, every
 //! descriptor call through `larsal-platform`.
 //!

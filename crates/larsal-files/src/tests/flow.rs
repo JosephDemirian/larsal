@@ -888,7 +888,7 @@ fn fil03_t13_the_exact_message_of_every_error() {
             Error::Passphrase,
             "Enter a passphrase within the allowed size.",
         ),
-        (Error::Recipient, "Add a valid native X25519 recipient key."),
+        (Error::Recipient, "Add a valid native recipient key."),
         (
             Error::Exists,
             "A file already exists with this name. Choose a different name.",

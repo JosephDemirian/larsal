@@ -447,8 +447,9 @@ fn fil02_t08_t09_recipients_and_a_new_file_key() {
         .find(|c| c.title == "My file key")
         .unwrap();
     assert_eq!(mine.recipient.as_deref(), Some(public.as_str()));
-    // T08: an invalid key runs nothing; two valid ones, one of them mine.
-    let other = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
+    // T08: an invalid key runs nothing; two valid ones, one of them mine (both
+    // hybrid: a list never mixes the kinds, CRY-05.12).
+    let other = generate_identity().unwrap().1.to_text().unwrap();
     assert!(!file_recipient_valid("age1notakey".into()));
     let refused =
         d.s.encrypt_file_recipients(
@@ -461,7 +462,7 @@ fn fil02_t08_t09_recipients_and_a_new_file_key() {
     assert!(matches!(refused, FileStart::Refused { .. }));
     let job = started(
         d.s.encrypt_file_recipients(
-            vec![other.into(), public.clone()],
+            vec![other, public.clone()],
             source,
             d.out(),
             "a.bin.age".into(),
@@ -479,6 +480,169 @@ fn fil02_t08_t09_recipients_and_a_new_file_key() {
         "done"
     );
     assert_eq!(std::fs::read(d.dir.join("out/a.bin")).unwrap(), plain);
+}
+
+/// CRY-05.12, FIL-01.23, CRY-05-T32 (rule 4): a new file key is a hybrid one.
+/// What crosses is its `age1pq` recipient, of the W-QS-05 kind; its
+/// `AGE-SECRET-KEY-PQ-` text stays in the vault as a protected field and is in
+/// no value that crosses: not the return, not the key choices, not a job's end
+/// by that key.
+#[test]
+fn fil01_t23_cry05_t32_a_new_file_key_is_hybrid_and_its_seed_never_crosses() {
+    let _one = serial();
+    let d = Demo::new("pq-key");
+    let public = d.s.create_file_key(d.save("PQ key")).unwrap();
+    assert!(public.starts_with("age1pq1"), "{public}");
+    assert_eq!(public.len(), 1959);
+    assert_eq!(
+        file_recipient_kind(public.clone()),
+        FileRecipientKind::QuantumSafe
+    );
+    let (disk, dv) = d.on_disk();
+    let private = disk
+        .with_vault(dv, |v| {
+            let mut stack = vec![&v.root];
+            while let Some(g) = stack.pop() {
+                stack.extend(g.groups.iter());
+                if let Some(e) = g.entries.iter().find(|e| e.value("Title") == "PQ key") {
+                    assert!(e.field(KEY_FIELD).unwrap().protected, "protected by itself");
+                    return Ok(e.value(KEY_FIELD).to_owned());
+                }
+            }
+            Err(LarsalError::UnknownEntry)
+        })
+        .unwrap();
+    assert!(
+        private.starts_with("AGE-SECRET-KEY-PQ-1"),
+        "the stored kind"
+    );
+    let seed_text = private["AGE-SECRET-KEY-PQ-1".len()..][..40].to_owned();
+    let mine = d.entry("PQ key").unwrap();
+    assert_eq!(mine.recipient.as_deref(), Some(public.as_str()));
+    let source = d.file("q.bin", &demo_bytes(5000));
+    let job = started(
+        d.s.encrypt_file_recipients(vec![public.clone()], source, d.out(), "q.age".into())
+            .unwrap(),
+    );
+    let sealed = finish(&job);
+    assert_eq!(id_of(&sealed), "done");
+    let by_key = FileCredential::Entry {
+        vault: d.v,
+        entry: mine.entry.clone(),
+    };
+    let file = d.dir.join("out/q.age").to_string_lossy().into_owned();
+    let opened = decrypt(&d, by_key, &file, "q.bin");
+    assert_eq!(id_of(&opened), "done");
+    let crossed = [
+        public,
+        format!("{:?}", d.s.file_key_choices(d.v).unwrap()),
+        format!("{mine:?}"),
+        format!("{sealed:?}"),
+        format!("{opened:?}"),
+    ];
+    for text in crossed {
+        assert!(!text.contains("AGE-SECRET-KEY"), "{text}");
+        assert!(
+            !text.to_uppercase().contains(&seed_text),
+            "the seed crossed"
+        );
+    }
+}
+
+/// CRY-05.12, FIL-01.23, CRY-05-T22: the kinds the sheet labels, and a list
+/// that mixes them, in either order, ends with W-QS-07 in CRY-05's words
+/// before any output byte.
+#[test]
+fn fil01_t23_cry05_t22_a_mixed_list_ends_with_w_qs_07_and_writes_nothing() {
+    let _one = serial();
+    let d = Demo::new("mixed");
+    let source = d.file("m.bin", &demo_bytes(5000));
+    let hybrid = generate_identity().unwrap().1.to_text().unwrap();
+    let classical = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj".to_owned();
+    let kind = |t: &str| file_recipient_kind(t.to_owned());
+    assert_eq!(kind(&hybrid), FileRecipientKind::QuantumSafe);
+    assert_eq!(
+        kind(&format!(" {hybrid}\n")),
+        FileRecipientKind::QuantumSafe
+    );
+    assert_eq!(kind(&classical), FileRecipientKind::Classical);
+    assert_eq!(kind("age1notakey"), FileRecipientKind::Invalid);
+    assert_eq!(
+        kind(&hybrid[..hybrid.len() - 1]),
+        FileRecipientKind::Invalid
+    );
+    assert!(file_recipient_valid(hybrid.clone()) && file_recipient_valid(classical.clone()));
+    for list in [
+        vec![hybrid.clone(), classical.clone()],
+        vec![classical.clone(), hybrid.clone()],
+    ] {
+        let job = started(
+            d.s.encrypt_file_recipients(list, source.clone(), d.out(), "m.age".into())
+                .unwrap(),
+        );
+        assert_eq!(
+            finish(&job),
+            FileEnd::Failed {
+                id: "W-QS-07".into(),
+                text: "A file for quantum-safe keys can't also go to older keys. Remove the older keys, or send separate files.".into(),
+                saved_key: false,
+            }
+        );
+        assert!(d.out_names().is_empty(), "{:?}", d.out_names());
+    }
+}
+
+/// FIL-01.11, FIL-01.23: a hybrid key whose X25519 part is low order (the
+/// seven encodings of RFC 7748 section 6.1 in an otherwise valid key) or one
+/// of 1,216 zero bytes is Invalid, so the sheet shows MSG-FILE-RECIPIENT and
+/// Encrypt File stays off; a list with one runs nothing.
+#[test]
+fn fil01_t11_fil01_23_a_low_order_hybrid_key_is_invalid_and_runs_nothing() {
+    let _one = serial();
+    let d = Demo::new("low-order");
+    let source = d.file("l.bin", &demo_bytes(500));
+    let good = generate_identity().unwrap().1.to_text().unwrap();
+    let key = larsal_crypto::bech32::decode_long(&good).unwrap();
+    let mut bad = vec![vec![0u8; key.len()]];
+    for point in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ] {
+        let mut one = key.clone();
+        let at = one.len() - 32;
+        for (i, byte) in one[at..].iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&point[2 * i..2 * i + 2], 16).unwrap();
+        }
+        bad.push(one);
+    }
+    // The Mac tests' text of the zero key (FileFlowTests.recipientWords).
+    assert_eq!(
+        larsal_crypto::bech32::encode_long_lower(&bad[0]).unwrap(),
+        format!("age1pq1{}tn9x8d", "q".repeat(1946))
+    );
+    for (n, key) in bad.iter().enumerate() {
+        let text = larsal_crypto::bech32::encode_long_lower(key).unwrap();
+        assert_eq!(
+            file_recipient_kind(text.clone()),
+            FileRecipientKind::Invalid,
+            "key {n}"
+        );
+        assert!(!file_recipient_valid(text.clone()), "key {n}");
+        let start =
+            d.s.encrypt_file_recipients(vec![text], source.clone(), d.out(), "l.age".into())
+                .unwrap();
+        assert!(
+            matches!(&start, FileStart::Refused { text } if text == "Add a valid native recipient key."),
+            "key {n}: {start:?}"
+        );
+        assert!(d.out_names().is_empty(), "{:?}", d.out_names());
+    }
+    assert_eq!(file_recipient_kind(good), FileRecipientKind::QuantumSafe);
 }
 
 #[test]

@@ -59,7 +59,8 @@ fn signed_part(
 /// private key ([`pq::composite_sign`]).
 ///
 /// Guarantees: a receiving key that is not a valid 1,216-byte X-Wing key is
-/// refused before any random draw, so nothing is sealed to it (CRY-05.8).
+/// refused before the encapsulation's random draw, so nothing is sealed to
+/// it (CRY-05.8).
 ///
 /// # Errors
 /// Those of [`pq::seal`] (among them [`Error::KeyLength`] for a 32-byte

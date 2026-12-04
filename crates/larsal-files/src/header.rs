@@ -7,6 +7,7 @@ use crate::armor::Source;
 use crate::error::Failure;
 use crate::limits::{MAX_HEADER, MAX_STANZAS, READ_MAX_LOG_N};
 use larsal_crypto::base64::{self, Form};
+use larsal_crypto::pq;
 use std::io::Read;
 use std::ops::Range;
 
@@ -20,6 +21,8 @@ const FOOTER_LINE: usize = 47;
 
 pub(crate) const X25519: &str = "X25519";
 pub(crate) const SCRYPT: &str = "scrypt";
+/// age's hybrid recipient type (CRY-05.12), exactly this case.
+pub(crate) const HYBRID: &str = "mlkem768x25519";
 pub(crate) const FILE_KEY: usize = 16;
 /// A wrapped file key: 16 bytes and a tag.
 pub(crate) const BODY: usize = 32;
@@ -36,6 +39,12 @@ pub(crate) enum Stanza {
     },
     X25519 {
         share: [u8; 32],
+        body: [u8; BODY],
+    },
+    /// enc is exactly 1,120 bytes and the body 32, both checked here, before
+    /// any work (CRY-05.12).
+    Hybrid {
+        enc: Box<[u8; pq::ENC]>,
         body: [u8; BODY],
     },
     Other,
@@ -168,6 +177,14 @@ fn read_stanza<R: Read>(
         let mut body = [0u8; BODY];
         read_body(src, raw, Some(&mut body))?;
         Ok(Stanza::X25519 { share, body })
+    } else if kind == HYBRID.as_bytes() {
+        let (Some(enc), None) = (args.next(), args.next()) else {
+            return Err(Failure::Header);
+        };
+        let enc = Box::new(exact::<{ pq::ENC }>(enc)?);
+        let mut body = [0u8; BODY];
+        read_body(src, raw, Some(&mut body))?;
+        Ok(Stanza::Hybrid { enc, body })
     } else {
         read_body(src, raw, None)?;
         Ok(Stanza::Other)

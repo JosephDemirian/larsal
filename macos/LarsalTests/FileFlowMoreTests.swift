@@ -103,6 +103,8 @@ extension FileSuites {
             let (_, source) = try FileDemo.folder("t22")
             let flow = FileFlow(session: window.session, vault: (window.main!.vault.id, "Personal"))
             flow.dropped([source])
+            // MSG-FILE-QUANTUM goes with a classical recipient (CRY-05.12).
+            flow.recipients = [FileFrame.classicalDemo]
             let views: [(FileFlow.Screen, String)] = [
                 (.encrypt, fileLimits),
                 (.manual, "Anyone with the encrypted file can test guesses."),

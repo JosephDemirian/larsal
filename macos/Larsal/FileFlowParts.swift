@@ -138,17 +138,25 @@ extension FileFlow {
 
 /// Recipients and file keys (FIL-02.8, FIL-02.9).
 extension FileFlow {
-    /// Encrypt is possible: every key valid and both boxes checked when
-    /// none is the user's own (FIL-02.8).
+    /// Encrypt is possible: every key valid, the kinds not mixed (W-QS-07),
+    /// and both boxes checked when none is the user's own (FIL-02.8).
     var recipientsReady: Bool {
-        !recipients.isEmpty && recipients.allSatisfy { fileRecipientValid(text: $0) } && checkedWithOwner
-            && mayNotDecrypt
+        !recipients.isEmpty && recipients.allSatisfy { fileRecipientValid(text: $0) } && !recipientsMixed
+            && checkedWithOwner && mayNotDecrypt
+    }
+
+    /// CRY-05.12: a classical X25519 recipient is in the list (MSG-FILE-QUANTUM).
+    var hasClassical: Bool { recipients.contains { fileRecipientKind(text: $0) == .classical } }
+
+    /// W-QS-07: hybrid and classical recipients in one list, as Rust reads them.
+    var recipientsMixed: Bool {
+        hasClassical && recipients.contains { fileRecipientKind(text: $0) == .quantumSafe }
     }
 
     func addRecipient() {
         let key = recipientDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard fileRecipientValid(text: key) else {
-            notice = "Add a valid native X25519 recipient key."
+            notice = "Add a valid native recipient key."
             return
         }
         notice = nil

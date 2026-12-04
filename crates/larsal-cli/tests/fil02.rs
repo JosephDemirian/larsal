@@ -938,6 +938,37 @@ fn fil02_t18_usage_errors_come_before_any_work() {
     }
 }
 
+/// CRY-05.18 (CRY-05-T28): the file encryption help, `larsal help encrypt`,
+/// ends with W-QS-06 in CRY-05's words; no other help of the tool says
+/// "quantum".
+#[test]
+fn cry05_t28_w_qs_06_is_the_encrypt_help_and_only_there() {
+    let d = Dir::new("t28help");
+    let words = "Files encrypted to a quantum-safe key use age's hybrid of X25519 and ML-KEM-768. Files encrypted with a passphrase use scrypt and ChaCha20, which known quantum attacks leave strong; the passphrase is still what protects them most.";
+    let o = d.run(&["help", "encrypt"], b"");
+    assert_eq!(o.code, Some(0), "{}", o.err);
+    assert!(o.out.ends_with(&format!("\n\n{words}\n")), "{}", o.out);
+    assert_eq!(
+        o.out.to_lowercase().matches("quantum").count(),
+        2,
+        "{}",
+        o.out
+    );
+    for args in [
+        &["help", "decrypt"][..],
+        &["--help"],
+        &["--help-all"],
+        &["help"],
+    ] {
+        let o = d.run(args, b"");
+        assert!(
+            !o.out.to_lowercase().contains("quantum"),
+            "{args:?}: {}",
+            o.out
+        );
+    }
+}
+
 /// FIL-02.18, FIL-02.19, lead's ruling 3: a passphrase typed as an argument is
 /// a usage error, before any work, and it is never printed.
 #[test]
@@ -2043,10 +2074,7 @@ fn fil02_t21_fil03_t08_fil03_t13_fil03_t14_own_words_and_exit_codes() {
     );
     assert_eq!(
         (o.code, o.err.as_str()),
-        (
-            Some(1),
-            "larsal: Add a valid native X25519 recipient key.\n"
-        )
+        (Some(1), "larsal: Add a valid native recipient key.\n")
     );
     assert!(d.scratch_left().is_empty());
 }
@@ -2161,13 +2189,15 @@ fn fil02_t21_fil03_t02_a_declined_low_work_factor_is_a_handled_cancel() {
 }
 
 /// FIL-02.22, FIL-03.21: after each success the mode's limits are said on
-/// stderr, also with `--quiet`, and nothing claims more.
+/// stderr, also with `--quiet`, and nothing claims more. A classical X25519
+/// recipient's note carries MSG-FILE-QUANTUM (CRY-05.12); the hybrid one's is
+/// `fil01_t23_cry05_t21_t22_larsal_encrypt_hybrid_notes_and_the_mixed_list`.
 #[test]
 fn fil02_t22_fil03_t21_each_success_says_its_limits() {
     let d = Dir::new("t22");
     d.put("in.bin", b"demo plain for the notes");
-    let (private, public) = identity();
-    d.put("id.txt", format!("{}\n", private.expose()).as_bytes());
+    let public = WEAK_KEY_RECIPIENT.to_owned();
+    d.put("id.txt", format!("{CLASSICAL_ID}\n").as_bytes());
     for quiet in [false, true] {
         let tail: &[&str] = if quiet {
             &["-q", "--output"]
@@ -2211,6 +2241,138 @@ fn fil02_t22_fil03_t21_each_success_says_its_limits() {
 /// larsal-files' independent writer of the format (testdata/make_derived.py,
 /// its ID_A and log_n 4), not by Larsal code.
 const WEAK_KEY_RECIPIENT: &str = "age1q73he0q5yzfu3d64msd3p6rvksnrwjk3d2598mgtmlqt9wrdr37q2vrn72";
+
+/// The classical demo identity of [`WEAK_KEY_RECIPIENT`] (make_derived.py's
+/// ID_A, the bytes 1 to 32).
+const CLASSICAL_ID: &str =
+    "AGE-SECRET-KEY-1QYPQXPQ9QCRSSZG2PVXQ6RS0ZQG3YYC5Z5TPWXQERGD3C8G7RUSQGPQYEE";
+
+/// MSG-FILE-QUANTUM and FIL-02.22's recipient line, as `larsal` prints them.
+const QUANTUM_NOTE: &str = "These public keys do not protect against a future quantum computer.\n";
+const NOT_PROOF_NOTE: &str = "This does not prove who sent the file.\n";
+
+/// W-QS-07, as `larsal` prints it.
+const MIXED_MSG: &str = "larsal: A file for quantum-safe keys can't also go to older keys. Remove the older keys, or send separate files.\n";
+
+/// The names in `d`'s folder and in `larsal`'s TMPDIR.
+fn listing(d: &Dir) -> Vec<String> {
+    let mut names: Vec<String> = ["", "tmp"]
+        .iter()
+        .flat_map(|sub| std::fs::read_dir(d.path(sub)).unwrap())
+        .map(|e| e.unwrap().path().display().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// CRY-05.12, FIL-01.23 (CRY-05-T21, CRY-05-T22, FIL-01-T23): `larsal
+/// encrypt` to an `age1pq` recipient writes one `mlkem768x25519` stanza that
+/// opens with `larsal decrypt` and its identity only, and its note leaves out
+/// MSG-FILE-QUANTUM; a classical recipient alone keeps MSG-FILE-QUANTUM; a
+/// list that mixes the two, in either order, is refused with W-QS-07 before
+/// any output: no file, no temp file, no progress line.
+#[test]
+fn fil01_t23_cry05_t21_t22_larsal_encrypt_hybrid_notes_and_the_mixed_list() {
+    let d = Dir::new("t23hybrid");
+    let plain = demo(70_000, 23);
+    d.put("in.bin", &plain);
+    let (private, public) = identity();
+    assert!(public.starts_with("age1pq1"), "{public}");
+    assert!(private.expose().starts_with("AGE-SECRET-KEY-PQ-1"));
+    d.put("pq.txt", format!("{}\n", private.expose()).as_bytes());
+    d.put("x.txt", format!("{CLASSICAL_ID}\n").as_bytes());
+    for quiet in [false, true] {
+        let out = format!("h{}.age", u8::from(quiet));
+        let mut args = vec![
+            "encrypt",
+            "in.bin",
+            "--output",
+            &out,
+            "--recipient",
+            &public,
+        ];
+        if quiet {
+            args.push("-q");
+        }
+        let o = d.run(&args, b"");
+        assert_eq!(o.code, Some(0), "{}", o.err);
+        assert!(o.err.ends_with(NOT_PROOF_NOTE), "{}", o.err);
+        assert!(!o.err.to_lowercase().contains("quantum"), "{}", o.err);
+        let file = std::fs::read(d.path(&out)).unwrap();
+        let end = file.windows(5).position(|w| w == b"\n--- ").unwrap();
+        let head = std::str::from_utf8(&file[..end]).unwrap();
+        assert_eq!(head.matches("\n-> ").count(), 1, "{head}");
+        assert!(head.contains("\n-> mlkem768x25519 "), "{head}");
+        let o = d.run(
+            &[
+                "decrypt",
+                &out,
+                "--output",
+                "h.out",
+                "--identity-file",
+                "pq.txt",
+            ],
+            b"",
+        );
+        assert_eq!(o.code, Some(0), "{}", o.err);
+        assert_eq!(std::fs::read(d.path("h.out")).unwrap(), plain);
+        std::fs::remove_file(d.path("h.out")).unwrap();
+        let o = d.run(
+            &[
+                "decrypt",
+                &out,
+                "--output",
+                "h.out",
+                "--identity-file",
+                "x.txt",
+            ],
+            b"",
+        );
+        assert_eq!(o.code, Some(1), "{}", o.err);
+        assert!(o.err.ends_with(DECRYPT_MSG), "{}", o.err);
+        assert_absent(&d.path("h.out"));
+    }
+    let o = d.run(
+        &[
+            "encrypt",
+            "in.bin",
+            "--output",
+            "c.age",
+            "--recipient",
+            WEAK_KEY_RECIPIENT,
+        ],
+        b"",
+    );
+    assert_eq!(o.code, Some(0), "{}", o.err);
+    assert!(
+        o.err.ends_with(&format!("{QUANTUM_NOTE}{NOT_PROOF_NOTE}")),
+        "{}",
+        o.err
+    );
+    let before = listing(&d);
+    for (first, second) in [
+        (public.as_str(), WEAK_KEY_RECIPIENT),
+        (WEAK_KEY_RECIPIENT, public.as_str()),
+    ] {
+        let o = d.run(
+            &[
+                "encrypt",
+                "in.bin",
+                "--output",
+                "m.age",
+                "--recipient",
+                first,
+                "--recipient",
+                second,
+            ],
+            b"",
+        );
+        assert_eq!((o.code, o.err.as_str()), (Some(1), MIXED_MSG));
+        assert!(o.out.is_empty(), "{}", o.out);
+        assert_absent(&d.path("m.age"));
+        assert_eq!(listing(&d), before);
+    }
+}
 
 /// FIL-03.2, FIL-01.16, FIL-02.21: keys from an encrypted key file with a low
 /// work factor are used only after a yes; no, or a quit signal at that

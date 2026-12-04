@@ -589,7 +589,7 @@ def no_match(o):
     o.put(n, "no match", seal_header(k, stanza([b"demo"], b"\7" * 32)) + payload(k, nonce(n), PLAIN))
     n = "native_pq_only"
     k = fk(n)
-    o.put(n, "success", seal_header(k, stanza([b"mlkem768x25519", b"demo"], b"\7" * 32)) + payload(k, nonce(n), PLAIN), PLAIN, k, comment="An unsupported recipient type: refused, never an interoperability pass.")
+    o.put(n, "header failure", seal_header(k, stanza([b"mlkem768x25519", b"demo"], b"\7" * 32)) + payload(k, nonce(n), PLAIN), comment="A hybrid stanza whose enc is not 1,120 bytes of base64: refused before any work (FIL-01.23).")
     n = "scrypt_wrong_passphrase"
     k = fk(n)
     o.put(n, "no match", seal_header(k, s_stanza(n, k)) + payload(k, nonce(n), PLAIN), passphrase="other demo passphrase")

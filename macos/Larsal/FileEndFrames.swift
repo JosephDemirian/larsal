@@ -14,7 +14,7 @@ struct FileDecryptFrame: View {
             DialogBody {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(verbatim: flow.sourceLabel).font(.sans(14, .semibold))
-                    Text(verbatim: "Native password and X25519 files · binary or armored").font(.sans(12))
+                    Text(verbatim: "Native password, hybrid and X25519 files · binary or armored").font(.sans(12))
                         .foregroundStyle(Tok.muted).lineBox(12, 16)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -153,6 +153,9 @@ struct FileCompleteFrame: View {
 
 struct FileErrorFrame: View {
     let flow: FileFlow
+    /// The decrypt end's note: every mode Larsal reads.
+    private static let modes =
+        "No readable file was saved. Supported modes: native password, hybrid and X25519; binary or armored."
 
     var body: some View {
         let decrypt = flow.readable
@@ -163,10 +166,7 @@ struct FileErrorFrame: View {
                 if flow.savedKey {
                     FileNote(text: "The passphrase is saved in your vault. No encrypted file was completed.")
                 }
-                FileNote(
-                    text: decrypt
-                        ? "No readable file was saved. Supported modes: native password and X25519; binary or armored."
-                        : "No encrypted file was saved.")
+                FileNote(text: decrypt ? Self.modes : "No encrypted file was saved.")
             }
         } foot: {
             FileButton(title: "Cancel", focus: true, role: .cancel) { flow.close() }

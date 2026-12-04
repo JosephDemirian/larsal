@@ -156,6 +156,7 @@ const CRYPTO_CRATES: &[(&str, &str)] = &[
     ("subtle", "2.6.1"),
     ("twofish", "0.8.0"),
     ("unicode-normalization", "0.1.25"),
+    ("x-wing", "0.1.1"),
     ("x25519-dalek", "3.0.0"),
     ("zeroize", "1.9.1"),
 ];

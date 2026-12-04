@@ -540,6 +540,10 @@ fn work(
         let weak_key = matches!(&credential, Credential::Identities(ids) if ids.from_weak_file());
         decrypt(source, &unlock, weak_key, guard, folder, name, &mut control)
     };
+    // CRY-05.12, FIL-01.23: MSG-FILE-QUANTUM is for classical recipients only;
+    // a list that mixes the kinds never got this far (W-QS-07).
+    let classical = matches!(&credential, Credential::Recipients(list)
+        if list.iter().any(|r| !r.is_hybrid()));
     drop(credential);
     match result {
         Ok(_) => {
@@ -549,7 +553,7 @@ fn work(
                     clean_label(OsStr::new(p.value("output").unwrap_or_default()))
                 ));
             }
-            for note in notes(p, mode) {
+            for note in notes(p, mode, classical) {
                 term::err(note);
             }
             // FIL-02.21: a line that could not be written is a failure; the
@@ -590,15 +594,18 @@ fn said_on_either(line: &str) {
 }
 
 /// What stays true after a success (FIL-02.11, FIL-02.22, MSG-FILE-LIMITS,
-/// MSG-FILE-QUANTUM): said every time, also with `--quiet`.
-fn notes(p: &Parsed, mode: Mode) -> &'static [&'static str] {
+/// MSG-FILE-QUANTUM for classical recipients, CRY-05.12): said every time,
+/// also with `--quiet`.
+fn notes(p: &Parsed, mode: Mode, classical: bool) -> &'static [&'static str] {
     if p.cmd.name == "decrypt" {
         &["The saved file is not encrypted. Keep it somewhere private."]
-    } else if mode == Mode::Recipients {
+    } else if mode == Mode::Recipients && classical {
         &[
             "These public keys do not protect against a future quantum computer.",
             "This does not prove who sent the file.",
         ]
+    } else if mode == Mode::Recipients {
+        &["This does not prove who sent the file."]
     } else {
         &[
             "No server is contacted. Anyone with this encrypted file can test passphrase guesses. Names, sizes and dates may still be visible.",

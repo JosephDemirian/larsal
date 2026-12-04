@@ -797,7 +797,8 @@ fn t08_weak_ed25519_half_is_refused() {
 /// module of larsal-crypto names ml_dsa or a composite half. E25-S3 adds one
 /// test-only function (CRY-05 T29's KEM shared secret, under its cfg line),
 /// makes T10's decapsulation count crate-wide in test builds only, and shares
-/// `seal`'s receiving key check crate-wide (the account keys' checks).
+/// the decode that starts `seal`'s receiving key check crate-wide (the
+/// account keys' checks).
 #[test]
 fn t09_no_standalone_half_in_the_api() {
     let source = include_str!("../pq.rs");
@@ -812,7 +813,9 @@ fn t09_no_standalone_half_in_the_api() {
             "xwing_keypair",
             "xwing_public",
             "seal",
+            "check_public",
             "open",
+            "check_enc",
             "kem_shared_secret",
             "identity_keypair",
             "identity_public",
@@ -913,6 +916,45 @@ fn t10_round_trip_info_and_enc() {
     assert_eq!(probe::take(), 0);
 }
 
+/// CRY-05.12, FIL-01.11: an enc whose X25519 part is a low-order point is
+/// refused before anything opens, by the vendored X-Wing's rejecting key; a
+/// good enc passes, and a changed ML-KEM part is no reason to refuse here
+/// (FIPS 203's implicit rejection: the tag fails later, in `open`).
+#[test]
+fn cry05_12_check_enc_refuses_a_non_contributory_x25519_part() {
+    let (seed, pk) = xwing_keypair().unwrap();
+    let (enc, ct) = seal(&pk, b"i", b"demo").unwrap();
+    assert_eq!(check_enc(&seed, &enc), Ok(()));
+    // The X25519 share is enc's last 32 bytes. Zero and one are low-order
+    // points (RFC 7748 section 6.1); so is the order-8 point below.
+    let order_8 = hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800");
+    for low in [vec![0u8; 32], [&[1u8][..], &[0; 31]].concat(), order_8] {
+        let mut bad = enc.clone();
+        bad[ENC - 32..].copy_from_slice(&low);
+        assert_eq!(check_enc(&seed, &bad), Err(Error::WrapInvalid));
+        assert_eq!(open(&seed, &bad, b"i", &ct).err(), Some(Error::WrapInvalid));
+    }
+    // A changed ML-KEM byte is contributory: refused only by the tag.
+    let mut changed = enc.clone();
+    changed[7] ^= 0x01;
+    assert_eq!(check_enc(&seed, &changed), Ok(()));
+    assert_eq!(
+        open(&seed, &changed, b"i", &ct).err(),
+        Some(Error::WrapInvalid)
+    );
+    // Lengths.
+    for bad in [&enc[..ENC - 1], &[&enc[..], &[0]].concat()[..], &enc[..32]] {
+        assert_eq!(
+            check_enc(&seed, bad),
+            Err(Error::WrapInvalid),
+            "{}",
+            bad.len()
+        );
+    }
+    let short = SecretBytes::new(seed.expose()[..31].to_vec());
+    assert_eq!(check_enc(&short, &enc), Err(Error::KeyLength));
+}
+
 /// A copy of `pk` with ML-KEM coefficient 0 set to `value` (12-bit little
 /// endian, FIPS 203 ByteEncode_12).
 fn with_first_coefficient(pk: &[u8], value: u16) -> Vec<u8> {
@@ -948,6 +990,57 @@ fn t11_bad_keys_refused_before_any_draw() {
     assert_eq!(draws.get(), 0, "a refused key reached the draw");
     // Control: 3,328 is the largest coefficient the check takes.
     assert!(seal_with(counted(&draws), &max, b"i", &[], b"demo").is_ok());
+    assert_eq!(draws.get(), 1);
+}
+
+/// The seven low-order X25519 encodings of RFC 7748 section 6.1 (the points
+/// of order 1, 2, 4 and 8 and their non-canonical forms), as the bridge's
+/// and the X25519 file tests list them.
+const LOW_ORDER: [&str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+/// FIL-01.11, CRY-05.3 (E25-S4 C1-F1): a public key whose X25519 part is a
+/// low-order point, also with bit 255 set (X25519 ignores it, RFC 7748
+/// section 5), and the key of 1,216 zero bytes are refused by
+/// `check_public` and by `seal` before the encapsulation's draw.
+#[test]
+fn cry05_t11_fil01_11_a_low_order_x25519_part_is_refused_before_the_encapsulation_draw() {
+    let (_, pk) = xwing_keypair().unwrap();
+    let draws = Rc::new(Cell::new(0));
+    let mut bad = vec![("1,216 zero bytes".to_string(), vec![0u8; PUBLIC_KEY])];
+    for point in LOW_ORDER {
+        for top in [0u8, 0x80] {
+            let mut key = pk.clone();
+            key[PUBLIC_KEY - 32..].copy_from_slice(&hex(point));
+            key[PUBLIC_KEY - 1] |= top;
+            bad.push((format!("{point} top {top:#04x}"), key));
+        }
+    }
+    for (what, key) in &bad {
+        assert_eq!(check_public(key), Err(Error::WrapInvalid), "{what}");
+        assert_eq!(
+            seal_with(counted(&draws), key, b"i", &[], b"demo").err(),
+            Some(Error::WrapInvalid),
+            "{what}"
+        );
+        assert_eq!(
+            seal(key, b"i", b"demo").err(),
+            Some(Error::WrapInvalid),
+            "{what}"
+        );
+    }
+    assert_eq!(draws.get(), 0, "a low-order key reached the draw");
+    // Control: the real key passes, and is sealed to with one draw.
+    assert_eq!(check_public(&pk), Ok(()));
+    assert_eq!(check_public(&pk[1..]), Err(Error::KeyLength));
+    assert!(seal_with(counted(&draws), &pk, b"i", &[], b"demo").is_ok());
     assert_eq!(draws.get(), 1);
 }
 

@@ -14,9 +14,12 @@ pub enum Error {
     Input,
     /// MSG-FILE-PASSPHRASE: an empty or over-limit passphrase; no KDF ran.
     Passphrase,
-    /// MSG-FILE-RECIPIENT: a recipient key is not a valid native X25519 key,
-    /// or the list is empty or too long.
+    /// MSG-FILE-RECIPIENT: a recipient key is not a valid native key, or the
+    /// list is empty or too long.
     Recipient,
+    /// W-QS-07 (CRY-05.12, CRY-05.18): the list mixes hybrid and X25519
+    /// recipients. Refused before any work: nothing was written.
+    MixedRecipients,
     /// MSG-FILE-EXISTS: the chosen output name is taken. Nothing was changed.
     Exists,
     /// MSG-FILE-DESTINATION: the chosen folder or name cannot be used.
@@ -51,7 +54,10 @@ impl std::fmt::Display for Error {
             }
             Self::Input => "Choose one local file. Folders and links are not supported here.",
             Self::Passphrase => "Enter a passphrase within the allowed size.",
-            Self::Recipient => "Add a valid native X25519 recipient key.",
+            Self::Recipient => "Add a valid native recipient key.",
+            Self::MixedRecipients => {
+                "A file for quantum-safe keys can't also go to older keys. Remove the older keys, or send separate files."
+            }
             Self::Exists => "A file already exists with this name. Choose a different name.",
             Self::Destination => {
                 "This location cannot be used. Choose another folder and a new file name."

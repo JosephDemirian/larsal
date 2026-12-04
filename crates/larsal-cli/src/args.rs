@@ -933,8 +933,15 @@ pub fn command_help(c: &Cmd) -> String {
         s.push_str(&format!("  {name:<34} {}\n", o.help));
     }
     s.push_str(&format!("  {:<34} {}\n", "-h, --help", "Show this help."));
+    if c.name == "encrypt" {
+        // W-QS-06 (CRY-05.18): the file encryption help's words.
+        s.push_str(&format!("\n{QUANTUM_HELP}\n"));
+    }
     s
 }
+
+/// W-QS-06, exactly as CRY-05 says.
+const QUANTUM_HELP: &str = "Files encrypted to a quantum-safe key use age's hybrid of X25519 and ML-KEM-768. Files encrypted with a passphrase use scrypt and ChaCha20, which known quantum attacks leave strong; the passphrase is still what protects them most.";
 
 #[cfg(test)]
 mod tests {

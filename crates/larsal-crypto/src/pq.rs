@@ -50,9 +50,11 @@
 //! crate-wide in test builds, for the wrap record's tests, and
 //! `kem_shared_secret` exists only in larsal-crypto's own tests and with the
 //! `test-kem-secret` feature, which only test builds turn on (CRY-05 T29).
-//! Crate-wide (E25-S3): `receiving_key`, [`seal`]'s check of another
-//! party's receiving key, which the account keys' checks share.
+//! Crate-wide (E25-S3): `receiving_key`, the decode that starts [`seal`]'s
+//! and [`check_public`]'s check of another party's receiving key (E25-S4),
+//! which the account keys' checks share.
 
+use crate::bridge::Secret;
 use crate::random::{self, Prepared};
 use crate::secret::{SecretBytes, scrubbed_thread};
 use crate::{Error, hash, sign};
@@ -148,8 +150,10 @@ fn xwing_public_in(seed: &[u8], public: &mut [u8]) -> Result<(), Error> {
 /// Another party's receiving key, decoded (CRY-05.3; CRY-05's edge cases):
 /// exactly 1,216 bytes, and the vendored X-Wing decode, which runs FIPS 203
 /// section 7.2's encapsulation key check on the ML-KEM part (type check, and
-/// the modulus check ByteEncode12(ByteDecode12(ek)) = ek). [`seal`] and the
-/// account keys' binding check and pin compare (E25-S3) all go through it.
+/// the modulus check ByteEncode12(ByteDecode12(ek)) = ek). [`seal`] and
+/// [`check_public`] (through `public_key`, which then checks the X25519 part,
+/// E25-S4) and the account keys' binding check and pin compare (E25-S3) all
+/// go through it.
 ///
 /// # Errors
 /// [`Error::KeyLength`] for a key that is not 1,216 bytes;
@@ -165,17 +169,46 @@ pub(crate) fn receiving_key(recipient: &[u8]) -> Result<PublicKey, Error> {
 /// (RFC 9180 `SealBase` with [`SUITE`]), and returns enc (1,120 bytes) and
 /// the ciphertext (plaintext plus a 16-byte tag).
 ///
-/// Guarantees: the key is checked before any random draw: 1,216 bytes, and
-/// its ML-KEM part passes FIPS 203 section 7.2's encapsulation key check.
+/// Guarantees: the key is checked as [`check_public`] says before the
+/// encapsulation's random draw, so a refused key is never encapsulated to.
 ///
 /// # Errors
 /// [`Error::TooLarge`] for a plaintext over [`MAX_PLAINTEXT`] or an info over
 /// [`MAX_INFO`], before any work; [`Error::KeyLength`] for a key that is not
 /// 1,216 bytes; [`Error::WrapInvalid`] for a key whose ML-KEM part fails the
-/// check, or when the system cannot start the call's worker thread;
-/// [`Error::RandomSource`] if the random source fails.
+/// check or whose X25519 part is low order, or when the system cannot start
+/// the call's worker thread; [`Error::RandomSource`] if the random source
+/// fails.
 pub fn seal(recipient: &[u8], info: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
     seal_with(random::bytes, recipient, info, &[], plaintext)
+}
+
+/// Checks a receiving public key the way [`seal`] does before it
+/// encapsulates, for a recipient the moment it is read (FIL-01.11,
+/// FIL-01.23): exactly 1,216 bytes; its ML-KEM part passes FIPS 203 section
+/// 7.2's encapsulation key check (the vendored decode); its X25519 part is
+/// contributory: X25519 of a fresh secret with it is not all zero bytes, the
+/// agreement and the rule of the X25519 file writer
+/// ([`Secret::agree`] returns `None`), so every low-order point is refused
+/// (RFC 7748 section 6.1).
+///
+/// # Errors
+/// [`Error::KeyLength`] for a key that is not 1,216 bytes;
+/// [`Error::WrapInvalid`] for a key whose ML-KEM part fails the check or
+/// whose X25519 part is low order; [`Error::RandomSource`] if the random
+/// source fails.
+pub fn check_public(recipient: &[u8]) -> Result<(), Error> {
+    public_key(recipient).map(|_| ())
+}
+
+/// The vendored public key of [`check_public`]'s checked bytes.
+fn public_key(recipient: &[u8]) -> Result<PublicKey, Error> {
+    let key = receiving_key(recipient)?;
+    let (_, x25519) = recipient.split_last_chunk::<32>().ok_or(Error::KeyLength)?;
+    if Secret::generate()?.agree(x25519).is_none() {
+        return Err(Error::WrapInvalid);
+    }
+    Ok(key)
 }
 
 /// [`seal`] with `draw` for the 64 encapsulation bytes (`random::bytes` in
@@ -191,7 +224,7 @@ fn seal_with(
     if plaintext.len() > MAX_PLAINTEXT || info.len() > MAX_INFO {
         return Err(Error::TooLarge);
     }
-    let recipient = receiving_key(recipient)?;
+    let recipient = public_key(recipient)?;
     let mut rng = Prepared::new(draw(ENCAP_RANDOMNESS)?);
     let mut ct = vec![0u8; plaintext.len()];
     // The ephemeral X-Wing keys and the shared secret are inline values.
@@ -299,6 +332,33 @@ fn open_in(
         tag,
     )
     .map_err(|_| Error::WrapInvalid)
+}
+
+/// Checks `enc` against the receiving key's 32-byte seed the way age's
+/// hybrid recipient asks before it opens anything (C2SP age spec,
+/// `mlkem768x25519`; FIL-01.11): the X25519 part of the decapsulation must
+/// be contributory, not the all-zero value a low-order share gives (RFC 7748
+/// section 6.1). The vendored X-Wing's own rejecting key makes the check.
+/// It opens nothing: [`open`] then runs as for any other caller.
+///
+/// # Errors
+/// [`Error::KeyLength`] for a seed that is not 32 bytes;
+/// [`Error::WrapInvalid`] for an enc that is not 1,120 bytes or whose
+/// X25519 part is not contributory, also when the system cannot start the
+/// call's worker thread.
+pub fn check_enc(seed: &SecretBytes, enc: &[u8]) -> Result<(), Error> {
+    let seed: &[u8; SEED] = seed.expose().try_into().map_err(|_| Error::KeyLength)?;
+    let enc = x_wing::Ciphertext::try_from(enc).map_err(|_| Error::WrapInvalid)?;
+    scrubbed_thread(Error::WrapInvalid, || check_enc_in(seed, &enc))?
+}
+
+/// The secret work of [`check_enc`], on its worker thread.
+fn check_enc_in(seed: &[u8; SEED], enc: &x_wing::Ciphertext) -> Result<(), Error> {
+    use x_wing::TryDecapsulate as _;
+    let key = x_wing::DecapsulationKeyRejectNonContrib::from(*seed);
+    key.try_decapsulate(enc)
+        .map(|_| ())
+        .map_err(|_| Error::WrapInvalid)
 }
 
 /// Tests only (E25-S3, CRY-05 T29): the 32-byte X-Wing shared secret that

@@ -142,9 +142,11 @@ struct FileRecipientsFrame: View {
             DialogBody {
                 FileSourcePanel(flow: flow)
                 ForEach(Array(flow.recipients.enumerated()), id: \.element) { index, key in
+                    // W-QS-05 by a hybrid recipient (CRY-05.12).
                     FileField(
                         label: "Recipient · \(index + 1)", value: key,
-                        help: "Public key · review the full value, not only the label"
+                        help: (fileRecipientKind(text: key) == .quantumSafe ? quantumSafeKey : "Public key")
+                            + " · review the full value, not only the label"
                     )
                     .padding(.bottom, 12)
                 }
@@ -177,15 +179,13 @@ struct FileRecipientsFrame: View {
                     .buttonStyle(Btn(size: .large))
                     .fixedSize()
                 }
+                if flow.recipientsMixed { FileWarn(lines: [mixedRecipients]) }
                 CheckRow(title: "I checked this key with its owner.", isOn: $flow.checkedWithOwner).padding(.top, 16)
                 CheckRow(title: "I understand I may not be able to decrypt this file.", isOn: $flow.mayNotDecrypt)
                     .padding(.top, 10)
                 FileNotice(flow: flow)
-                FileNote(
-                    text:
-                        "These public keys do not protect against a future quantum computer. "
-                        + "This does not prove who sent the file."
-                )
+                // MSG-FILE-QUANTUM only by a classical recipient (CRY-05.12).
+                FileNote(text: flow.hasClassical ? fileQuantum + " " + notProof : notProof)
             }
         } foot: {
             FileButton(title: "Cancel", role: .cancel) { flow.cancel() }
@@ -209,6 +209,8 @@ struct FileKeyFrame: View {
                     InputBox { PlainField(prompt: "My file key", text: $flow.keyTitle, label: "Entry title") }
                 }
                 FileField(label: "Save in", value: flow.vault?.name ?? "").padding(.top, 16)
+                // W-QS-05: a new file key is a hybrid one (CRY-05.12, FIL-01.23).
+                FileField(label: "Key type", value: quantumSafeKey).padding(.top, 16)
                 FileNotice(flow: flow)
                 FileNote(
                     text:

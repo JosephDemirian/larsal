@@ -259,5 +259,107 @@ extension FileSuites {
             try await FileDemo.settled(flow)
             #expect(flow.screen == .complete)
         }
+
+        // A new file key and an age1pq recipient show W-QS-05, a classical one
+        // MSG-FILE-QUANTUM, and a mixed list W-QS-07 with nothing written.
+        @Test(
+            "FIL-01-T23 CRY-05-T32 T22: W-QS-05 by age1pq and a new key, MSG-FILE-QUANTUM by X25519, W-QS-07 if mixed"
+        )
+        func quantumLabels() async throws {
+            let window = try ParityDemo.window("files-t32")
+            let (folder, source) = try FileDemo.folder("t32")
+            let flow = FileFlow(session: window.session, vault: (window.main!.vault.id, "Personal"))
+            flow.dropped([source])
+            flow.mode = .recipients
+            func shown() -> [String] {
+                let host = QrDemo.placed(NSHostingView(rootView: FileDialog(flow: flow)))
+                host.layoutSubtreeIfNeeded()
+                return QrDemo.texts(host)
+            }
+            flow.screen = .key
+            #expect(shown().contains(quantumSafeKey))
+            flow.keyTitle = "Demo file key t32"
+            await flow.createKey()
+            let made = try #require(flow.recipients.first)
+            #expect(made.hasPrefix("age1pq1") && made.count == 1_959)
+            #expect(fileRecipientKind(text: made) == .quantumSafe)
+            #expect(flow.screen == .recipients)
+            var texts = shown()
+            #expect(texts.contains { $0.hasPrefix(quantumSafeKey + " · ") })
+            #expect(!texts.contains { $0.contains(fileQuantum) })
+            #expect(!texts.contains { $0.contains("AGE-SECRET-KEY") })
+            flow.recipients = [FileFrame.classicalDemo]
+            texts = shown()
+            #expect(texts.contains { $0.contains(fileQuantum) })
+            #expect(!texts.contains { $0.contains(quantumSafeKey + " · ") })
+            flow.recipients = [made, FileFrame.classicalDemo]
+            flow.checkedWithOwner = true
+            flow.mayNotDecrypt = true
+            #expect(flow.recipientsMixed && !flow.recipientsReady)
+            #expect(shown().contains { $0.contains(mixedRecipients) })
+            flow.encrypt()
+            #expect(flow.job == nil)
+            #expect(try FileDemo.names(folder) == ["Mountain photo.jpg"])
+            // The engine refuses the same list, in the same words, before any byte.
+            let start = try window.session.encryptFileRecipients(
+                recipients: [FileFrame.classicalDemo, made], source: source.path, folder: folder.path, name: "m.age")
+            guard case .started(let job) = start else {
+                Issue.record("not started: \(start)")
+                return
+            }
+            // The flow reads the job until it ends, as the sheet does: no clock bound.
+            await flow.follow(job)
+            guard case .failed(let id, let text, _) = flow.end else {
+                Issue.record("not refused: \(String(describing: flow.end))")
+                return
+            }
+            #expect(id == "W-QS-07" && text == mixedRecipients && flow.screen == .error)
+            #expect(try FileDemo.names(folder) == ["Mountain photo.jpg"])
+            flow.recipients = [made, FileFrame.quantumDemo]
+            #expect(!flow.recipientsMixed && flow.recipientsReady)
+            flow.cancel()
+        }
+
+        // Any key that is not valid, a cut hybrid one and the hybrid key of 1,216
+        // zero bytes (FIL-01.11: its X25519 part is low order) included, gets the one
+        // MSG-FILE-RECIPIENT, in the engine's words; a valid one of each kind is added.
+        @Test("FIL-03-T13 FIL-01.11 MSG-FILE-RECIPIENT: Add Recipient… says the engine's words for any invalid key")
+        func recipientWords() throws {
+            let window = try ParityDemo.window("files-recipient-words")
+            let (folder, source) = try FileDemo.folder("recipient-words")
+            let flow = FileFlow(session: window.session, vault: (window.main!.vault.id, "Personal"))
+            flow.dropped([source])
+            flow.mode = .recipients
+            let cut = String(FileFrame.quantumDemo.dropLast())
+            // Its text, as larsal-ffi's fil01_t11_fil01_23 test writes it.
+            let zero = "age1pq1" + String(repeating: "q", count: 1_946) + "tn9x8d"
+            #expect(zero.count == 1_959 && fileRecipientKind(text: zero) == .invalid)
+            flow.recipients = [zero]
+            flow.checkedWithOwner = true
+            flow.mayNotDecrypt = true
+            #expect(!flow.recipientsReady)
+            flow.recipients = []
+            for bad in ["age1notakey", cut, zero, FileFrame.classicalDemo.uppercased() + "Q"] {
+                flow.recipientDraft = bad
+                flow.addRecipient()
+                #expect(flow.recipients.isEmpty)
+                #expect(flow.notice == "Add a valid native recipient key.")
+                let start = try window.session.encryptFileRecipients(
+                    recipients: [bad], source: source.path, folder: folder.path, name: "r.age")
+                guard case .refused(let text) = start else {
+                    Issue.record("not refused: \(start)")
+                    continue
+                }
+                #expect(flow.notice == text)
+            }
+            for good in [FileFrame.quantumDemo, FileFrame.classicalDemo] {
+                flow.recipientDraft = good
+                flow.addRecipient()
+                #expect(flow.notice == nil)
+            }
+            #expect(flow.recipients == [FileFrame.quantumDemo, FileFrame.classicalDemo])
+            #expect(try FileDemo.names(folder) == ["Mountain photo.jpg"])
+            flow.cancel()
+        }
     }
 }

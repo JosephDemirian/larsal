@@ -2,18 +2,19 @@
 //! key derivation come first, so a failure there leaves no output at all.
 
 use crate::decrypt::{
-    HEADER_LABEL, NONCE, PAYLOAD_LABEL, X25519_LABEL, ZERO_NONCE, check_passphrase, derive_wrap_key,
+    HEADER_LABEL, HYBRID_LABEL, NONCE, PAYLOAD_LABEL, X25519_LABEL, ZERO_NONCE, check_passphrase,
+    derive_wrap_key,
 };
 use crate::error::{Error, Failure};
 use crate::fsio::{Holds, NewOutput, OutputFolder, SourceFile};
-use crate::header::{self, BODY, FILE_KEY, SALT, SCRYPT, X25519};
-use crate::keys::Recipient;
+use crate::header::{self, BODY, FILE_KEY, HYBRID, SALT, SCRYPT, X25519};
+use crate::keys::{Key, Recipient};
 use crate::limits::{MAX_RECIPIENTS, WRITE_LOG_N};
 use crate::{Control, Phase, payload};
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::bridge::Secret;
 use larsal_crypto::secret::{SecretBytes, SecretString};
-use larsal_crypto::{aead, mac, random, wrap};
+use larsal_crypto::{aead, mac, pq, random, wrap};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -22,8 +23,9 @@ use std::io::{Read, Write};
 pub enum Lock<'a> {
     /// One passphrase: exactly one scrypt stanza (FIL-01.4).
     Passphrase(&'a SecretString),
-    /// 1 to 1,024 distinct native recipients, each opening the same file. No
-    /// recovery key is added: the sender may not be able to reopen the file.
+    /// 1 to 1,024 distinct native recipients, each opening the same file, all
+    /// hybrid or all X25519 (CRY-05.12). No recovery key is added: the sender
+    /// may not be able to reopen the file.
     Recipients(&'a [Recipient]),
 }
 
@@ -57,9 +59,15 @@ fn prepare(draw: Draw<'_>, lock: &Lock<'_>, log_n: u8) -> Result<Prepared, Error
             BTreeSet::new()
         }
         Lock::Recipients(list) => {
-            let distinct: BTreeSet<Recipient> = list.iter().copied().collect();
+            let distinct: BTreeSet<Recipient> = list.iter().cloned().collect();
             if distinct.is_empty() || distinct.len() > MAX_RECIPIENTS {
                 return Err(Error::Recipient);
+            }
+            // Never both: a classical stanza would let a future attacker open
+            // a file meant for quantum-safe keys (CRY-05.12, W-QS-07).
+            let hybrid = distinct.iter().filter(|r| r.is_hybrid()).count();
+            if hybrid != 0 && hybrid != distinct.len() {
+                return Err(Error::MixedRecipients);
             }
             distinct
         }
@@ -75,16 +83,10 @@ fn prepare(draw: Draw<'_>, lock: &Lock<'_>, log_n: u8) -> Result<Prepared, Error
         header::push_stanza(&mut head, &[SCRYPT, &salt_text, &cost], &body);
     }
     for recipient in &recipients {
-        let ephemeral =
-            Secret::from_bytes(draw(32).map_err(|_| Error::Io)?).map_err(|_| Error::Io)?;
-        let share = ephemeral.public();
-        let shared = ephemeral.agree(&recipient.0).ok_or(Error::Recipient)?;
-        let mut salt = share.to_vec();
-        salt.extend_from_slice(&recipient.0);
-        let wrap = wrap::hkdf_sha256(&salt, &shared, X25519_LABEL).map_err(|_| Error::Io)?;
-        let body = seal_file_key(&wrap, &file_key)?;
-        let share_text = base64::encode(Form::Unpadded, &share);
-        header::push_stanza(&mut head, &[X25519, &share_text], &body);
+        match &recipient.0 {
+            Key::X25519(key) => x25519_stanza(draw, &mut head, key, &file_key)?,
+            Key::Hybrid(key) => hybrid_stanza(&mut head, key, &file_key)?,
+        }
     }
     header::push_footer(&mut head);
     let mac_key = wrap::hkdf_sha256(&[], &file_key, HEADER_LABEL).map_err(|_| Error::Io)?;
@@ -95,6 +97,38 @@ fn prepare(draw: Draw<'_>, lock: &Lock<'_>, log_n: u8) -> Result<Prepared, Error
     let payload_key =
         wrap::hkdf_sha256(nonce.expose(), &file_key, PAYLOAD_LABEL).map_err(|_| Error::Io)?;
     Ok(Prepared { head, payload_key })
+}
+
+fn x25519_stanza(
+    draw: Draw<'_>,
+    head: &mut Vec<u8>,
+    key: &[u8; 32],
+    file_key: &SecretBytes,
+) -> Result<(), Error> {
+    let ephemeral = Secret::from_bytes(draw(32).map_err(|_| Error::Io)?).map_err(|_| Error::Io)?;
+    let share = ephemeral.public();
+    let shared = ephemeral.agree(key).ok_or(Error::Recipient)?;
+    let mut salt = share.to_vec();
+    salt.extend_from_slice(key);
+    let wrap = wrap::hkdf_sha256(&salt, &shared, X25519_LABEL).map_err(|_| Error::Io)?;
+    let body = seal_file_key(&wrap, file_key)?;
+    let share_text = base64::encode(Form::Unpadded, &share);
+    header::push_stanza(head, &[X25519, &share_text], &body);
+    Ok(())
+}
+
+/// `-> mlkem768x25519 <enc>`: HPKE SealBase of the file key with suite
+/// [25722, 1, 3], info [`HYBRID_LABEL`] and empty associated data (CRY-05.12).
+/// The encapsulation's 64 bytes come from larsal-crypto's own random source.
+fn hybrid_stanza(head: &mut Vec<u8>, key: &[u8], file_key: &SecretBytes) -> Result<(), Error> {
+    let (enc, sealed) = pq::seal(key, HYBRID_LABEL, file_key.expose()).map_err(|e| match e {
+        larsal_crypto::Error::RandomSource => Error::Io,
+        _ => Error::Recipient,
+    })?;
+    let body: [u8; BODY] = sealed.as_slice().try_into().map_err(|_| Error::Io)?;
+    let enc_text = base64::encode(Form::Unpadded, &enc);
+    header::push_stanza(head, &[HYBRID, &enc_text], &body);
+    Ok(())
 }
 
 /// Encrypts `input` to `output` as a stream in the binary format, with fresh

@@ -257,7 +257,7 @@ fn fil01_t05_empty_passphrase_is_refused_with_no_key_derivation() {
 #[test]
 fn fil01_t08_each_recipient_opens_alone_and_nothing_hidden_is_added() {
     let (a, b) = (rec(ID_A), rec(ID_B));
-    let file = seal_to(PLAIN, &[a, b]);
+    let file = seal_to(PLAIN, &[a.clone(), b]);
     assert_eq!(stanzas_of(&file).len(), 2, "exactly the recipients named");
     for id in [ID_A, ID_B] {
         let keys = ids(id);
@@ -267,7 +267,7 @@ fn fil01_t08_each_recipient_opens_alone_and_nothing_hidden_is_added() {
     let keys = Identities::single(&third).unwrap();
     assert_eq!(refused(&file, &Unlock::Identities(&keys)), Failure::NoMatch);
     assert_eq!(
-        stanzas_of(&seal_to(PLAIN, &[a, a])).len(),
+        stanzas_of(&seal_to(PLAIN, &[a.clone(), a])).len(),
         1,
         "same key once"
     );
@@ -349,7 +349,7 @@ fn fil01_t11_low_order_share_and_one_bit_bad_mac_are_generic() {
         crate::encrypt_stream(
             &mut &*PLAIN,
             &mut out,
-            &Lock::Recipients(&[Recipient([0; 32])]),
+            &Lock::Recipients(&[Recipient(crate::keys::Key::X25519([0; 32]))]),
             &mut keep,
         ),
         Err(Error::Recipient)
@@ -675,26 +675,6 @@ fn fil01_t19_import_boundary_and_no_secret_in_debug() {
 }
 
 #[test]
-fn fil01_t20_native_pq_is_refused_with_no_fallback() {
-    // Public and private text of the native hybrid form: never accepted, and
-    // nothing is tried in its place.
-    assert_eq!(
-        Recipient::parse("age1pq1q73he0q5yzfu3d64msd3p6rvksnrwjk3d2598mgtmlqt9wrdr37q2vrn72"),
-        Err(Error::Recipient)
-    );
-    assert_eq!(
-        Identities::single(&secret("AGE-SECRET-KEY-PQ-1QQQQQQQQQQ")).map(|_| ()),
-        Err(Error::Decrypt)
-    );
-    let file_key = demo_file_key();
-    let stanza = raw_stanza("mlkem768x25519 demo", &[9; 1000]);
-    let mut file = sealed_header(&file_key, &stanza);
-    file.extend(payload_of(&payload_key(&file_key, &NONCE), &NONCE, PLAIN));
-    let keys = identity_a();
-    assert_eq!(refused(&file, &Unlock::Identities(&keys)), Failure::NoMatch);
-}
-
-#[test]
 fn fil01_t21_a_replacement_opens_and_says_nothing_of_a_sender() {
     let keys = identity_a();
     let unlock = Unlock::Identities(&keys);
@@ -821,7 +801,7 @@ fn fil01_t03_every_encryption_has_its_own_file_key() {
     let by_phrase = Lock::Passphrase(&phrase);
     let two = [rec(ID_A), rec(ID_B)];
     let by_two = Lock::Recipients(&two);
-    let mut sorted = two;
+    let mut sorted = two.clone();
     sorted.sort();
     let id_a_at = sorted.iter().position(|r| *r == two[0]).unwrap();
     let of_two = |file: &[u8]| file_key_of_stanza(&stanzas_of(file)[id_a_at], ID_A);
@@ -864,10 +844,10 @@ fn fil01_t03_both_public_roads_draw_from_the_one_generator() {
 #[test]
 fn fil01_t03_every_stanza_has_its_own_ephemeral_key_over_the_one_file_key() {
     let (a, b) = (rec(ID_A), rec(ID_B));
-    let (third, _) = generate_identity().unwrap();
-    let third = Identities::single(&third).unwrap();
-    let c = Recipient(third.keys[0].public);
-    let file = seal_to(PLAIN, &[a, b, c]);
+    let third = Secret::generate().unwrap();
+    let c = Recipient(crate::keys::Key::X25519(third.public()));
+    let all = [a.clone(), b.clone(), c];
+    let file = seal_to(PLAIN, &all);
     let stanzas = stanzas_of(&file);
     let shares: std::collections::BTreeSet<[u8; 32]> = stanzas
         .iter()
@@ -879,7 +859,7 @@ fn fil01_t03_every_stanza_has_its_own_ephemeral_key_over_the_one_file_key() {
     assert_eq!(shares.len(), 3, "one ephemeral share per stanza");
 
     // And none of them is the fixed one of another file.
-    let again = seal_to(PLAIN, &[a, b, c]);
+    let again = seal_to(PLAIN, &all);
     for stanza in stanzas_of(&again) {
         let Stanza::X25519 { share, .. } = stanza else {
             panic!("X25519 stanzas only");
@@ -892,7 +872,7 @@ fn fil01_t03_every_stanza_has_its_own_ephemeral_key_over_the_one_file_key() {
         .iter()
         .map(|(recipient, id)| {
             let at = {
-                let mut sorted = [a, b, c];
+                let mut sorted = all.clone();
                 sorted.sort();
                 sorted.iter().position(|r| r == recipient).unwrap()
             };

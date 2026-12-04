@@ -20,12 +20,14 @@ use crate::keys::Identities;
 use crate::limits::{MAX_PASSPHRASE, WRITE_LOG_N};
 use crate::{Control, Phase, payload};
 use larsal_crypto::secret::{SecretBytes, SecretString};
-use larsal_crypto::{aead, kdf, mac, wrap};
+use larsal_crypto::{aead, kdf, mac, pq, wrap};
 use std::ffi::OsStr;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 pub(crate) const SCRYPT_LABEL: &[u8] = b"age-encryption.org/v1/scrypt";
 pub(crate) const X25519_LABEL: &[u8] = b"age-encryption.org/v1/X25519";
+/// HPKE info of the hybrid recipient (CRY-05.12).
+pub(crate) const HYBRID_LABEL: &[u8] = b"age-encryption.org/mlkem768x25519";
 pub(crate) const HEADER_LABEL: &[u8] = b"header";
 pub(crate) const PAYLOAD_LABEL: &[u8] = b"payload";
 pub(crate) const NONCE: usize = 16;
@@ -155,23 +157,46 @@ fn unwrap_file_key(
         }
         Unlock::Identities(ids) => {
             for stanza in stanzas {
-                let Stanza::X25519 { share, body } = stanza else {
-                    continue;
-                };
-                for id in &ids.keys {
-                    // An all-zero result (a low-order share) fails the file.
-                    let shared = id.secret.agree(share).ok_or(Failure::Header)?;
-                    let mut salt = share.to_vec();
-                    salt.extend_from_slice(&id.public);
-                    let wrap = wrap::hkdf_sha256(&salt, &shared, X25519_LABEL)
-                        .map_err(|_| Failure::Header)?;
-                    if let Ok(key) = open_file_key(&wrap, body) {
-                        return Ok((key, None));
-                    }
+                if let Some(key) = unwrap_stanza(stanza, ids)? {
+                    return Ok((key, None));
                 }
             }
             Err(Failure::NoMatch)
         }
+    }
+}
+
+/// The file key from one stanza, with the identities of its type; `None` when
+/// none of them opens it, or the stanza is of another type.
+fn unwrap_stanza(stanza: &Stanza, ids: &Identities) -> Result<Option<SecretBytes>, Failure> {
+    match stanza {
+        Stanza::X25519 { share, body } => {
+            for id in &ids.keys {
+                // An all-zero result (a low-order share) fails the file.
+                let shared = id.secret.agree(share).ok_or(Failure::Header)?;
+                let mut salt = share.to_vec();
+                salt.extend_from_slice(&id.public);
+                let wrap =
+                    wrap::hkdf_sha256(&salt, &shared, X25519_LABEL).map_err(|_| Failure::Header)?;
+                if let Ok(key) = open_file_key(&wrap, body) {
+                    return Ok(Some(key));
+                }
+            }
+            Ok(None)
+        }
+        Stanza::Hybrid { enc, body } => {
+            for seed in &ids.hybrid {
+                // A low-order X25519 part fails the file, as above (FIL-01.11).
+                pq::check_enc(seed, &enc[..]).map_err(|_| Failure::Header)?;
+                // HPKE OpenBase with empty associated data; a tag that fails
+                // is another identity's stanza (CRY-05.12).
+                if let Ok(key) = pq::open(seed, &enc[..], HYBRID_LABEL, body) {
+                    return Ok(Some(key));
+                }
+            }
+            Ok(None)
+        }
+        Stanza::Scrypt { .. } | Stanza::Other => Ok(None),
     }
 }
 

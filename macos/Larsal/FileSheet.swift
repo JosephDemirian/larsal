@@ -46,13 +46,15 @@ struct FileDialog: View {
 // MARK: Parts (the frame's e22Field, e22Note, e22File, e22Destination, e22Button)
 
 /// `e22Button`: a `btn lg`, with the frame's focus ring on the one that
-/// has the focus first.
+/// has the focus first. A disabled one is drawn at 45% opacity with no ring,
+/// as the frame's disabled button, so it never looks ready.
 struct FileButton: View {
     let title: String
     var primary = false
     var focus = false
     var role: Role = .none
     let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
 
     enum Role { case none, cancel, main }
 
@@ -60,11 +62,12 @@ struct FileButton: View {
         let button = Button(title, action: action)
             .buttonStyle(Btn(kind: primary ? .primary : .plain, size: .large))
             .overlay {
-                if focus {
+                if focus && enabled {
                     RoundedRectangle(cornerRadius: 10).strokeBorder(Tok.accent, lineWidth: 2).padding(-4)
                         .accessibilityHidden(true)
                 }
             }
+            .opacity(enabled ? 1 : 0.45)
         switch role {
         case .cancel: button.keyboardShortcut(.cancelAction)
         case .main: button.keyboardShortcut(.defaultAction)
@@ -236,6 +239,15 @@ let readableSaved = "The saved file is not encrypted. It stays on disk after Lar
 /// FIL-02.22 for recipients: no passphrase to guess, and no proof of sender.
 let recipientLimits =
     "No server is contacted. Names, sizes and dates may still be visible. This does not prove who sent the file."
+/// FIL-02.22: a recipient list's own limit.
+let notProof = "This does not prove who sent the file."
+/// W-QS-05 (CRY-05.18): by a hybrid recipient and a new file key (CRY-05.12).
+let quantumSafeKey = "Quantum-safe key"
+/// MSG-FILE-QUANTUM: by a classical X25519 recipient (CRY-05.12).
+let fileQuantum = "These public keys do not protect against a future quantum computer."
+/// W-QS-07: a list that mixes the two; Encrypt waits (CRY-05.12).
+let mixedRecipients =
+    "A file for quantum-safe keys can't also go to older keys. Remove the older keys, or send separate files."
 
 /// A secret shown read-only in clear: Larsal's no-copy field, neither editable
 /// nor selectable, so no copy, cut, drag or Services request takes it out

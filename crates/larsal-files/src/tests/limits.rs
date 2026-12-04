@@ -65,7 +65,9 @@ fn fil03_t01_recipient_limit() {
         .map(|i| {
             let mut key = SecretBytes::zeroed(32);
             key.expose_mut()[1..9].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-            Recipient(Secret::from_bytes(key).unwrap().public())
+            Recipient(crate::keys::Key::X25519(
+                Secret::from_bytes(key).unwrap().public(),
+            ))
         })
         .collect();
     let file = seal_to(PLAIN, &many[..MAX_RECIPIENTS]);
@@ -133,6 +135,70 @@ fn fil03_t01_identity_list_limits() {
         Identities::from_list(fill(MAX_IDENTITY_LIST + 1).as_bytes()).map(|_| ()),
         Err(Error::Decrypt)
     );
+}
+
+/// A hybrid identity line (CRY-05.12) of a demo seed made from `i`.
+fn pq_line(i: usize) -> String {
+    let mut seed = SecretBytes::zeroed(32);
+    seed.expose_mut()[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+    format!(
+        "{}\n",
+        bech32::encode_upper_secret("AGE-SECRET-KEY-PQ-", &seed)
+            .unwrap()
+            .expose()
+    )
+}
+
+#[test]
+fn fil03_t01_fil01_23_the_identity_limit_counts_hybrid_identities() {
+    let hybrid = |n: usize| (0..n).map(pq_line).collect::<String>();
+    let all = Identities::from_list(hybrid(MAX_IDENTITIES).as_bytes()).unwrap();
+    assert_eq!((all.keys.len(), all.hybrid.len()), (0, MAX_IDENTITIES));
+    assert_eq!(
+        Identities::from_list(hybrid(MAX_IDENTITIES + 1).as_bytes()).map(|_| ()),
+        Err(Error::Decrypt)
+    );
+    // Both kinds in one list: 64 in all, and one more of either kind, before
+    // or after the others, is refused.
+    let half = MAX_IDENTITIES / 2;
+    for (x, pq) in [
+        (half, half),
+        (1, MAX_IDENTITIES - 1),
+        (MAX_IDENTITIES - 1, 1),
+    ] {
+        let both = format!("{}{}", (0..x).map(key_line).collect::<String>(), hybrid(pq));
+        let keys = Identities::from_list(both.as_bytes()).unwrap();
+        assert_eq!((keys.keys.len(), keys.hybrid.len()), (x, pq));
+        for over in [
+            format!("{both}{}", pq_line(pq)),
+            format!("{both}{}", key_line(x)),
+            format!("{}{both}", pq_line(pq)),
+            format!("{}{both}", key_line(x)),
+        ] {
+            assert_eq!(
+                Identities::from_list(over.as_bytes()).map(|_| ()),
+                Err(Error::Decrypt),
+                "{x} X25519 and {pq} hybrid, and one more"
+            );
+        }
+    }
+}
+
+#[test]
+fn fil01_t23_fil01_15_a_file_for_the_second_or_last_hybrid_identity_of_a_list_opens() {
+    let two = Identities::from_list(format!("{PQ_A}\n{PQ_B}\n").as_bytes()).unwrap();
+    for to in [PQ_B, PQ_A] {
+        let file = seal_to(PLAIN, &[pq_rec(to)]);
+        assert_eq!(open(&file, &Unlock::Identities(&two)).unwrap(), PLAIN);
+    }
+    // The 64th of 64 hybrid identities, and a file for none of them.
+    let list = (0..MAX_IDENTITIES).map(pq_line).collect::<String>();
+    let keys = Identities::from_list(list.as_bytes()).unwrap();
+    let last = pq_line(MAX_IDENTITIES - 1);
+    let file = seal_to(PLAIN, &[pq_rec(last.trim())]);
+    assert_eq!(open(&file, &Unlock::Identities(&keys)).unwrap(), PLAIN);
+    let file = seal_to(PLAIN, &[pq_rec(PQ_A)]);
+    assert_eq!(refused(&file, &Unlock::Identities(&keys)), Failure::NoMatch);
 }
 
 #[test]

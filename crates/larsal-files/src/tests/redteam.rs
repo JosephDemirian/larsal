@@ -567,9 +567,16 @@ fn fil_rt_wrong_credentials_give_the_one_error() {
     let other = secret("another demo passphrase");
     let a = ids(ID_A);
     let b = ids(ID_B);
+    // 64 identities, none of them A's: X25519 and hybrid in turn, since a new
+    // file key is a hybrid one (FIL-01.23) and X25519 keys still open files.
     let mut list = String::new();
-    for _ in 0..64 {
-        let (private, _) = crate::generate_identity().unwrap();
+    for i in 0..64 {
+        let private = if i % 2 == 0 {
+            let seed = random::bytes(32).unwrap();
+            larsal_crypto::bech32::encode_upper_secret("AGE-SECRET-KEY-", &seed).unwrap()
+        } else {
+            crate::generate_identity().unwrap().0
+        };
         list.push_str(private.expose());
         list.push('\n');
     }
