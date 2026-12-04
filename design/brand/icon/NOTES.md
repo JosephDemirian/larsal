@@ -7,7 +7,8 @@
 | 3 | 2026-12-04 | round-3/silhouettes.html | Four shell shapes in black and white, then the owner ran prompt 1b in an image tool. Picked the spiral; its realistic look was generic and its colours wrong. |
 | 4 | 2026-12-04 | round-4/marks.html | The owner picked A, Chambers. |
 | Final | 2026-12-04 | final/AppIcon.icon | Chambers built as an Icon Composer file: background, shell and pearl layers. Shown in every look (final/review/). |
-| 5 | 2026-12-04 | round-5/lock-ideas.html | The owner asked to try the shell with a lock or key: A Keyhole Pearl, B Shell Key, C Shell Lock, D Dial, plus an image-tool prompt (round-5/image-prompt.md). Waiting for a pick. |
+| 5 | 2026-12-04 | round-5/lock-ideas.html | The owner asked to try the shell with a lock or key: A Keyhole Pearl, B Shell Key, C Shell Lock, D Dial, plus an image-tool prompt (round-5/image-prompt.md). The owner liked none, and found the spiral itself too generic. |
+| 6 | 2026-12-05 | round-6/image-prompt.md | New shapes, no spiral: six directions for the image tool (big pearl, layers, folded, cowrie, corner, its own idea). Waiting for the picture. |
 
 Round 2 rule: one soft shape, two dot eyes (a smile at most), no props, no padlock, shield, keyhole or key.
 Bright and glossy: colour pools inside the shape, a soft inner rim, a crisp outer edge. Checked at 64, 32 and 16 px and in a Dock strip.
