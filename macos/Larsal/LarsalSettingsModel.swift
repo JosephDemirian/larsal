@@ -332,8 +332,7 @@ final class LarsalSettingsModel {
         }
     }
 
-    /// The SSH page's setup, from Larsal's own agent (MI06-32). Larsal
-    /// never asks another agent (LD-385).
+    /// APP-01.31: the status row, asked off the main thread.
     func refreshSsh() {
         sshInfo = session.sshAgentInfo()
         sshCopied = false

@@ -22,16 +22,7 @@ struct LarsalSettingsView: View {
         .foregroundStyle(Tok.text)
         .frame(minWidth: 760, minHeight: 520)
         .background(Tok.ground)
-        .overlay(alignment: .top) {
-            if let grants = model.approvals {
-                SshApprovalsSheet(model: model, grants: grants)
-            }
-        }
         .onExitCommand {
-            guard model.approvals == nil else {
-                model.approvals = nil
-                return
-            }
             model.cancel()
             cancel()
         }
