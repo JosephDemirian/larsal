@@ -4,7 +4,10 @@
 //! a P-256 key, subject names `localhost` and `127.0.0.1`. It keeps the
 //! certificate and its key in `tls/cert.der` and `tls/key.der` (mode 0600,
 //! SYN-02.1) and loads them at every later start, so the fingerprint a user
-//! compared stays the same. TLS is rustls on ring, TLS 1.3 and 1.2 only.
+//! compared stays the same. TLS is rustls on ring, TLS 1.3 and 1.2 only,
+//! with the key exchange groups of CRY-05.11 ([`groups`]): Larsal's own
+//! X25519MLKEM768 from larsal-crypto first. The certificate and its pin
+//! are unchanged by them (CRY-05.13, U10).
 //!
 //! The key's bytes live in a `SecretBytes` and reach rustls only borrowed;
 //! the parsed key that ring and rcgen keep is theirs (the TLS exception of
@@ -19,10 +22,48 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use tokio_rustls::rustls::crypto::ring::{default_provider, sign::any_supported_type};
+use tokio_rustls::rustls::crypto::ring::{default_provider, kx_group, sign::any_supported_type};
+use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
-use tokio_rustls::rustls::{ServerConfig, version};
+use tokio_rustls::rustls::{NamedGroup, ServerConfig, version};
+
+/// CRY-05.11: the key exchange groups the server offers, in this order:
+/// X25519MLKEM768 (0x11EC, RFC 10024), Larsal's own from larsal-crypto, then
+/// ring's X25519 and secp256r1 for clients that offer only classical groups
+/// (and for TLS 1.2, which has no hybrid group). rustls picks the first group
+/// of the client's own list that is here.
+#[must_use]
+pub fn groups() -> Vec<&'static dyn SupportedKxGroup> {
+    vec![
+        larsal_crypto::tls::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ]
+}
+
+/// rustls's ring provider with [`groups`] only; its cipher suites and
+/// signature algorithms as they come.
+fn provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: groups(),
+        ..default_provider()
+    }
+}
+
+/// CRY-05.11: the log line of a handshake that did not agree
+/// X25519MLKEM768, or `None` for one that did. It names the group only, from
+/// rustls's list, never anything about the client (SYN-01.13). `None` in
+/// is rustls's answer for a resumed TLS 1.2 session, which has no key
+/// exchange of its own.
+#[must_use]
+pub fn classical_line(group: Option<NamedGroup>) -> Option<String> {
+    match group {
+        Some(NamedGroup::X25519MLKEM768) => None,
+        Some(group) => Some(format!("classical TLS key exchange: {group:?}")),
+        None => Some("classical TLS key exchange: none (resumed TLS 1.2 session)".to_owned()),
+    }
+}
 
 /// The server's certificate and its key.
 pub struct Certificate {
@@ -105,13 +146,13 @@ impl Certificate {
         Ok(certified)
     }
 
-    /// The rustls configuration: ring, TLS 1.3 and 1.2 only, HTTP/1.1 by
-    /// ALPN, no client certificates (SYN-01.1).
+    /// The rustls configuration: ring with [`groups`], TLS 1.3 and 1.2 only,
+    /// HTTP/1.1 by ALPN, no client certificates (SYN-01.1, CRY-05.11).
     ///
     /// # Errors
     /// The key does not fit rustls.
     pub fn server_config(&self) -> Result<Arc<ServerConfig>, Error> {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
             .with_protocol_versions(&[&version::TLS13, &version::TLS12])
             .map_err(|e| Error::new(format!("cannot set up TLS: {e}")))?
             .with_no_client_auth()
@@ -158,6 +199,12 @@ mod tests {
     use crate::data::open;
     use crate::data::tests::{Scratch, block_on};
     use std::os::unix::fs::MetadataExt;
+    use tokio_rustls::rustls::crypto::{ActiveKeyExchange, SharedSecret};
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::{
+        self, ClientConfig, ClientConnection, PeerMisbehaved, ProtocolVersion, RootCertStore,
+        ServerConnection,
+    };
 
     #[test]
     fn syn01_2_first_start_makes_files_second_loads_them() {
@@ -230,6 +277,255 @@ mod tests {
         fs::remove_file(&key).unwrap();
         write_new(&key, &saved).unwrap();
         Certificate::load_or_make(&folder).unwrap();
+    }
+
+    /// CRY-05.11 (E25-S5): the server's configuration offers X25519MLKEM768
+    /// (0x11EC, Larsal's own group from larsal-crypto), X25519 and
+    /// secp256r1, in this order, with ring's own cipher suites. rustls takes
+    /// the first group of the client's list that is here, so this order is
+    /// the configuration's; T19 (syn01.rs) shows the choice on the wire.
+    #[test]
+    fn cry05_11_server_offers_x25519mlkem768_then_x25519_then_secp256r1() {
+        let config = make().unwrap().server_config().unwrap();
+        let provider: &CryptoProvider = config.crypto_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1
+            ]
+        );
+        assert_eq!(u16::from(groups[0]), 0x11EC);
+        assert_eq!(format!("{:?}", provider.kx_groups[0]), "X25519MLKEM768");
+        let suites =
+            |p: &CryptoProvider| -> Vec<_> { p.cipher_suites.iter().map(|s| s.suite()).collect() };
+        assert_eq!(suites(provider), suites(&default_provider()));
+    }
+
+    /// CRY-05.11, SYN-01.13: a classical handshake's log line names its
+    /// group only, as rustls names it; the hybrid group gets no line.
+    #[test]
+    fn cry05_11_classical_handshake_log_line_names_the_group_only() {
+        assert_eq!(classical_line(Some(NamedGroup::X25519MLKEM768)), None);
+        for (group, name) in [
+            (NamedGroup::X25519, "X25519"),
+            (NamedGroup::secp256r1, "secp256r1"),
+            (NamedGroup::secp384r1, "secp384r1"),
+        ] {
+            let want = format!("classical TLS key exchange: {name}");
+            assert_eq!(classical_line(Some(group)), Some(want));
+        }
+        let resumed = "classical TLS key exchange: none (resumed TLS 1.2 session)";
+        assert_eq!(classical_line(None).as_deref(), Some(resumed));
+    }
+
+    // --- CRY-05.11: the group's refusals on the wire ---------------------------
+
+    /// A client's X25519MLKEM768 that sends `self.0` as its key share (a
+    /// broken or lying client; tests only).
+    #[derive(Debug)]
+    struct Sends(Vec<u8>);
+
+    impl SupportedKxGroup for Sends {
+        fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+            Ok(Box::new(Sent(self.0.clone())))
+        }
+
+        fn name(&self) -> NamedGroup {
+            NamedGroup::X25519MLKEM768
+        }
+
+        fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+            version == ProtocolVersion::TLSv1_3
+        }
+    }
+
+    struct Sent(Vec<u8>);
+
+    impl ActiveKeyExchange for Sent {
+        fn complete(self: Box<Self>, _: &[u8]) -> Result<SharedSecret, rustls::Error> {
+            Err(rustls::Error::General("a client's share only".into()))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn group(&self) -> NamedGroup {
+            NamedGroup::X25519MLKEM768
+        }
+    }
+
+    /// The product's server configuration `config` against a client whose
+    /// X25519MLKEM768 share is `share`, in memory (no socket): what the
+    /// server made of the ClientHello, and every byte it wrote.
+    fn server_answer(
+        config: &Arc<ServerConfig>,
+        share: Vec<u8>,
+    ) -> (Result<(), rustls::Error>, Vec<u8>) {
+        let group: &'static dyn SupportedKxGroup = Box::leak(Box::new(Sends(share)));
+        let provider = CryptoProvider {
+            kx_groups: vec![group],
+            ..default_provider()
+        };
+        let client = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+        let mut client = ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut server = ServerConnection::new(config.clone()).unwrap();
+        let mut hello = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut hello).unwrap();
+        }
+        let mut from_client = hello.as_slice();
+        while !from_client.is_empty() {
+            server.read_tls(&mut from_client).unwrap();
+        }
+        let got = server.process_new_packets().map(|_| ());
+        let mut sent = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut sent).unwrap();
+        }
+        (got, sent)
+    }
+
+    /// One fatal `illegal_parameter` alert (RFC 8446 6, 6.2) and nothing
+    /// else: one record of type 21 with level 2 and description 47.
+    fn one_fatal_alert(sent: &[u8]) -> bool {
+        matches!(sent, [21, _, _, 0, 2, 2, 47])
+    }
+
+    fn refused() -> Result<(), rustls::Error> {
+        Err(rustls::Error::PeerMisbehaved(
+            PeerMisbehaved::InvalidKeyShare,
+        ))
+    }
+
+    /// The share of Larsal's own client: ML-KEM-768's key (1,184 bytes),
+    /// then X25519's (32).
+    fn good_share() -> Vec<u8> {
+        let client = larsal_crypto::tls::X25519MLKEM768.start().unwrap();
+        client.pub_key().to_vec()
+    }
+
+    /// The ek of each invalid `encaps` case of the Wycheproof ML-KEM-768 file
+    /// in larsal-crypto (its README maps mlkem_768_encaps_test.json there),
+    /// read after the file's SHA-256 is checked.
+    fn wycheproof_invalid_keys() -> Vec<Vec<u8>> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../larsal-crypto/tests/data/pq/mlkem768-wycheproof.txt"
+        );
+        let file = fs::read(path).unwrap();
+        let sha: String = larsal_crypto::hash::sha256(&[&file])
+            .expose()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pinned = "d1da45e27e10ad0a5f51499b43a07b9ffb65a25f986af8a23211c7118eabdfa2";
+        assert_eq!(sha, pinned, "the vector file changed");
+        let text = String::from_utf8(file).unwrap();
+        let keys: Vec<Vec<u8>> = text
+            .lines()
+            .filter(|l| l.starts_with("encaps ") && l.ends_with(" result=invalid"))
+            .map(|l| {
+                let ek = l.split(' ').find_map(|f| f.strip_prefix("ek=")).unwrap();
+                let (pairs, odd) = ek.as_bytes().as_chunks::<2>();
+                assert!(odd.is_empty(), "odd hex");
+                pairs
+                    .iter()
+                    .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(keys.len(), 132);
+        keys
+    }
+
+    /// CRY-05.11 (E25-S5): the server refuses a client's X25519MLKEM768 share
+    /// of any length but 1,216 bytes, Wycheproof's 20 invalid ML-KEM-768 keys
+    /// of other lengths among them (each with a good X25519 key): one fatal
+    /// alert and nothing else, so no ServerHello. The control, a good share,
+    /// gets the ServerHello.
+    #[test]
+    fn cry05_11_server_refuses_a_share_of_any_other_length_with_one_fatal_alert() {
+        let config = make().unwrap().server_config().unwrap();
+        let good = good_share();
+        let (got, sent) = server_answer(&config, good.clone());
+        assert_eq!(got, Ok(()));
+        assert_eq!(sent.first(), Some(&22), "a ServerHello first");
+        let x25519 = &good[1184..];
+        let mut shares: Vec<Vec<u8>> = [1, 32, 1088, 1120, 1184, 1215, 1217, 1248, 2432]
+            .iter()
+            .map(|&n| good.iter().copied().cycle().take(n).collect())
+            .collect();
+        let other: Vec<Vec<u8>> = wycheproof_invalid_keys()
+            .into_iter()
+            .filter(|k| k.len() != 1184)
+            .collect();
+        assert_eq!(other.len(), 20);
+        shares.extend(other.iter().map(|k| [k.as_slice(), x25519].concat()));
+        for share in shares {
+            let n = share.len();
+            let (got, sent) = server_answer(&config, share);
+            println!("CRY-05.11 server, client share of {n} bytes: {got:?}, sent {sent:02X?}");
+            assert_eq!(got, refused(), "{n}");
+            assert!(one_fatal_alert(&sent), "{n}: {sent:02X?}");
+        }
+    }
+
+    /// CRY-05.11 (E25-S5): the server refuses each of Wycheproof's 112
+    /// invalid ML-KEM-768 encapsulation keys of 1,184 bytes (FIPS 203
+    /// section 7.2's modulus check, ml-kem's checked read), each sent with a
+    /// good X25519 key through the server's path: one fatal alert and
+    /// nothing else.
+    #[test]
+    fn cry05_11_server_refuses_an_encapsulation_key_that_fails_fips203_7_2_with_one_fatal_alert() {
+        let config = make().unwrap().server_config().unwrap();
+        let x25519 = good_share().split_off(1184);
+        let keys: Vec<Vec<u8>> = wycheproof_invalid_keys()
+            .into_iter()
+            .filter(|k| k.len() == 1184)
+            .collect();
+        for (i, ek) in keys.iter().enumerate() {
+            let (got, sent) = server_answer(&config, [ek.as_slice(), &x25519].concat());
+            assert_eq!(got, refused(), "key {i}");
+            assert!(one_fatal_alert(&sent), "key {i}: {sent:02X?}");
+        }
+        println!(
+            "CRY-05.11 server: {} Wycheproof keys of 1,184 bytes, each refused with one fatal alert",
+            keys.len()
+        );
+        assert_eq!(keys.len(), 112);
+    }
+
+    /// CRY-05.11 (E25-S5, RFC 8446 7.4.2): the server refuses a client share
+    /// whose X25519 key gives a result of all zeros: one fatal alert and
+    /// nothing else.
+    #[test]
+    fn cry05_11_server_refuses_an_all_zero_x25519_result_with_one_fatal_alert() {
+        let config = make().unwrap().server_config().unwrap();
+        let mut ek = good_share();
+        ek.truncate(1184);
+        // RFC 7748 low-order points: 0, 1 and p + 1 (2^255 - 18, not reduced).
+        let one: [u8; 32] = core::array::from_fn(|i| u8::from(i == 0));
+        let mut p_plus_1 = [0xff; 32];
+        p_plus_1[0] = 0xee;
+        p_plus_1[31] = 0x7f;
+        for point in [[0u8; 32], one, p_plus_1] {
+            let (got, sent) = server_answer(&config, [ek.as_slice(), &point].concat());
+            let key = &point[..4];
+            println!(
+                "CRY-05.11 server, low-order X25519 key {key:02X?}..: {got:?}, sent {sent:02X?}"
+            );
+            assert_eq!(got, refused(), "{key:02X?}");
+            assert!(one_fatal_alert(&sent), "{sent:02X?}");
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, date_time_ymd,
 };
+use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -47,12 +48,37 @@ fn params(name: &str, years: (i32, i32)) -> CertificateParams {
     p
 }
 
-/// A TLS server config that sends `chain` (its leaf first).
+/// A TLS server config that sends `chain` (its leaf first), with the key
+/// exchange groups of [`groups`], so Larsal's pinned client can reach it.
 fn server(chain: Vec<CertificateDer<'static>>, key: &KeyPair) -> Arc<ServerConfig> {
+    server_with(chain, key, groups(), rustls::DEFAULT_VERSIONS)
+}
+
+/// CRY-05.11 (E25-S5): Larsal's X25519MLKEM768 from larsal-crypto first, as
+/// Larsal's server offers it, then ring's own groups.
+fn groups() -> Vec<&'static dyn SupportedKxGroup> {
+    let ring = rustls::crypto::ring::default_provider().kx_groups;
+    [vec![larsal_crypto::tls::X25519MLKEM768], ring].concat()
+}
+
+/// rustls's ring provider with only `groups`.
+fn provider_with(groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: groups,
+        ..rustls::crypto::ring::default_provider()
+    })
+}
+
+/// [`server`] offering only `groups`, at `versions` only.
+fn server_with(
+    chain: Vec<CertificateDer<'static>>,
+    key: &KeyPair,
+    groups: Vec<&'static dyn SupportedKxGroup>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let config = ServerConfig::builder_with_provider(provider_with(groups))
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(chain, key)
@@ -109,6 +135,20 @@ impl Pki {
 
     fn client(&self, timeouts: Timeouts) -> Client {
         Client::with_anchors(timeouts, vec![self.root.clone()]).unwrap()
+    }
+
+    /// [`Pki::leaf`] for 127.0.0.1 on a server that offers only `groups`,
+    /// at `versions` only.
+    fn leaf_with(
+        &self,
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<ServerConfig> {
+        let key = KeyPair::generate().unwrap();
+        let cert = params("127.0.0.1", now_years())
+            .signed_by(&key, &self.issuer)
+            .unwrap();
+        server_with(vec![cert.der().clone()], &key, groups, versions)
     }
 }
 
@@ -861,8 +901,10 @@ fn ld317_3_pin_refuses_a_certificate_the_anchor_trusts() {
 
 /// SYN-01.2: the pin is not enough without the key. A server that shows
 /// the pinned certificate but signs the handshake with another key is
-/// refused by rustls's handshake signature check, in TLS 1.3 and 1.2,
-/// before any request.
+/// refused by rustls's handshake signature check, before any request. That
+/// is TLS 1.3: the pinned client speaks TLS 1.3 alone (CRY-05.11, E25-S5),
+/// so a TLS 1.2 server is refused before it can sign, as a connection
+/// failure.
 #[test]
 fn syn01_2_pinned_certificate_without_its_key_refused() {
     let leaf = params("127.0.0.1", now_years())
@@ -877,8 +919,7 @@ fn syn01_2_pinned_certificate_without_its_key_refused() {
         signer,
     ))));
     for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
+        let config = ServerConfig::builder_with_provider(provider_with(groups()))
             .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
@@ -889,9 +930,13 @@ fn syn01_2_pinned_certificate_without_its_key_refused() {
             .send(Method::Get, &format!("https://127.0.0.1:{port}/"), &[], MIB)
             .unwrap_err();
         let case = version.version;
+        assert!(nothing_received(&rx), "{case:?}: a request was sent");
+        if case == rustls::ProtocolVersion::TLSv1_2 {
+            assert!(matches!(err, NetError::Network(_)), "{case:?}: {err:?}");
+            continue;
+        }
         assert!(matches!(err, NetError::Certificate(_)), "{case:?}: {err:?}");
         assert!(err.to_string().contains("key"), "{case:?}: {err}");
-        assert!(nothing_received(&rx), "{case:?}: a request was sent");
     }
 }
 
@@ -1178,4 +1223,243 @@ fn syn04_post_sends_body_and_answer_debug_hides_it() {
     let shown = format!("{answer:?}");
     assert_eq!(shown, "Answer { status: 201, headers: 2, body: 2 }");
     assert!(!shown.contains("{}") && !shown.contains("\"1\""), "{shown}");
+}
+
+const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+/// The names of a client configuration's key exchange groups, in order.
+fn group_names(tls: &Tls) -> Vec<rustls::NamedGroup> {
+    let groups = &tls.0.crypto_provider().kx_groups;
+    groups.iter().map(|g| g.name()).collect()
+}
+
+/// The TLS version and key exchange group of one handshake with the
+/// product's own client configuration `tls` against 127.0.0.1:`port`, read
+/// from rustls on the client's side.
+fn agreed(tls: &Tls, port: u16) -> (Option<rustls::ProtocolVersion>, Option<rustls::NamedGroup>) {
+    let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let mut conn = ClientConnection::new(tls.0.clone(), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp).unwrap();
+    }
+    let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+    (conn.protocol_version(), group)
+}
+
+/// CRY-05.11 (E25-S5): Larsal's own sync client, to a Larsal sync server,
+/// offers only X25519MLKEM768 (0x11EC), Larsal's own group from
+/// larsal-crypto: the pinned client and the fingerprint read have that one
+/// group, and with Larsal's server the pinned client agrees it over TLS 1.3,
+/// read from rustls.
+#[test]
+fn cry05_11_sync_client_agrees_x25519mlkem768_over_tls13_with_larsal_server() {
+    use rustls::NamedGroup as G;
+    for check in [Check::Pin([0; 32]), Check::Peek(Arc::default())] {
+        let tls = Tls::new(check).unwrap();
+        let names = group_names(&tls);
+        assert_eq!(names, [G::X25519MLKEM768]);
+        assert_eq!(u16::from(names[0]), 0x11EC);
+        let first: &dyn SupportedKxGroup = tls.0.crypto_provider().kx_groups[0];
+        assert_eq!(format!("{first:?}"), "X25519MLKEM768");
+    }
+    let s = larsal_server(None);
+    let pinned = Tls::new(Check::Pin(sha256(&s.der))).unwrap();
+    let hybrid = (
+        Some(rustls::ProtocolVersion::TLSv1_3),
+        Some(G::X25519MLKEM768),
+    );
+    let got = agreed(&pinned, s.port);
+    println!("CRY-05.11 pinned client and Larsal's server: agreed {got:?}");
+    assert_eq!(got, hybrid);
+}
+
+/// CRY-05.11 (E25-S5): a server that cannot pick X25519MLKEM768 (one that
+/// offers only X25519, one that speaks only TLS 1.2 with X25519 and
+/// secp256r1) fails the pinned client's handshake and the fingerprint read
+/// as a connection failure (`NetError::Network`), before any request.
+#[test]
+fn cry05_11_sync_client_refuses_a_server_that_cannot_pick_x25519mlkem768() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+    for (case, groups, versions) in [
+        ("X25519 only", vec![X25519], rustls::DEFAULT_VERSIONS),
+        ("TLS 1.2 only", vec![X25519, SECP256R1], TLS12_ONLY),
+    ] {
+        let key = KeyPair::generate().unwrap();
+        let cert = params("127.0.0.1", now_years()).self_signed(&key).unwrap();
+        let pin = sha256(cert.der());
+        let config = server_with(vec![cert.der().clone()], &key, groups, versions);
+        let (port, rx) = serve(Some(config), ok(b"never"));
+        let url = format!("https://127.0.0.1:{port}/v1/health");
+        let client = Client::pinned(quick(), pin).unwrap();
+        let err = client.send(Method::Get, &url, &[], MIB).unwrap_err();
+        assert!(matches!(err, NetError::Network(_)), "{case}: {err:?}");
+        let read = read_fingerprint(&url, quick());
+        assert!(
+            matches!(read, Err(NetError::Network(_))),
+            "{case}: {read:?}"
+        );
+        assert!(nothing_received(&rx), "{case}: a request was sent");
+        println!("CRY-05.11 pinned client, server {case}: send {err:?}, fingerprint read {read:?}");
+    }
+}
+
+/// CRY-05.11, U11 (E25-S5): Larsal's other opt-in HTTPS offers
+/// X25519MLKEM768 first and the classical groups after it, at TLS 1.3 and
+/// 1.2. A server with every group agrees the hybrid group with it (rustls's
+/// server takes the client's order), read from rustls; a server with only
+/// X25519, and one with only TLS 1.2 and secp256r1, still answer.
+#[test]
+fn cry05_11_other_https_offers_x25519mlkem768_first_then_classical_groups() {
+    use rustls::NamedGroup as G;
+    use rustls::crypto::ring::kx_group;
+    let names = group_names(&Tls::new(Check::System(Vec::new())).unwrap());
+    assert_eq!(
+        names,
+        [G::X25519MLKEM768, G::X25519, G::secp256r1, G::secp384r1]
+    );
+    let pki = Pki::new();
+    let every = pki.leaf_with(groups(), rustls::DEFAULT_VERSIONS);
+    let (port, _rx) = serve(Some(every), ok(b"hybrid"));
+    let anchored = Tls::new(Check::System(vec![pki.root.clone()])).unwrap();
+    let hybrid = (
+        Some(rustls::ProtocolVersion::TLSv1_3),
+        Some(G::X25519MLKEM768),
+    );
+    let got = agreed(&anchored, port);
+    println!(
+        "CRY-05.11 other HTTPS offers {names:?}; with a server of every group: agreed {got:?}"
+    );
+    assert_eq!(got, hybrid);
+    for (case, groups, versions) in [
+        (
+            "X25519 only",
+            vec![kx_group::X25519],
+            rustls::DEFAULT_VERSIONS,
+        ),
+        (
+            "TLS 1.2 and secp256r1",
+            vec![kx_group::SECP256R1],
+            TLS12_ONLY,
+        ),
+    ] {
+        let config = pki.leaf_with(groups, versions);
+        let (port, _rx) = serve(Some(config), ok(b"classical"));
+        let url = format!("https://127.0.0.1:{port}/");
+        let body = pki.client(quick()).get(&url, &[], MIB);
+        assert_eq!(body.unwrap(), b"classical", "{case}");
+    }
+}
+
+/// A server's X25519MLKEM768 that answers every client share with `self.0`
+/// as its own share (a broken or lying server; tests only).
+#[derive(Debug)]
+struct Answers(Vec<u8>);
+
+impl SupportedKxGroup for Answers {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Err(rustls::Error::General("a server's group only".into()))
+    }
+
+    fn start_and_complete(&self, _: &[u8]) -> Result<CompletedKeyExchange, rustls::Error> {
+        Ok(CompletedKeyExchange {
+            group: rustls::NamedGroup::X25519MLKEM768,
+            pub_key: self.0.clone(),
+            secret: SharedSecret::from(&[0x42; 64][..]),
+        })
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519MLKEM768
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        version == rustls::ProtocolVersion::TLSv1_3
+    }
+}
+
+/// Larsal's pinned client against a server whose X25519MLKEM768 share is
+/// `share`, in memory (no socket): the client's error on the server's
+/// first flight, and every byte the client wrote after its ClientHello.
+fn pinned_client_answer(share: Vec<u8>) -> (rustls::Error, Vec<u8>) {
+    let key = KeyPair::generate().unwrap();
+    let cert = params("127.0.0.1", now_years()).self_signed(&key).unwrap();
+    let group: &'static dyn SupportedKxGroup = Box::leak(Box::new(Answers(share)));
+    let tls13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let config = server_with(vec![cert.der().clone()], &key, vec![group], tls13);
+    let tls = Tls::new(Check::Pin(sha256(cert.der()))).unwrap();
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let mut client = ClientConnection::new(tls.0.clone(), name).unwrap();
+    let mut server = ServerConnection::new(config).unwrap();
+    let mut hello = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut hello).unwrap();
+    }
+    let mut from_client = hello.as_slice();
+    while !from_client.is_empty() {
+        server.read_tls(&mut from_client).unwrap();
+    }
+    server.process_new_packets().unwrap();
+    let mut flight = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut flight).unwrap();
+    }
+    let mut from_server = flight.as_slice();
+    let err = loop {
+        assert!(!from_server.is_empty(), "the client took the share");
+        client.read_tls(&mut from_server).unwrap();
+        if let Err(e) = client.process_new_packets() {
+            break e;
+        }
+    };
+    let mut sent = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut sent).unwrap();
+    }
+    (err, sent)
+}
+
+/// One fatal `illegal_parameter` alert (RFC 8446 6, 6.2) and nothing else:
+/// one record of type 21 with level 2 and description 47.
+fn one_fatal_alert(sent: &[u8]) -> bool {
+    matches!(sent, [21, _, _, 0, 2, 2, 47])
+}
+
+/// CRY-05.11 (E25-S5): Larsal's pinned client refuses a server's
+/// X25519MLKEM768 share of any length but 1,120 bytes: its handshake ends
+/// with one fatal alert and nothing else, so no Finished and no request
+/// leaves it.
+#[test]
+fn cry05_11_sync_client_refuses_a_server_share_of_any_other_length_with_one_fatal_alert() {
+    let refused = rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare);
+    for n in [1, 32, 1088, 1119, 1121, 1216, 2240] {
+        let (err, sent) = pinned_client_answer(vec![0x42; n]);
+        println!("CRY-05.11 pinned client, server share of {n} bytes: {err:?}, sent {sent:02X?}");
+        assert_eq!(err, refused, "{n}");
+        assert!(one_fatal_alert(&sent), "{n}: {sent:02X?}");
+    }
+}
+
+/// CRY-05.11 (E25-S5, RFC 8446 7.4.2): Larsal's pinned client refuses a
+/// server share whose X25519 key gives a result of all zeros: one fatal
+/// alert and nothing else.
+#[test]
+fn cry05_11_sync_client_refuses_an_all_zero_x25519_result_with_one_fatal_alert() {
+    let refused = rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare);
+    // RFC 7748 low-order points: 0, 1 and p + 1 (2^255 - 18, not reduced).
+    let one: [u8; 32] = core::array::from_fn(|i| u8::from(i == 0));
+    let mut p_plus_1 = [0xff; 32];
+    p_plus_1[0] = 0xee;
+    p_plus_1[31] = 0x7f;
+    for point in [[0u8; 32], one, p_plus_1] {
+        let mut share = vec![0x42; 1088];
+        share.extend_from_slice(&point);
+        let (err, sent) = pinned_client_answer(share);
+        let key = &point[..4];
+        println!(
+            "CRY-05.11 pinned client, low-order X25519 key {key:02X?}..: {err:?}, sent {sent:02X?}"
+        );
+        assert_eq!(err, refused, "{key:02X?}");
+        assert!(one_fatal_alert(&sent), "{sent:02X?}");
+    }
 }

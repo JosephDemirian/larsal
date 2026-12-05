@@ -1031,6 +1031,7 @@ dependencies = [
  "proptest",
  "rand_core",
  "rsa",
+ "rustls",
  "salsa20",
  "scrypt",
  "sha1",

@@ -26,8 +26,9 @@ test-memory = ["memory"]
 # the Mac app's core turns it on (scripts/build-core.sh, larsal-ffi `net`: the TLS
 # exception of LD-220 (2)). Without it this crate has no network code (SN-05).
 # The certificate check is macOS's own trust evaluation (macos/trust.rs,
-# LD-247 (2)), linked from the Security framework: no crate.
-net = ["dep:ureq", "dep:rustls", "dep:larsal-crypto"]
+# LD-247 (2)), linked from the Security framework: no crate. larsal-crypto's
+# `tls`: Larsal's X25519MLKEM768 key exchange group (CRY-05.11, E25-S5).
+net = ["dep:ureq", "dep:rustls", "dep:larsal-crypto", "larsal-crypto/tls"]
 # The device's P-256 sign-in key (`device_key.rs`, E16-S6, SYN-04.1):
 # security-framework, the Secure Enclave and the keychains. larsal-ffi's `sync`
 # turns it on (E16-S7a); without it this crate links no keychain code.

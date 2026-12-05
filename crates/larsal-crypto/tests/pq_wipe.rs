@@ -2,7 +2,8 @@
 //! calls return, no copy of the ML-DSA-65 expanded key's K is left anywhere
 //! in this process's writable memory (stacks included), each seed is only in
 //! its own `SecretBytes`, and no freed heap block holds a plaintext, the
-//! X-Wing seed or either half of a composite private key.
+//! X-Wing seed or either half of a composite private key. With the `tls`
+//! feature (E25-S5), no half of an X25519MLKEM768 secret is left either.
 //!
 //! Each secret call runs its vendored work on a worker thread of its own,
 //! zeroed and ended before the call returns (secret.rs, `scrubbed_thread`).
@@ -151,4 +152,28 @@ fn e25s2_secret_calls_wipe_stack_and_heap() {
         "a freed block still held the private key"
     );
     set_needle([0; 8]);
+
+    // E25-S5 (T27c for the TLS calls): an X25519MLKEM768 exchange through
+    // the group's three calls. While both sides hold the 64-byte secret,
+    // each half is in their two `SharedSecret`s only; once they drop it,
+    // neither half is left anywhere. (tls::tests counts the client's seeds,
+    // its expanded key and both X25519 secrets with known draws.)
+    #[cfg(feature = "tls")]
+    {
+        let group = larsal_crypto::tls::X25519MLKEM768;
+        let client = group.start().unwrap();
+        let server = group.start_and_complete(client.pub_key()).unwrap();
+        let secret = client.complete(&server.pub_key).unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+        let halves = [
+            masked(&secret.secret_bytes()[..32]),
+            masked(&secret.secret_bytes()[32..]),
+        ];
+        let held = [&halves[0], &halves[1]].map(|h| copies_in_memory(h, MASK));
+        drop(secret);
+        drop(server);
+        let left = [&halves[0], &halves[1]].map(|h| copies_in_memory(h, MASK));
+        println!("RESIDUE X25519MLKEM768 secret halves: {held:?} while held, {left:?} after");
+        assert_eq!((held, left), ([2, 2], [0, 0]));
+    }
 }

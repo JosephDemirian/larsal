@@ -29,9 +29,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::crypto::ring::default_provider;
+use tokio_rustls::rustls::crypto::ring::{default_provider, kx_group};
+use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion, version};
+use tokio_rustls::rustls::{
+    ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion, version,
+};
 
 /// A data folder, deleted on drop.
 pub struct Scratch(pub PathBuf);
@@ -114,19 +117,110 @@ pub async fn start(config: Config) -> Running {
 }
 
 /// A client that trusts only the server's own certificate, at one TLS
-/// version.
+/// version, offering X25519MLKEM768 first as Larsal's own client does
+/// (CRY-05.11: Larsal's group from larsal-crypto), then ring's X25519 and
+/// secp256r1 (TLS 1.2 has no hybrid group).
 pub fn client(
     cert: &CertificateDer<'static>,
     v: &'static SupportedProtocolVersion,
 ) -> TlsConnector {
+    let groups = vec![
+        larsal_crypto::tls::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ];
+    client_with(cert, &[v], groups)
+}
+
+/// [`client`] offering only `groups`, in this order, at `versions` only.
+pub fn client_with(
+    cert: &CertificateDer<'static>,
+    versions: &[&'static SupportedProtocolVersion],
+    groups: Vec<&'static dyn SupportedKxGroup>,
+) -> TlsConnector {
+    TlsConnector::from(client_config(cert, versions, groups))
+}
+
+/// The rustls configuration of [`client_with`], on rustls's ring provider.
+pub fn client_config(
+    cert: &CertificateDer<'static>,
+    versions: &[&'static SupportedProtocolVersion],
+    groups: Vec<&'static dyn SupportedKxGroup>,
+) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[v])
+    let provider = CryptoProvider {
+        kx_groups: groups,
+        ..default_provider()
+    };
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    TlsConnector::from(Arc::new(config))
+    Arc::new(config)
+}
+
+/// What a ClientHello offers (CRY-05 T19): `supported_versions` (0x002b),
+/// `supported_groups` (0x000a) and the groups of `key_share` (0x0033), each
+/// `None` when the hello has no such extension (a TLS 1.2 hello has neither
+/// `supported_versions` nor `key_share`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub versions: Option<Vec<u16>>,
+    pub groups: Option<Vec<u16>>,
+    pub shares: Option<Vec<u16>>,
+}
+
+/// The [`Offer`] of the ClientHello that rustls writes for `config`, read
+/// from the bytes it would send (RFC 8446 4.1.2): one handshake record of 5
+/// bytes, the message header of 4, the version (2) and random (32), then
+/// the session id, cipher suites and compression methods after their
+/// lengths, then the extensions.
+pub fn offer(config: &Arc<ClientConfig>) -> Offer {
+    let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
+    let mut conn = ClientConnection::new(config.clone(), name).unwrap();
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).unwrap();
+    }
+    let hello = &out[9..];
+    let word = |i: usize| u16::from_be_bytes([hello[i], hello[i + 1]]);
+    let words = |d: &[u8]| -> Vec<u16> {
+        let (pairs, _) = d.as_chunks::<2>();
+        pairs.iter().map(|c| u16::from_be_bytes(*c)).collect()
+    };
+    let mut i = 34;
+    i += 1 + usize::from(hello[i]);
+    i += 2 + usize::from(word(i));
+    i += 1 + usize::from(hello[i]);
+    let end = i + 2 + usize::from(word(i));
+    i += 2;
+    let mut offer = Offer {
+        versions: None,
+        groups: None,
+        shares: None,
+    };
+    while i + 4 <= end {
+        let (kind, n) = (word(i), usize::from(word(i + 2)));
+        let data = &hello[i + 4..i + 4 + n];
+        match kind {
+            0x002b => offer.versions = Some(words(&data[1..])),
+            0x000a => offer.groups = Some(words(&data[2..])),
+            0x0033 => {
+                let mut shares = Vec::new();
+                let mut j = 2;
+                while j + 4 <= data.len() {
+                    shares.push(u16::from_be_bytes([data[j], data[j + 1]]));
+                    j += 4 + usize::from(u16::from_be_bytes([data[j + 2], data[j + 3]]));
+                }
+                offer.shares = Some(shares);
+            }
+            _ => {}
+        }
+        i += 4 + n;
+    }
+    offer
 }
 
 pub async fn tls(s: &Running, v: &'static SupportedProtocolVersion) -> TlsStream<TcpStream> {

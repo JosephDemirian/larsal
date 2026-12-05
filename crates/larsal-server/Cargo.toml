@@ -12,7 +12,9 @@ license-file.workspace = true
 # larsal-format, larsal-core, larsal-platform, larsal-ffi or larsal-sync (P16,
 # scripts/check-server-blind.sh).
 [dependencies]
-larsal-crypto = { workspace = true }
+# `tls` (E25-S5, CRY-05.11): Larsal's own X25519MLKEM768 key exchange group,
+# offered first on rustls's ring provider (tls.rs).
+larsal-crypto = { workspace = true, features = ["tls"] }
 larsal-proto = { workspace = true }
 # `fs` and `io-util`: vault files stream in and out on tokio's blocking pool
 # (E16-S4, SYN-02.4, SYN-02.7).

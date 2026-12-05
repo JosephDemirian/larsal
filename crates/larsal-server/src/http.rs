@@ -27,7 +27,8 @@
 //! Every request Larsal answers gets one log line (SYN-01.13): the method,
 //! the route's name, the status, the reply's size and the time taken.
 //! Never the path, a header, a token, a nonce, a signature, a code or a
-//! body.
+//! body. A handshake that agreed a classical key exchange group gets one
+//! line with the group's name only (CRY-05.11).
 
 use crate::Error;
 use crate::accounts;
@@ -178,6 +179,12 @@ async fn connection(tcp: tokio::net::TcpStream, acceptor: TlsAcceptor, state: St
     let Ok(Ok(stream)) = tokio::time::timeout(handshake, acceptor.accept(tcp)).await else {
         return;
     };
+    // CRY-05.11: a handshake that did not agree X25519MLKEM768 gets one log
+    // line, with the group's name only (SYN-01.13).
+    let group = stream.get_ref().1.negotiated_key_exchange_group();
+    if let Some(line) = crate::tls::classical_line(group.map(|g| g.name())) {
+        crate::log(format_args!("{line}"));
+    }
     let io = TokioIo::new(Stall::new(stream, state.config.gap));
     let head = state.config.head;
     let service = service_fn(|req: Request<Incoming>| {

@@ -22,7 +22,8 @@
 //! this part" 5); every request is untrusted, and no reply holds text from
 //! a request. Its network and TLS code is the exception of P20 (LD-263 (18)):
 //! tokio-rustls, rustls, ring, and rcgen for the TLS certificate and key
-//! only. Every other hash comes from larsal-crypto.
+//! only; the X25519MLKEM768 key exchange group of its TLS is larsal-crypto's
+//! (CRY-05.11, E25-S5). Every other hash comes from larsal-crypto.
 #![forbid(unsafe_code)]
 // Rust rule 4: requests come from the network. Test code is exempt via clippy.toml.
 #![deny(

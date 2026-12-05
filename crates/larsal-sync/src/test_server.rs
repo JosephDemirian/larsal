@@ -20,7 +20,14 @@
 //!   and keeps each request and reply as read: the test proxy of SYN-04 T13
 //!   and SYN-03 T24. As [`Scripted::relay`] it may change a request's or a
 //!   reply's body on the way: the relay in the middle of SYN-05 T03 and T04
-//!   and SYN-06 T10 (E17-S2).
+//!   and SYN-06 T10 (E17-S2). [`Scripted::with_tls`] offers only the
+//!   groups and versions a test names, and [`Scripted::tap`] holds
+//!   Larsal's own TLS configuration in front of an [`LarsalServer`];
+//!   [`Scripted::agreed`] reads from rustls what each connection agreed
+//!   (CRY-05 T20). Every one offers Larsal's X25519MLKEM768 group from
+//!   larsal-crypto first, on rustls's ring provider (CRY-05.11, E25-S5).
+//! - [`Hellos`]: a server that records each ClientHello and closes the
+//!   connection unanswered (CRY-05 T20).
 //! - [`approve`]: SYN-06.11 between two clients, both users choosing Codes
 //!   match after comparing the codes (E17-S2).
 //!
@@ -40,9 +47,12 @@ use crate::client::{Server, Signer};
 use crate::sync::Clock;
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_proto::messages::DeviceId;
+use rustls::crypto::ring::default_provider;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    SupportedProtocolVersion,
 };
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -52,6 +62,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// What [`Scripted::agreed`] names, for callers without their own rustls.
+pub use rustls::{NamedGroup, ProtocolVersion};
 
 /// A clock that moves only when told or slept on; it keeps every wait.
 #[derive(Debug, Default)]
@@ -110,6 +123,9 @@ pub struct LarsalServer {
     pub der: Vec<u8>,
     pub pin: [u8; 32],
     pub seams: larsal_server::TestSeams,
+    /// The server's own TLS configuration (its certificate, key and key
+    /// exchange groups), for [`Scripted::tap`].
+    pub tls: Arc<ServerConfig>,
     pub _data: Scratch,
 }
 
@@ -149,18 +165,20 @@ pub fn larsal_server_strict() -> LarsalServer {
                 server.address().unwrap().port(),
                 cert.der().to_vec(),
                 server.test_seams(),
+                cert.server_config().unwrap(),
             );
             tx.send(started).unwrap();
             server.serve().await.unwrap();
         });
     });
-    let (port, der, seams) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (port, der, seams, tls) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let pin = sha256(&der);
     LarsalServer {
         port,
         der,
         pin,
         seams,
+        tls,
         _data: data,
     }
 }
@@ -250,12 +268,18 @@ pub type Seen = Arc<Mutex<Vec<(Request, Vec<u8>)>>>;
 
 type Script = dyn Fn(&Request) -> Response + Send + Sync;
 
+/// What each connection's handshake agreed, read from rustls on the server's
+/// side: the TLS version and the key exchange group, in order.
+pub type Agreed = Arc<Mutex<Vec<(Option<ProtocolVersion>, Option<NamedGroup>)>>>;
+
 /// A scripted server on 127.0.0.1:0 with its own self-signed certificate.
 pub struct Scripted {
     pub port: u16,
     pub pin: [u8; 32],
     /// Every request read, in order, with the raw reply sent.
     pub seen: Seen,
+    /// What each connection that sent a request agreed.
+    pub agreed: Agreed,
 }
 
 impl Scripted {
@@ -287,12 +311,28 @@ impl Scripted {
             .count()
     }
 
+    /// What each connection that sent a request agreed, in order.
+    pub fn agreed(&self) -> Vec<(Option<ProtocolVersion>, Option<NamedGroup>)> {
+        self.agreed.lock().unwrap().clone()
+    }
+
     /// A server whose every reply is `script`'s, except `GET
     /// /v1/account/keys`, which is 404 (an account without keys, as E16's;
     /// E17-S2's fail-closed download asks for it).
     pub fn new(script: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Self {
+        Self::with_tls(groups(), rustls::DEFAULT_VERSIONS, script)
+    }
+
+    /// [`Scripted::new`] on a server that offers only `groups`, at
+    /// `versions` only.
+    pub fn with_tls(
+        groups: Vec<&'static dyn SupportedKxGroup>,
+        versions: &[&'static SupportedProtocolVersion],
+        script: impl Fn(&Request) -> Response + Send + Sync + 'static,
+    ) -> Self {
         let script: Arc<Script> = Arc::new(script);
-        Self::serve(move |request: &Request| {
+        let (config, pin) = self_signed(groups, versions);
+        Self::serve(config, pin, move |request: &Request| {
             if request.method == "GET" && request.path == "/v1/account/keys" {
                 return Ok(Response::new(404, br#"{"error":"not_found"}"#).bytes());
             }
@@ -314,9 +354,26 @@ impl Scripted {
         to: &LarsalServer,
         answer: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static,
     ) -> Self {
+        let tls = self_signed(groups(), rustls::DEFAULT_VERSIONS);
+        Self::through(to, tls, answer)
+    }
+
+    /// CRY-05 T20: [`Scripted::proxy`] with Larsal's own TLS configuration
+    /// (`to`'s certificate, key and groups), so a client pinned to `to`
+    /// takes it for Larsal's server, and [`Scripted::agreed`] reads what
+    /// Larsal's server agrees with it.
+    pub fn tap(to: &LarsalServer) -> Self {
+        Self::through(to, (to.tls.clone(), to.pin), |_| None)
+    }
+
+    fn through(
+        to: &LarsalServer,
+        (tls, pin): (Arc<ServerConfig>, [u8; 32]),
+        answer: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    ) -> Self {
         let config = trusting(to);
         let port = to.port;
-        Self::serve(move |request: &Request| {
+        Self::serve(tls, pin, move |request: &Request| {
             if let Some(reply) = answer(request) {
                 return Ok(reply.bytes());
             }
@@ -338,7 +395,8 @@ impl Scripted {
     ) -> Self {
         let config = trusting(to);
         let port = to.port;
-        Self::serve(move |q: &Request| {
+        let (tls, pin) = self_signed(groups(), rustls::DEFAULT_VERSIONS);
+        Self::serve(tls, pin, move |q: &Request| {
             let raw = match request(q) {
                 Some(body) => with_body(&q.raw[..q.raw.len() - q.body.len()], &body),
                 None => q.raw.clone(),
@@ -355,40 +413,35 @@ impl Scripted {
         })
     }
 
-    fn serve(answer: impl Fn(&Request) -> io::Result<Vec<u8>> + Send + Sync + 'static) -> Self {
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "Larsal test server");
-        let cert = params.self_signed(&key).unwrap();
-        let der = cert.der().clone();
-        let pin = sha256(&der);
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = Arc::new(
-            ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![der], key)
-                .unwrap(),
-        );
+    fn serve(
+        config: Arc<ServerConfig>,
+        pin: [u8; 32],
+        answer: impl Fn(&Request) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
+        let agreed: Agreed = Arc::default();
+        let (log, deals) = (seen.clone(), agreed.clone());
         let answer = Arc::new(answer);
         thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
                 let (config, log, answer) = (config.clone(), log.clone(), answer.clone());
+                let deals = deals.clone();
                 thread::spawn(move || {
                     let Ok(conn) = ServerConnection::new(config) else {
                         return;
                     };
                     let mut s = StreamOwned::new(conn, tcp);
+                    let mut first = true;
                     // A closed connection or a refused handshake ends it.
                     while let Ok(request) = read_request(&mut s) {
+                        if first {
+                            let group = s.conn.negotiated_key_exchange_group();
+                            let deal = (s.conn.protocol_version(), group.map(|g| g.name()));
+                            deals.lock().unwrap().push(deal);
+                            first = false;
+                        }
                         let Ok(reply) = answer(&request) else {
                             return;
                         };
@@ -400,18 +453,207 @@ impl Scripted {
                 });
             }
         });
-        Self { port, pin, seen }
+        Self {
+            port,
+            pin,
+            seen,
+            agreed,
+        }
     }
 }
 
-/// A TLS client that trusts only `to`'s certificate.
+/// The key exchange groups of every test server here (CRY-05.11, E25-S5):
+/// Larsal's X25519MLKEM768 from larsal-crypto first, as Larsal's server
+/// offers it, then rustls's ring groups.
+fn groups() -> Vec<&'static dyn SupportedKxGroup> {
+    let ring = default_provider().kx_groups;
+    [vec![larsal_crypto::tls::X25519MLKEM768], ring].concat()
+}
+
+/// A self-signed certificate for 127.0.0.1 as a server config that offers
+/// only `groups` at `versions`, with the certificate's pin.
+fn self_signed(
+    groups: Vec<&'static dyn SupportedKxGroup>,
+    versions: &[&'static SupportedProtocolVersion],
+) -> (Arc<ServerConfig>, [u8; 32]) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Larsal test server");
+    let cert = params.self_signed(&key).unwrap();
+    let der = cert.der().clone();
+    let pin = sha256(&der);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let provider = CryptoProvider {
+        kx_groups: groups,
+        ..default_provider()
+    };
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    (Arc::new(config), pin)
+}
+
+/// The parts of one ClientHello that CRY-05.11 names, as their numbers:
+/// `supported_versions` (extension 0x002b), `supported_groups` (0x000a) and
+/// the groups of `key_share` (0x0033), in the order sent (RFC 8446 4.1.2,
+/// 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub versions: Vec<u16>,
+    pub groups: Vec<u16>,
+    pub shares: Vec<u16>,
+}
+
+/// CRY-05 T20: a server on 127.0.0.1:0 that reads each connection's
+/// ClientHello, keeps its bytes and closes the connection with no answer,
+/// so the client's handshake fails before it can send anything else.
+pub struct Hellos {
+    pub port: u16,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Hellos {
+    pub fn record() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let log = seen.clone();
+        thread::spawn(move || {
+            for mut tcp in listener.incoming().flatten() {
+                if let Ok(hello) = read_client_hello(&mut tcp) {
+                    log.lock().unwrap().push(hello);
+                }
+            }
+        });
+        Self { port, seen }
+    }
+
+    pub fn address(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
+    }
+
+    /// Each ClientHello read so far, parsed.
+    pub fn hellos(&self) -> Vec<Hello> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().map(|h| parse_hello(h).unwrap()).collect()
+    }
+
+    /// The bytes of extensions 0x002b, 0x000a and 0x0033 of each
+    /// ClientHello read so far, as they were sent.
+    pub fn extension_bytes(&self) -> Vec<Vec<(usize, Vec<u8>)>> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .map(|h| {
+                extensions(h)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(kind, _)| matches!(kind, 0x002b | 0x000a | 0x0033))
+                    .map(|(kind, data)| (kind, data.to_vec()))
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The handshake bytes of one ClientHello: TLS records (type 22) read until
+/// the message's own length is in.
+fn read_client_hello(s: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut message = Vec::new();
+    loop {
+        let mut header = [0u8; 5];
+        s.read_exact(&mut header)?;
+        if header[0] != 22 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut fragment = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        s.read_exact(&mut fragment)?;
+        message.extend_from_slice(&fragment);
+        if let [_, a, b, c, ..] = message[..] {
+            let length = (usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c);
+            if message.len() >= 4 + length {
+                return Ok(message);
+            }
+        }
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes([
+        *b.get(at)?,
+        *b.get(at + 1)?,
+    ])))
+}
+
+/// The extensions of a ClientHello message (type 1), each as its type and
+/// its bytes, read as RFC 8446 4.1.2 lays the message out.
+fn extensions(m: &[u8]) -> Option<Vec<(usize, &[u8])>> {
+    if *m.first()? != 1 {
+        return None;
+    }
+    // Type and length (4), legacy_version (2), random (32).
+    let mut at = 4 + 2 + 32;
+    at += 1 + usize::from(*m.get(at)?); // legacy_session_id
+    at += 2 + u16_at(m, at)?; // cipher_suites
+    at += 1 + usize::from(*m.get(at)?); // legacy_compression_methods
+    let end = at + 2 + u16_at(m, at)?;
+    at += 2;
+    let mut out = Vec::new();
+    while at + 4 <= end {
+        let (kind, length) = (u16_at(m, at)?, u16_at(m, at + 2)?);
+        out.push((kind, m.get(at + 4..at + 4 + length)?));
+        at += 4 + length;
+    }
+    Some(out)
+}
+
+/// The parts of a ClientHello that CRY-05.11 names.
+fn parse_hello(m: &[u8]) -> Option<Hello> {
+    fn list(b: &[u8]) -> Vec<u16> {
+        let (pairs, _) = b.as_chunks::<2>();
+        pairs.iter().map(|c| u16::from_be_bytes(*c)).collect()
+    }
+    let mut hello = Hello {
+        versions: Vec::new(),
+        groups: Vec::new(),
+        shares: Vec::new(),
+    };
+    for (kind, data) in extensions(m)? {
+        match kind {
+            0x002b => hello.versions = list(data.get(1..)?),
+            0x000a => hello.groups = list(data.get(2..)?),
+            0x0033 => {
+                let mut i = 2;
+                while i + 4 <= data.len() {
+                    hello
+                        .shares
+                        .push(u16::from_be_bytes([data[i], data[i + 1]]));
+                    i += 4 + u16_at(data, i + 2)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(hello)
+}
+
+/// A TLS client that trusts only `to`'s certificate, as Larsal's own client
+/// (CRY-05.11): Larsal's X25519MLKEM768 alone, TLS 1.3 alone, so Larsal's
+/// server logs no classical handshake for what goes through a proxy.
 fn trusting(to: &LarsalServer) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(to.der.clone())).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: vec![larsal_crypto::tls::X25519MLKEM768],
+        ..default_provider()
+    });
     Arc::new(
         ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth(),

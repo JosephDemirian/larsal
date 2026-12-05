@@ -7,8 +7,12 @@
 
 use super::*;
 use crate::client::tests::{client, signin};
-use crate::test_server::{Request, Response, Scripted, TestClock};
+use crate::test_server::{
+    Hello, Hellos, NamedGroup, ProtocolVersion, Request, Response, Scripted, TestClock,
+    larsal_server,
+};
 use larsal_model::{Argon2Kind, FileVersion, Kdf, Time, Uuid};
+use larsal_platform::device_key::DeviceKey;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -980,4 +984,139 @@ fn syn06_10_t08_syn03_11_t22_a_version_the_account_did_not_sign_is_refused() {
     let sent = decode(Form::Url, puts[0].header("upload-signature").unwrap()).unwrap();
     let message = upload_message(&vault_id, 7, &hash(b"merged")).unwrap();
     larsal_crypto::pq::composite_verify(keys.identity_public_key(), &message, &sent).unwrap();
+}
+
+/// CRY-05.11, CRY-05 T20 (E25-S5): Larsal's own sync client offers a Larsal
+/// sync server only TLS 1.3 and only X25519MLKEM768. A server that offers
+/// only X25519, and one that speaks only TLS 1.2 (with X25519 and
+/// secp256r1), cannot pick it: the run ends as SYN-03's connection failure
+/// (Offline, no message, as with no server at all in T21), no request
+/// reaches either server and nothing merges. The control, the same script
+/// on a server with every group, gets the run's requests, each connection on
+/// the hybrid group over TLS 1.3, read from rustls.
+#[test]
+fn cry05_11_t20_a_server_that_cannot_pick_x25519mlkem768_fails_as_connection_failure() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+    let script = |r: &Request| signin(r).unwrap_or_else(|| vault(6, b"v6"));
+    let tls12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let servers = [
+        (
+            "X25519 only",
+            Scripted::with_tls(vec![X25519], rustls::DEFAULT_VERSIONS, script),
+        ),
+        (
+            "TLS 1.2 only",
+            Scripted::with_tls(vec![X25519, SECP256R1], tls12, script),
+        ),
+    ];
+    for (case, s) in &servers {
+        let local = Fake::changed(m(1_200, 4, 65_536));
+        let mut l = link();
+        let got = run(&mut client(s), &mut l, &local, &*TestClock::at(0));
+        assert_eq!(got, Report::of(Status::Offline, Vec::new()), "{case}");
+        assert_eq!((local.merges(), l), (0, link()), "{case}");
+        assert!(s.requests().is_empty(), "{case}: a request was sent");
+        assert!(s.agreed().is_empty(), "{case}");
+        println!(
+            "CRY-05 T20 sync client, server {case}: run {got:?}, {} requests, {} handshakes agreed",
+            s.requests().len(),
+            s.agreed().len()
+        );
+    }
+    let control = Scripted::new(script);
+    let local = Fake::changed(m(1_200, 4, 65_536));
+    let _ = run(
+        &mut client(&control),
+        &mut link(),
+        &local,
+        &*TestClock::at(0),
+    );
+    assert!(!control.requests().is_empty());
+    let agreed = control.agreed();
+    assert!(!agreed.is_empty());
+    println!(
+        "CRY-05 T20 sync client, control server with every group: {} requests, agreed {agreed:?}",
+        control.requests().len()
+    );
+    for deal in agreed {
+        let hybrid = (
+            Some(ProtocolVersion::TLSv1_3),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+        assert_eq!(deal, hybrid);
+    }
+}
+
+/// CRY-05.11, CRY-05 T20: the ClientHello of the sync client's two kinds of
+/// connection, the fingerprint read (SYN-01.2) and a pinned request, as a
+/// recording server reads it: `supported_versions` lists 0x0304 alone, and
+/// `supported_groups` and `key_share` list 0x11EC alone (RFC 8446 4.2.1,
+/// 4.2.7, 4.2.8; RFC 10024). The recorder answers nothing, so both end as a
+/// connection failure.
+#[test]
+fn cry05_11_t20_the_sync_client_hello_offers_tls13_and_x25519mlkem768_alone() {
+    let hellos = Hellos::record();
+    assert_eq!(
+        crate::client::fingerprint(&hellos.address()),
+        Err(Fail::Offline)
+    );
+    let pinned = Server::<DeviceKey>::new(&hellos.address(), [7; 32]).unwrap();
+    assert_eq!(pinned.health(), Err(Fail::Offline));
+    let only = Hello {
+        versions: vec![0x0304],
+        groups: vec![0x11EC],
+        shares: vec![0x11EC],
+    };
+    let seen = hellos.hellos();
+    println!("CRY-05 T20 sync client ClientHellos (fingerprint read, pinned request): {seen:04X?}");
+    assert_eq!(seen, [only.clone(), only]);
+    // The bytes as sent (RFC 8446 4.2.1, 4.2.7, 4.2.8): one version, one
+    // group, and one key share of 1216 bytes (ML-KEM-768's 1184, X25519's 32).
+    for (i, hello) in hellos.extension_bytes().iter().enumerate() {
+        for (kind, data) in hello {
+            let head = &data[..data.len().min(8)];
+            println!(
+                "CRY-05 T20 ClientHello {i}, extension {kind:#06x}, {} bytes: {head:02X?}",
+                data.len()
+            );
+        }
+        let find = |kind: usize| hello.iter().find(|(k, _)| *k == kind).map(|(_, d)| &d[..]);
+        assert_eq!(find(0x002b), Some(&[0x02, 0x03, 0x04][..]));
+        assert_eq!(find(0x000a), Some(&[0x00, 0x02, 0x11, 0xEC][..]));
+        let share = find(0x0033).unwrap();
+        assert_eq!(share[..6], [0x04, 0xC4, 0x11, 0xEC, 0x04, 0xC0]);
+        assert_eq!(share.len(), 2 + 4 + 1216);
+    }
+}
+
+/// CRY-05.11, CRY-05 T20: Larsal's server and the sync client agree
+/// X25519MLKEM768 over TLS 1.3, read from rustls on the server's side of
+/// each connection: the tap holds Larsal's server's own TLS configuration
+/// (its certificate, key and groups, from `Certificate::server_config`) and
+/// passes each request on. Sign-up, sign-in, the list and the health check
+/// all go through it.
+#[test]
+fn cry05_11_t20_larsal_server_agrees_x25519mlkem768_over_tls13() {
+    let app = larsal_server();
+    let tap = Scripted::tap(&app);
+    assert_eq!(tap.pin, app.pin);
+    let mut a = Server::new(&tap.address(), tap.pin).unwrap();
+    a.sign_for_port(app.port);
+    a.sign_up(DeviceKey::test_seam().unwrap()).unwrap();
+    assert!(a.list().unwrap().is_empty());
+    assert_eq!(a.health(), Ok(true));
+    assert!(tap.requests().len() >= 4, "{:?}", tap.requests());
+    let agreed = tap.agreed();
+    assert!(!agreed.is_empty());
+    println!(
+        "CRY-05 T20 sync client and Larsal's server: {} requests, agreed {agreed:?}",
+        tap.requests().len()
+    );
+    for deal in agreed {
+        let hybrid = (
+            Some(ProtocolVersion::TLSv1_3),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+        assert_eq!(deal, hybrid);
+    }
 }

@@ -798,6 +798,8 @@ fn t08_weak_ed25519_half_is_refused() {
 /// test-only function (CRY-05 T29's KEM shared secret, under its cfg line),
 /// makes T10's decapsulation count crate-wide in test builds only, and shares
 /// `seal`'s receiving key check crate-wide (the account keys' checks).
+/// E25-S5's TLS group (`tls.rs`) names ml_kem for its ML-KEM-768 half, and
+/// its one public item is the group, so neither half stands alone.
 #[test]
 fn t09_no_standalone_half_in_the_api() {
     let source = include_str!("../pq.rs");
@@ -853,8 +855,23 @@ fn t09_no_standalone_half_in_the_api() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("pq.rs") {
             let text = std::fs::read_to_string(&path).unwrap();
+            let tls = path.ends_with("tls.rs");
             for name in ["ml_dsa", "ml_kem", "x_wing", "XWing"] {
-                assert!(!text.contains(name), "{} names {name}", path.display());
+                if !(tls && name == "ml_kem") {
+                    assert!(!text.contains(name), "{} names {name}", path.display());
+                }
+            }
+            if tls {
+                let public: Vec<&str> = text
+                    .lines()
+                    .map(str::trim_start)
+                    .filter(|l| l.starts_with("pub ") || l.starts_with("pub("))
+                    .collect();
+                assert_eq!(
+                    public,
+                    ["pub static X25519MLKEM768: &dyn SupportedKxGroup = &Group;"],
+                    "the TLS group's halves stay private to the group"
+                );
             }
         }
     }

@@ -143,11 +143,15 @@ const CRYPTO_CRATES: &[(&str, &str)] = &[
     ("hmac", "0.13.0"),
     ("hpke", "0.14.1"),
     ("ml-dsa", "0.1.1"),
+    ("ml-kem", "0.3.3"),
     ("p256", "0.14.0"),
     ("p384", "0.14.0"),
     ("p521", "0.14.0"),
     ("pbkdf2", "0.13.0"),
     ("rsa", "0.10.0-rc.18"),
+    // E25-S5: behind larsal-crypto's `tls` feature, for its key exchange
+    // trait only (the X25519MLKEM768 group, CRY-05.11).
+    ("rustls", "0.23.46"),
     ("salsa20", "0.11.0"),
     ("scrypt", "0.12.0"),
     ("sha1", "0.11.0"),

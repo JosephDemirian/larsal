@@ -6,17 +6,21 @@
 
 mod common;
 
-use common::{Reply, Running, block_on, client, exchange, read_all, scratch, start, tls};
+use common::{
+    Reply, Running, block_on, client, client_config, exchange, offer, read_all, scratch, start, tls,
+};
 use larsal_server::Server;
 use larsal_server::http::Config;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ProtocolVersion, version};
+use tokio_rustls::rustls::crypto::ring::kx_group;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{NamedGroup, ProtocolVersion, version};
 
 const HEALTH: &[u8] = b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
@@ -460,6 +464,183 @@ fn syn01_2_binary_prints_its_address_and_the_fingerprint() {
     assert_eq!(
         lines[1],
         format!("Certificate fingerprint (SHA-256): {}", groups.join(" "))
+    );
+}
+
+/// CRY-05 T19 (CRY-05.11): the server binary on a free port of 127.0.0.1
+/// with a fresh data folder and its standard error piped; the fingerprint
+/// line it printed, and its standard output, kept open.
+fn t19_server() -> (Stop, Running, String, impl std::io::BufRead) {
+    use std::io::BufRead;
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let data = scratch();
+    let mut server = Stop(
+        Command::new(env!("CARGO_BIN_EXE_larsal-server"))
+            .arg("--data")
+            .arg(&data.0)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = std::io::BufReader::new(server.0.stdout.take().unwrap());
+    let (mut first, mut print) = (String::new(), String::new());
+    out.read_line(&mut first).unwrap();
+    out.read_line(&mut print).unwrap();
+    let der = std::fs::read(data.0.join("tls").join("cert.der")).unwrap();
+    let s = Running {
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        cert: CertificateDer::from(der),
+        data,
+        seams: None,
+        auth: String::new(),
+        sent: std::sync::Arc::default(),
+    };
+    (server, s, print.trim_end().to_owned(), out)
+}
+
+/// One `GET /v1/health` through `connector`: the TLS version and key
+/// exchange group agreed, read from rustls, the certificate the server
+/// showed, and the reply's status.
+async fn t19_health(
+    s: &Running,
+    connector: TlsConnector,
+) -> (Option<ProtocolVersion>, Option<NamedGroup>, Vec<u8>, u16) {
+    let tcp = TcpStream::connect(s.addr).await.unwrap();
+    let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
+    let mut stream = connector.connect(name, tcp).await.unwrap();
+    let conn = stream.get_ref().1;
+    let version = conn.protocol_version();
+    let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+    let shown = conn.peer_certificates().unwrap()[0].to_vec();
+    stream.write_all(HEALTH).await.unwrap();
+    let r = Reply::parse(&read_all(&mut stream).await);
+    (version, group, shown, r.status)
+}
+
+/// The server's standard error, read after it stopped.
+fn t19_log(mut server: Stop) -> String {
+    use std::io::Read;
+    let mut err = server.0.stderr.take().unwrap();
+    drop(server);
+    let mut log = String::new();
+    err.read_to_string(&mut log).unwrap();
+    log
+}
+
+/// CRY-05.11, CRY-05 T19 (E25-S5): the server binary and a client that
+/// offers X25519MLKEM768 (Larsal's own group, from larsal-crypto) and
+/// X25519 agree X25519MLKEM768 over TLS 1.3, read from rustls. The
+/// certificate shown is the stored first-start one whose SHA-256 the binary
+/// printed (U10: the certificate and its pin are unchanged), and the log
+/// holds the request line only: no key exchange line for the hybrid group.
+#[test]
+fn cry05_11_t19_hybrid_client_agrees_x25519mlkem768_with_the_same_certificate() {
+    let (server, s, print, _out) = t19_server();
+    let groups = vec![larsal_crypto::tls::X25519MLKEM768, kx_group::X25519];
+    let config = client_config(&s.cert, &[&version::TLS13], groups);
+    let offered = offer(&config);
+    assert_eq!(offered.versions, Some(vec![0x0304]));
+    assert_eq!(offered.groups, Some(vec![0x11EC, 0x001D]));
+    let (v, group, shown, status) = block_on(t19_health(&s, TlsConnector::from(config)));
+    assert_eq!(v, Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+    assert_eq!(status, 200);
+    assert_eq!(shown, s.cert.to_vec());
+    let hex: String = larsal_crypto::hash::sha256(&[&shown])
+        .expose()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let groups: Vec<&str> = (0..8).map(|i| &hex[i * 8..i * 8 + 8]).collect();
+    let want = format!("Certificate fingerprint (SHA-256): {}", groups.join(" "));
+    assert_eq!(print, want);
+    let log = t19_log(server);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(
+        lines[0].starts_with("larsal-server: GET health 200 "),
+        "{log}"
+    );
+    println!(
+        "CRY-05 T19 hybrid client: offers {offered:04X?}; server offers {:?}; agreed {v:?} {group:?}, status {status}; log {lines:?}",
+        server_groups()
+    );
+}
+
+/// The names of the groups Larsal's server offers, in its order.
+fn server_groups() -> Vec<NamedGroup> {
+    larsal_server::tls::groups()
+        .iter()
+        .map(|g| g.name())
+        .collect()
+}
+
+/// CRY-05.11, CRY-05 T19: the server still accepts classical clients. One
+/// that offers only X25519 (TLS 1.3) and one that speaks TLS 1.2 with
+/// secp256r1 connect and get their reply, and each handshake writes one log
+/// line that names its group and nothing else (SYN-01.13): no address and
+/// no port.
+#[test]
+fn cry05_11_t19_classical_clients_connect_and_each_group_shows_in_the_log() {
+    let (server, s, _, _out) = t19_server();
+    let x25519 = client_config(&s.cert, &[&version::TLS13], vec![kx_group::X25519]);
+    let x25519_offer = offer(&x25519);
+    assert_eq!(x25519_offer.versions, Some(vec![0x0304]));
+    assert_eq!(x25519_offer.groups, Some(vec![0x001D]));
+    let first = block_on(t19_health(&s, TlsConnector::from(x25519)));
+    let (v, group, _, status) = &first;
+    assert_eq!(*v, Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(*group, Some(NamedGroup::X25519));
+    assert_eq!(*status, 200);
+    let p256 = client_config(&s.cert, &[&version::TLS12], vec![kx_group::SECP256R1]);
+    let p256_offer = offer(&p256);
+    assert_eq!(p256_offer.groups, Some(vec![0x0017]));
+    let second = block_on(t19_health(&s, TlsConnector::from(p256)));
+    let (v, group, _, status) = &second;
+    assert_eq!(*v, Some(ProtocolVersion::TLSv1_2));
+    assert_eq!(*group, Some(NamedGroup::secp256r1));
+    assert_eq!(*status, 200);
+    let log = t19_log(server);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 4, "{log}");
+    assert_eq!(
+        lines[0],
+        "larsal-server: classical TLS key exchange: X25519"
+    );
+    assert!(
+        lines[1].starts_with("larsal-server: GET health 200 "),
+        "{log}"
+    );
+    assert_eq!(
+        lines[2],
+        "larsal-server: classical TLS key exchange: secp256r1"
+    );
+    assert!(
+        lines[3].starts_with("larsal-server: GET health 200 "),
+        "{log}"
+    );
+    assert!(!log.contains("127.0.0.1"), "{log}");
+    let groups = server_groups();
+    println!(
+        "CRY-05 T19 X25519 client: offers {x25519_offer:04X?}; server offers {groups:?}; agreed {:?} {:?}, status {}; log {:?}",
+        first.0,
+        first.1,
+        first.3,
+        &lines[..2]
+    );
+    println!(
+        "CRY-05 T19 TLS 1.2 secp256r1 client: offers {p256_offer:04X?}; server offers {groups:?}; agreed {:?} {:?}, status {}; log {:?}",
+        second.0,
+        second.1,
+        second.3,
+        &lines[2..]
     );
 }
 

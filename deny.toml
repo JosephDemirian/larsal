@@ -187,9 +187,9 @@ deny = [
     { crate = "hpke", deny-multiple-versions = true },
     { crate = "hpke", wrappers = ["larsal-crypto"], reason = "only larsal-crypto imports hpke (CRY-04.1, E16-S2)" },
     # E25-S2 (CRY-05.15): the post-quantum copies, one version each. Of Larsal's
-    # crates only larsal-crypto names them (ml-kem as a dev-dependency, for its
-    # known-answer tests); otherwise ml-kem comes in through hpke and x-wing,
-    # and x-wing through hpke.
+    # crates only larsal-crypto names them: ml-kem as a dev-dependency for its
+    # vectors and, behind its tls feature, as a normal one for the X25519MLKEM768
+    # group (E25-S5); ml-kem also comes through hpke and x-wing, x-wing through hpke.
     { crate = "ml-dsa", deny-multiple-versions = true },
     { crate = "ml-dsa", wrappers = ["larsal-crypto"], reason = "only larsal-crypto imports ml-dsa (CRY-05.15, E25-S2)" },
     { crate = "ml-kem", deny-multiple-versions = true },

@@ -79,6 +79,12 @@ aes-siv = { workspace = true, features = ["zeroize"] }
 aes-kw = { workspace = true, features = ["zeroize"] }
 cmac = { workspace = true, features = ["zeroize"] }
 unicode-normalization.workspace = true
+# E25-S5 (CRY-05.11): tls.rs, Larsal's X25519MLKEM768 group for rustls, behind
+# the `tls` feature: ML-KEM-768 from the copy hpke and x-wing use (also a
+# dev-dependency, for CRY-05.16's vectors), and rustls for its key exchange
+# trait only.
+ml-kem = { workspace = true, optional = true, features = ["zeroize"] }
+rustls = { workspace = true, optional = true }
 
 [features]
 # E16-S5: a software P-256 key that signs (sign.rs `P256TestKey`), the test
@@ -94,6 +100,10 @@ test-kem-secret = []
 # the OS source fail for New SSH Key's generator. Only larsal-ffi's
 # dev-dependency turns it on; a normal build has no such seam.
 test-random = []
+# E25-S5 (CRY-05.11): tls.rs, the X25519MLKEM768 key exchange group of the
+# link to Larsal's server. Only larsal-platform's `net` and larsal-server turn
+# it on; the web vault's build never does.
+tls = ["dep:ml-kem", "dep:rustls"]
 
 [dev-dependencies]
 proptest.workspace = true

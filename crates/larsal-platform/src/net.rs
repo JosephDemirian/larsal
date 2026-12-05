@@ -9,8 +9,14 @@
 //!   feature (SN-01); making one opens no connection, and only
 //!   [`Client::get`], [`Client::get_icon`], [`Client::send`] and
 //!   [`read_fingerprint`] connect.
-//! - TLS is rustls on ring, TLS 1.2 and 1.3 only (rustls has no older
-//!   version). Every server certificate goes through macOS's own trust
+//! - TLS is rustls on ring, with Larsal's own X25519MLKEM768 key exchange
+//!   group (RFC 10024) from larsal-crypto (CRY-05.11, CRY-05.15). To
+//!   Larsal's own server ([`Client::pinned`] and [`read_fingerprint`]) only
+//!   TLS 1.3 and only X25519MLKEM768: a server that cannot pick it fails
+//!   the handshake, before any request is sent. To every other server
+//!   ([`Client::new`], U11) TLS 1.3 and 1.2 (rustls has no older version),
+//!   X25519MLKEM768 offered first and the classical groups after it,
+//!   whichever the server picks. Every server certificate goes through macOS's own trust
 //!   evaluation (Security.framework, Larsal's [`Verifier`] over
 //!   `macos/trust.rs`, LD-247 (2)) with the host name checked; nothing can
 //!   switch the checks off (SN-03). The one other check is the pin of
@@ -49,7 +55,8 @@
 //!   and [`Client::get_icon`], only status 200 is an answer.
 //!
 //! Rule 3: TLS is a transport, not Larsal's crypto. rustls, ring and macOS's
-//! trust evaluation are reached only from this module; vault keys and
+//! trust evaluation are reached only from this module (the hybrid group's
+//! ML-KEM and X25519 only through larsal-crypto); vault keys and
 //! secrets never pass through them, only the request a caller builds. The
 //! verifier writes no crypto: macOS decides trust, rustls checks the
 //! handshake signatures.
@@ -625,13 +632,14 @@ struct Tls(Arc<ClientConfig>);
 impl Tls {
     fn new(check: Check) -> Result<Self, NetError> {
         let failed = |e: rustls::Error| NetError::Network(e.to_string());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let larsal = matches!(check, Check::Pin(_) | Check::Peek(_));
+        let provider = Arc::new(provider(larsal));
         let verifier = Verifier {
             provider: provider.clone(),
             check,
         };
         let config = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .with_protocol_versions(versions(larsal))
             .map_err(failed)?
             // Larsal's verifier is the system check, not a way around it.
             .dangerous()
@@ -639,6 +647,41 @@ impl Tls {
             .with_no_client_auth();
         Ok(Self(Arc::new(config)))
     }
+}
+
+/// CRY-05.11: the key exchange groups, in this order. To Larsal's own server
+/// (`larsal`: the pin and the fingerprint probe) X25519MLKEM768 alone, so the
+/// ClientHello's `supported_groups` and `key_share` list 0x11EC alone; to
+/// other servers X25519MLKEM768 first, then the classical groups. The group
+/// is Larsal's own, from larsal-crypto; the rest is rustls's ring provider as
+/// it comes.
+fn provider(larsal: bool) -> CryptoProvider {
+    use larsal_crypto::tls::X25519MLKEM768;
+    use rustls::crypto::ring::{default_provider, kx_group};
+    let kx_groups = if larsal {
+        vec![X25519MLKEM768]
+    } else {
+        vec![
+            X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ]
+    };
+    CryptoProvider {
+        kx_groups,
+        ..default_provider()
+    }
+}
+
+/// CRY-05.11: TLS 1.3 alone to Larsal's own server (`supported_versions`
+/// lists 0x0304 alone); TLS 1.3 and 1.2 to other servers. Constants, not
+/// statics: the module holds no global (SN-01, tests/net_start.rs).
+fn versions(larsal: bool) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    const LARSAL: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    const OTHER: &[&rustls::SupportedProtocolVersion] =
+        &[&rustls::version::TLS13, &rustls::version::TLS12];
+    if larsal { LARSAL } else { OTHER }
 }
 
 impl<In: Transport> Connector<In> for Tls {
