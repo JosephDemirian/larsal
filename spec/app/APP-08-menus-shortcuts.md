@@ -37,7 +37,7 @@ Out: the actions of the owning cards; the menu bar icon's state; the window's ap
 | M08-01 | Start view heading and line | No vault is open. / Create a vault, open one, or import passwords from another app. |
 | M08-02 | Start view list heading | Recently opened |
 | M08-03 | Menu bar icon tooltip | Larsal: all vaults locked / Larsal: <n> vault unlocked / Larsal: <n> vaults unlocked |
-| M08-04 | Asking before "Remove All Keys from SSH Agent…" | alert: "Remove All", "Cancel" (default). Message: Remove every key from the SSH agent? Details: This also removes keys that other programs added. |
+| M08-04 | Asking before "Remove All Keys from SSH Agent…" | alert: "Remove All", "Cancel" (default). Message: Remove every key from Larsal's SSH agent? Details: Keys that were added to other agents stay there. |
 | M08-05 | A custom shortcut that macOS keeps for itself | under the shortcut field, red: macOS uses this shortcut. Choose another one. |
 | M08-06 | Keyboard Shortcuts sheet title | Keyboard Shortcuts |
 
@@ -148,7 +148,7 @@ APP-08.9 **Tools menu.**
 | ID | Item | Shortcut | Enabled when | Does |
 |---|---|---|---|---|
 | `ACT-GEN-OPEN-TOOL` | Password Generator (mockup's toolbar button) | ⌥⌘G | always | FEA-02: opens the toolbar generator; with no unlocked vault shown, in a small window of its own |
-| `action.ssh_clear` | Remove All Keys from SSH Agent… | – | hidden unless the agent feature is on | M08-04, then INT-06 (SI-07: this removes keys of other programs too) |
+| `action.ssh_clear` | Remove All Keys from SSH Agent… | – | hidden unless the agent feature is on | M08-04, then INT-06.28 (Larsal's loaded keys only, LD-390) |
 
 APP-08.10 **Window menu.** Minimize (⌘M) and Zoom (macOS; Minimize follows APP-08.19). Then `action.next_vault` "Show Next Vault" (⌃Tab, also ⇧⌘]) and `action.prev_vault` "Show Previous Vault" (⌃⇧Tab, also ⇧⌘[), both wrapping around; then one item per open vault, named as in the vault switcher, with a check on the shown one, ⌘1 to ⌘8 for the first eight and ⌘9 for the last (`action.vault_n`). Then Bring All to Front and the window list (macOS). Reference: ⌘1 to ⌘9 the same; next and previous vault with ⌥Tab and ⌥⇧Tab on Mac, and with ⌘PageDown and ⌘PageUp (its toolkit's Control modifier, which is Command on Mac).
 
@@ -284,7 +284,7 @@ APP-08.25 **VoiceOver and keyboard access** (AT-K06).
 - **Locking stays one key away**: ⌘L and ⇧⌘L, the vault switcher, and the menu bar icon's "Lock Everything", also while the window is hidden.
 - **Screen capture** is only allowed from View > Permit Screen Capture, unchecked at every start (APP-10.4, SC-05).
 - **Masking toggles** (S-VIEW-06, S-VIEW-07) change only what the list shows; passwords are masked by default (SC-04).
-- **Removing every SSH key** asks first, because it also removes keys of other programs (SI-07, M08-04).
+- **Removing every SSH key** asks first (M08-04).
 - **Hiding is not locking**: hiding or minimizing the window does not lock unless lock-on-minimize is on (APP-02.8, SR-03).
 - **No web links** in menus before publishing (AGENTS.md rule 7).
 - Parity rows: SR-03 (minimize and hide, with the lock-on-minimize delay), SC-04 (masking toggles), SC-05 (screen capture toggle), SI-07 (the clear-agent item). Attack check: AT-K06 (VoiceOver).

@@ -190,8 +190,8 @@ Also on the page: a line with links to the reference's own browser extension (La
 | ID | Key | Shown as | Values | Default | Effect | Rows | Larsal |
 |---|---|---|---|---|---|---|---|
 | S-SSH-01 | `ssh.enabled` | Turn on SSH agent integration | on/off | off | APP-01.31 | SI-07 | B |
-| S-SSH-02 | `ssh.socket_override` | Agent socket override | path, spaces trimmed; Mac | empty = the system's `SSH_AUTH_SOCK` | APP-01.31 | SI-07 | B |
-| S-SSH-03 | `ssh.sk_provider_override` | Security key provider override | text, trimmed; Mac | empty = `SSH_SK_PROVIDER`, else `internal` | Sent when a key needs a security key provider (INT-06). | SI-07 | B |
+| S-SSH-02 | `ssh.socket_override` | Agent socket override | path, spaces trimmed; Mac | retired (LD-385): kept as stored, never read | APP-01.31 | SI-07 | B |
+| S-SSH-03 | `ssh.sk_provider_override` | Security key provider override | text, trimmed; Mac | retired (LD-385): kept as stored, never read | Sent when a key needs a security key provider (INT-06). | SI-07 | B |
 
 Read-only beside them: the current socket value and provider value, or an empty marker when none.
 
@@ -375,7 +375,7 @@ APP-01.29 **Shortcuts page.** Double-click on an action opens a small dialog wit
 
 APP-01.30 **Browser page.** A browser box shows checked when Larsal's manifest file exists in that browser's folder. On OK a checked box writes the manifest (failure: an error naming the browser) and an unchecked box deletes it. S-BRW-25 on writes the manifest into S-BRW-27 for the kind in S-BRW-26 (reference; Larsal 1.0 has no own folder, D-INT01-6). While S-BRW-01 is on, the page shows an error when the proxy program is missing: the S-BRW-24 path when S-BRW-23 is on (the field also turns red), else the installed proxy's expected path. Folders and manifests: INT-01.
 
-APP-01.31 **SSH page.** The socket used is S-SSH-02 when set, else `SSH_AUTH_SOCK`. While S-SSH-01 is on, the page shows: a warning when both are empty; else a test listing of the agent's keys with "connection works" or the agent's error. Switching S-SSH-01 off removes from the agent every key Larsal added (INT-06).
+APP-01.31 **SSH page.** INT-06.38. Turning S-SSH-01 on starts Larsal's agent; turning it off empties Larsal's agent and closes its socket (INT-06.26). Larsal never tests or lists another agent. Keys load from each vault's next unlock on (INT-06.22); while Larsal's agent could not start, an unlock loads nothing.
 
 APP-01.32 **Shared groups page.** S-SHARE-01 and -02 allow imports and exports of shared groups (INT-08). When no identity is stored, one is made the first time it is needed: an RSA 2048-bit key pair, signer name = the macOS login name. Generate makes a new one; editing the signer name changes only the name. Reference edge: S-SHARE-03 is not loaded into the screen, so its box always shows checked and OK stores on (Verified 2026-10-28, V-A01-4: the page's form starts with the box checked, the page's load routine never sets it from the stored value, and OK stores what the box shows); Larsal loads the stored value (D-01-10).
 
@@ -458,7 +458,7 @@ Differs in installed version (2.7.11): 158 stored values (no S-ENTRY-01, no S-BR
 | Import file empty, unreadable or of another format | APP-01.11 error; nothing changes |
 | Global shortcut refused by macOS | Field turns red with the reason; the value is still stored on OK (S-AT-07) |
 | Proxy program missing while browser integration is on | Page error (APP-01.30) |
-| No SSH agent socket | Page warning (APP-01.31) |
+| Larsal's agent could not start | "Not running" on the Socket row (INT-06.38) |
 | A remembered vault, key file or folder was deleted | Reopen skips it (APP-01.17); a missing folder removes its role (APP-01.15) |
 | Settings file edited by hand while Larsal runs | Larsal (D-01-1): the file is read at start only; the next write by Larsal replaces the edits. |
 | Two copies running (reference with S-START-01 off) | Both write one settings file; the last writer wins. Larsal: never two copies (D-01-4). |
@@ -557,8 +557,8 @@ Demo paths are under `/tmp/spec-app01/`. "Mail" is a demo entry with user `demo@
 | APP-01.29 c | A has a custom shortcut | Restore defaults in A's dialog, OK | A has its default; nothing stored for A |
 | APP-01.30 a | S-BRW-01 on, Firefox box off | Check Firefox, OK | Larsal's manifest exists in Firefox's folder (INT-01); uncheck and OK: file removed |
 | APP-01.30 b | S-BRW-01 on, S-BRW-23 on, S-BRW-24 = `/tmp/spec-app01/missing-proxy` | Open the page | Error about the missing proxy; field red |
-| APP-01.31 a | S-SSH-01 on, `SSH_AUTH_SOCK` unset, S-SSH-02 empty | Open the SSH page | Warning: no agent socket |
-| APP-01.31 b | Demo agent at `/tmp/spec-app01/agent.sock`; S-SSH-02 set to it | Open the page | "Connection works" status |
+| APP-01.31 a | S-SSH-01 off | Open the SSH page | Larsal's socket and setup line shown; Copy Setup Line disabled; no socket exists |
+| APP-01.31 b | A plain file at Larsal's socket path | Turn S-SSH-01 on, OK | "Not running" with the reason; the file is still there |
 | APP-01.32 a | No identity stored; macOS login name `demo` | Open the shared groups page, OK | Signer `demo`, fingerprint shown; identity stored (Larsal: in the Keychain, service `app.larsal.vault`, account `share-identity`, label `Larsal shared groups identity`; it survives a quick unlock cleanup, APP-04 T47) |
 | APP-01.32 b | Reference, S-SHARE-03 stored off | Open the page | Box shows checked; OK stores on (Verified 2026-10-28, V-A01-7, from the source; see APP-01.32). Larsal: shows unchecked |
 | APP-01.33 a | S-CFG-02 = 3 | Set master password `password1` (Poor, FEA-05.4) | Refused as below the required quality; a Good password is accepted without the weak warning |

@@ -291,7 +291,7 @@ Show as QR Code's encoder (FEA-10.4 to .10, E21-S3): `encode()` (the 1,272-byte 
 |---|---|---|
 | `larsal-browser` | E7 | Browser bridge host, encrypted channel, URL matching, site access prompts, passkeys |
 | `larsal-autotype` | E8 | Sequence parser, window matching, typing on macOS (Accessibility permission) |
-| `larsal-sshagent` | E9 | Adds and removes keys in the system SSH agent |
+| `larsal-sshagent` | E9, E24 | Larsal's own SSH agent: serves the vault's keys on Larsal's socket, signs only through larsal-crypto, and never contacts another agent (LD-385) |
 | `larsal-hwkey` | E10 | Hardware key challenge-response over USB |
 | `larsal-share` | E11 | Shared groups and remote sync |
 | `larsal-files` | E22 | File encryption in the public file format: see its section above. No FFI until E22-S4 |

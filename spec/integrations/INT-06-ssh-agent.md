@@ -1,16 +1,14 @@
 # INT-06 SSH agent
 
 Status: reviewed (LD-173, LD-175)
-Epics: E9-S1 (agent client, limits), E9-S2 (keys from attachments and files, unlock and lock); the editor page and the detail row are built with E9-S2 on top of E5-S5; INT-06.31 to INT-06.36 (Larsal's own agent) are built in E9-S2 too (decided: spec/decisions.md LD-173, no new story)
+Epics: E9-S1 (agent client, limits), E9-S2 (keys from attachments and files, unlock and lock); the editor page and the detail row are built with E9-S2 on top of E5-S5; INT-06.31 to INT-06.36 (Larsal's own agent) are built in E9-S2 too (decided: spec/decisions.md LD-173, no new story); E24-S3a (LD-385, LD-387, LD-389, LD-390): Larsal's own agent serves every key and the system-agent client is retired (INT-06.11 to INT-06.20 and the system-agent parts of INT-06.21 to INT-06.38).
 Parity rows: SI-07, SD-05, SR-16, SR-07, SR-12 (the "SSH key" file dialog folder only)
 
 ## What it does
 
 An entry can carry an SSH private key: as one of its attachments, or as a path to a key file on this Mac. A small settings attachment in the same entry says how Larsal uses that key with an SSH agent: add it when the vault unlocks, remove it when the vault locks, ask before each use, remove it after a time limit.
 
-Larsal does not sign anything for normal keys. It is a client of the agent that already runs on the Mac: it decrypts the key in memory, sends it to the agent with the OpenSSH agent protocol (add with a lifetime and a confirm limit, remove one, remove all, list), and wipes its own copy. Programs such as `ssh` and `git` then use the key through the agent. On macOS that agent is the system `ssh-agent`, started by launchd on demand; its socket path reaches Larsal through `SSH_AUTH_SOCK`.
-
-For keys marked "Ask before each use" the system agent cannot ask the user on a stock Mac (observed, see INT-06.37). The locked design shows Larsal's own question instead. Decided (D-INT06-1 (b), LD-173): Larsal runs a small agent inside Larsal for those keys only (INT-06.31 to INT-06.36).
+Larsal serves the keys itself (LD-385). While the feature is on, Larsal runs its own SSH agent (INT-06.32) and keeps each loaded key, decrypted, inside it while its vault is unlocked. Programs such as `ssh` and `git` use the keys only when they are told to use Larsal's socket (INT-06.36). Larsal never sends a key to another agent, never forwards a request to one, never lists another agent's keys and never picks a key file on disk by itself. Keys marked "Ask before each use" ask every time (INT-06.34); other keys sign without a question. Program approvals (INT-06.E24.09 to INT-06.E24.11) come with E24-S3b.
 
 Neighbor cards: FMT-14 (the settings attachment name, stored encoded), FMT-13 and MOD-05 (attachments), MOD-04 (recycle bin), MOD-08 (placeholders in the password), APP-01 (S-SSH-01 to S-SSH-03, the file dialog folder roles), APP-02 (lock steps), APP-03 (clipboard for the public key and fingerprint), APP-06.22 (after-unlock steps), APP-08 (menu items, ⌃H and ⌃⇧H, M08-04), FEA-08 (imports that carry SSH keys), INT-07 (security keys for vaults; not the same thing as SSH keys that live on a security key).
 
@@ -22,11 +20,11 @@ Public standards a Builder needs: the SSH agent protocol (IETF draft-ietf-sshm-s
 
 **The key.** Either another attachment of the same entry, or a file on disk named by a path in the settings. The private key may be encrypted; then the entry's Password field holds its passphrase.
 
-**The agent.** A Unix domain socket. Path: S-SSH-02 when set, else `SSH_AUTH_SOCK` from Larsal's environment. On this Mac (macOS 26.6) launchd gives `/var/run/com.apple.launchd.<random>/Listeners`; older macOS releases used `/private/tmp/com.apple.launchd.<random>/Listeners` (the mockup's example). The random part changes at every login.
+**The agent.** Larsal's own socket (INT-06.32). Larsal reads no `SSH_AUTH_SOCK` and connects to no other agent's socket (LD-385).
 
-**Larsal settings** (APP-01): S-SSH-01 `ssh.enabled` (off), S-SSH-02 `ssh.socket_override` (empty), S-SSH-03 `ssh.sk_provider_override` (empty).
+**Larsal settings** (APP-01): S-SSH-01 `ssh.enabled` (off). S-SSH-02 and S-SSH-03 are retired (LD-385): a stored value is kept as it is and never read.
 
-**Outputs.** Messages to the agent; the "Loaded" state on the detail view and the editor page; the public key line and fingerprint (not secret); the messages of this card.
+**Outputs.** Replies on Larsal's socket; the "Loaded" state on the detail view and the editor page; the public key line and fingerprint (not secret); the messages of this card.
 
 **Limits** (Larsal's own unless marked as the reference's):
 
@@ -36,9 +34,11 @@ Public standards a Builder needs: the SSH agent protocol (IETF draft-ietf-sshm-s
 | Settings attachment size | 64 KiB | INT-06.2 |
 | bcrypt-pbkdf rounds in an encrypted key | 1 to 1,000 (D-INT06-3) | INT-06.9 |
 | Lifetime | 1 to 999,999,999 seconds stored (the reference's spin box maximum); the editor control steps 1 to 1,440 minutes | INT-06.20 |
-| Agent reply size | 262,144 bytes (256 KiB, the OpenSSH agent's own message limit) | INT-06.14 |
-| Agent connect plus reply time | 2 seconds per request | INT-06.14 |
-| Socket path length | 103 bytes (the macOS Unix socket path limit is 104 bytes with the final zero) | INT-06.13 |
+| Message size on Larsal's socket | 262,144 bytes (256 KiB, the OpenSSH agent's own message limit) | INT-06.E24.08 |
+| Time for the rest of a message once its first byte came, and for one reply | 2 seconds | INT-06.E24.08 |
+| A connection with no message | 600 seconds, then closed | INT-06.32 |
+| Connections at once | 32; one more is closed at once | INT-06.32 |
+| Socket path length | 103 bytes (the macOS Unix socket path limit is 104 bytes with the final zero) | INT-06.32 |
 | Question dialog | 60 seconds, then Deny | INT-06.34 |
 
 ## Rules
@@ -110,76 +110,66 @@ INT-06.10 **Secret handling.** The decrypted private key, the passphrase and eve
 
 ### Talking to the agent
 
-INT-06.11 **Which agent.** S-SSH-02 when it is not empty after trimming spaces, else `SSH_AUTH_SOCK` from Larsal's own environment, read when each request starts. Neither set: MI06-01, no request. On macOS an app started from Finder, the Dock or at login gets `SSH_AUTH_SOCK` from launchd, which also starts the system agent on the first connection (the agent's launchd job: `/usr/bin/ssh-agent -l`, socket key `SSH_AUTH_SOCK`; read with `plutil` and `launchctl print` on this Mac).
+INT-06.11 **Which agent.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.12 **One request per connection.** Larsal connects, writes one message, reads one reply and closes, as the reference does. Messages never overlap: Larsal sends at most one request at a time to the agent.
+INT-06.12 **One request per connection.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.13 **Socket checks** (Larsal goes further; the reference only checks that the path exists). Before connecting: the path is at most 103 bytes, it is a socket (checked without following a final link), and its owner is the current user. After connecting: the peer's user id (`getpeereid`) is the current user's. Any failure: MI06-03, nothing sent. Observed on this Mac: the launchd socket and its folder belong to the user, folder mode 0700.
+INT-06.13 **Socket checks**. Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.14 **Framing.** Each message is a `uint32` length in big-endian order followed by that many bytes; the first byte is the message number. The connect and the whole reply must finish within 2 seconds; a reply longer than 262,144 bytes is refused. Timeout, closed connection or oversize reply: MI06-02. Reply numbers: 6 success, 5 failure, 12 identity list; anything else to Larsal's request is a protocol error (MI06-02).
+INT-06.14 **Framing.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.15 **Add.** Message 17 (add identity) when no limit applies, else 25 (add identity with limits). Body: `string` key type, the private key fields of the table below, `string` comment (INT-06.8); then, for message 25, in this order: the lifetime limit (byte 1, `uint32` seconds) when the lifetime switch is on; the confirm limit (byte 2) when "Ask before each use" is on and D-INT06-1 is (a); for the two `sk-` types always the extension limit (byte 255, `string` `sk-provider@openssh.com`, `string` the provider of INT-06.38). The fields are copied from the key's private part as stored in the OpenSSH file (the same encoding):
+INT-06.15 **Add.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-| Key type | Private key fields, in order |
-|---|---|
-| `ssh-ed25519` | `string` public key (32 bytes), `string` secret seed and public key (64 bytes) |
-| `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521` | `string` curve name (`nistp256`, `nistp384`, `nistp521`), `string` public point, `mpint` private scalar |
-| `ssh-rsa` | `mpint` n, `mpint` e, `mpint` d, `mpint` iqmp, `mpint` p, `mpint` q |
-| `sk-ssh-ed25519@openssh.com` | `string` public key, `string` application, `byte` flags, `string` key handle, `string` reserved |
-| `sk-ecdsa-sha2-nistp256@openssh.com` | `string` curve name, `string` public point, `string` application, `byte` flags, `string` key handle, `string` reserved |
+INT-06.16 **Loading again.** Loading a key that Larsal's agent already holds for the same vault replaces it, with the new comment, lifetime and ask setting, except that a key loaded for an entry that asks before each use stays as it is when an entry that does not ask loads the same key (R06-5, LD-175).
 
-Reply 6: added. Reply 5: MI06-04 with the hints that apply. Observed on a throwaway OpenSSH 10.3 agent: an unknown limit byte and the provider extension on a key that is not `sk-` both give 5.
+INT-06.17 **Remove one.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.16 **Adding again.** Adding a key the agent already holds succeeds and replaces its comment and its limits: a second add without the lifetime takes the time limit away, a second add without confirm takes the confirm away (observed on a throwaway OpenSSH 10.3 agent). Larsal uses this: "Load into SSH Agent" on a loaded key refreshes its limits.
+INT-06.18 **Remove all.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.17 **Remove one.** Message 18, `string` public key blob (RFC 4253 section 6.6). This needs no passphrase. Reply 6: removed. Reply 5 means the agent does not hold the key (observed); Larsal then shows the Not loaded state without an error.
+INT-06.19 **List.** Retired by LD-385 (E24-S3a): Larsal is never a client of another agent. Larsal's own agent reads the framing of INT-06.E24.08.
 
-INT-06.18 **Remove all.** Message 19 (remove all identities). Reply 6: MI06-20; otherwise MI06-21. Reference difference: it then sends a second request meant as the protocol version 1 remove-all (message 9), but because it reuses the first request's buffer the bytes sent are `13 09`, a second remove-all with a stray byte (OpenSSH 10.3 answers both `09` alone and `13 09` with success; observed on a throwaway agent); it treats any reply as success. Larsal sends one message 19.
-
-INT-06.19 **List.** Message 11; reply 12: `uint32` count, then per key `string` public key blob and `string` comment. Larsal reads at most as many entries as the reply holds and refuses a count that cannot fit the reply (MI06-02). A key is Loaded when its blob is in the list.
-
-INT-06.20 **Lifetime.** The agent removes the key by itself when the lifetime ends. Larsal sends the stored seconds unchanged when they are 1 to 999,999,999. A stored value below 1 with the lifetime switch on: MI06-17 and no add. Observed: an OpenSSH agent given lifetime 0 accepts the key and drops it at once, so the reference's "0" silently loads nothing. The editor control (INT-06.40) shows minutes and steps by 1 minute from 1 to 1,440 (24 hours); a stored value that is not a whole number of minutes shows rounded up, and the stored value is kept until the user moves the stepper (D-INT06-4).
+INT-06.20 **Lifetime.** Larsal's agent removes the key when the lifetime ends, counted from the load (INT-06.35). Larsal uses the stored seconds unchanged when they are 1 to 999,999,999. A stored value below 1 with the lifetime switch on: MI06-17 and no add. Observed: an OpenSSH agent given lifetime 0 accepts the key and drops it at once, so the reference's "0" silently loads nothing. The editor control (INT-06.40) shows minutes and steps by 1 minute from 1 to 1,440 (24 hours); a stored value that is not a whole number of minutes shows rounded up, and the stored value is kept until the user moves the stepper (D-INT06-4).
 
 ### When keys go in and out
 
-INT-06.21 **Feature off.** While S-SSH-01 is off Larsal never contacts any agent and never opens Larsal's own agent socket. The editor's SSH page, the detail view row and the SSH menu items are hidden (APP-08, reference). Settings attachments in entries are kept unchanged.
+INT-06.21 **Feature off.** While S-SSH-01 is off Larsal opens no agent socket and loads no key. On or off, Larsal never contacts another agent (LD-385). The editor's SSH page, the detail view row and the SSH menu items are hidden (APP-08, reference). Settings attachments in entries are kept unchanged.
 
-INT-06.22 **On unlock.** When the "vault unlocked" signal arrives (APP-06.22 step 10, after the vault shows), Larsal goes through its entries in tree order (a group's own entries in their stored order first, then its subgroups, depth-first; reference) and, for each entry with an SSH key (INT-06.4) whose `AddAtDatabaseOpen` is true, reads, decrypts and adds the key (INT-06.15 or, with "Ask before each use" under D-INT06-1 (b), INT-06.31). This runs in the background; the user can work meanwhile. Failures (key not readable, not decrypted, refused by the agent, or refused by INT-06.23) are collected and shown once as MI06-18, listing each entry title with its reason. Reference difference: it says nothing when a key cannot be read or decrypted; it shows each agent refusal as its own message, so only the last one stays visible; and it stays silent when the key is already in its records from any vault, which hides the other-vault refusal of INT-06.23.
+INT-06.22 **On unlock.** When the "vault unlocked" signal arrives (APP-06.22 step 10, after the vault shows), Larsal goes through its entries in tree order (a group's own entries in their stored order first, then its subgroups, depth-first; reference) and, for each entry with an SSH key (INT-06.4) whose `AddAtDatabaseOpen` is true, reads, decrypts and loads the key into Larsal's agent (INT-06.31). This runs in the background; the user can work meanwhile. Failures (key not readable, not decrypted, a key type that has no reviewed signing backend yet (MI06-38), or refused by INT-06.23) are collected and shown once as MI06-18, listing each entry title with its reason. Reference difference: it says nothing when a key cannot be read or decrypted; it shows each agent refusal as its own message, so only the last one stays visible; and it stays silent when the key is already in its records from any vault, which hides the other-vault refusal of INT-06.23. Keys load only while Larsal's agent runs (E24-S3a, C1-04). While it could not start (INT-06.32; the page shows "Not running", INT-06.38), an unlock reads and decrypts no SSH key, loads nothing and shows no MI06-18. Once the agent starts (S-SSH-01 turned on, or OK on the page after the thing in the way is gone), keys load from each vault's next unlock on, as when S-SSH-01 is turned on while a vault is open.
 
-INT-06.23 **Larsal's records.** For every key Larsal added, Larsal keeps: its public key blob, the vault session that added it, its remove-on-lock flag, and whether it sits in the system agent or in Larsal's own agent. These records live in memory only. Adding a key that Larsal's records hold for another open vault is refused with MI06-05 (reference).
+INT-06.23 **Larsal's records.** For every key in Larsal's agent Larsal keeps its public key blob, the vault session that loaded it, the end of its lifetime and whether it asks before each use. Memory only. Loading a key that Larsal's agent holds for another open vault is refused with MI06-05 (reference).
 
-INT-06.24 **On lock.** As step 10 of the lock (APP-02.15), for the vault being locked: each recorded key with remove-on-lock is removed (INT-06.17, or from Larsal's own agent); then every record of that vault is dropped, also those whose key stays in the agent (reference). Closing a vault locks it first, so close does the same (reference). The removals finish within 1 second of the lock (AT-H01) unless the agent does not answer (2 s timeout each). A failed removal never holds the lock; MI06-19 shows after it.
+INT-06.24 **On lock** (LD-387, INT-06.E24.15). The first step of a lock (APP-02.15), before anything is saved or torn down, is memory only and never waits on a client, a question, a signature or the disk: the loads of that vault stop after the current key; an open question about one of its keys ends as Deny; every key of that vault leaves Larsal's agent and is wiped, whatever its old remove-on-lock option; a request read before the lock and not yet answered gets failure; a signature made before the lock is never sent; a load on its way for that vault adds nothing. Closing a vault locks it first, so close does the same (reference); Lock All does it for every vault. Slow cleanup never delays the lock. A signature already sent cannot be taken back.
 
-INT-06.25 **On quit.** Every unlocked vault is locked (APP-02), so INT-06.24 runs for each. Keys without remove-on-lock stay in the system agent after Larsal quits (reference). Keys in Larsal's own agent always go away with it (INT-06.32).
+INT-06.25 **On quit.** Every unlocked vault is locked (APP-02), so INT-06.24 runs for each; then Larsal's agent and its socket go. No key outlives Larsal.
 
-INT-06.26 **Feature turned off.** When S-SSH-01 goes from on to off, Larsal removes every key in its records, with or without remove-on-lock, then drops all records and closes Larsal's own agent socket. It never removes keys other programs added (decided: spec/decisions.md LD-63). Reference difference: it removes only the keys marked remove-on-lock.
+INT-06.26 **Feature turned off.** When S-SSH-01 goes from on to off, the loads stop, every key leaves Larsal's agent, wiped, and Larsal's agent and its socket go. Keys in other agents are never touched (LD-385, LD-63).
 
 INT-06.27 **Per entry.**
-- "Load into SSH Agent" (APP-08, ⌃H), the detail view's "Load key" button, and the editor's "Add to agent now": read, decrypt and add the selected entry's key. In the editor, the page's current values are used, saved or not (reference). The record's remove-on-lock flag comes from those values.
-- "Remove from SSH Agent" (⌃⇧H) and the editor's "Remove from agent": remove the key (INT-06.17) and drop its record.
-- Changing "Remove the key when the vault locks" on the editor page while the key is recorded changes the record at once, before the entry is saved (reference).
+- "Load into SSH Agent" (APP-08, ⌃H), the detail view's "Load key" button, and the editor's "Add to agent now": read, decrypt and load the selected entry's key into Larsal's agent. In the editor, the page's current values are used, saved or not (reference). The record's remove-on-lock flag comes from those values.
+- "Remove from SSH Agent" (⌃⇧H) and the editor's "Remove from agent": the key leaves Larsal's agent, wiped.
 - Each action shows its result in place: the Loaded state, or the error message.
 
-INT-06.28 **Remove all keys.** Tools menu "Remove All Keys from SSH Agent…", after M08-04 (APP-08): message 19 to the system agent, every key leaves Larsal's own agent too, all records are dropped. This also removes keys other programs added to the system agent; M08-04 says so (SI-07).
+INT-06.28 **Remove all keys** (LD-390). Tools menu "Remove All Keys from SSH Agent…", after M08-04 (APP-08): every key leaves Larsal's agent, wiped; MI06-20. Keys that were added to other agents stay there: Larsal never contacts them.
 
-INT-06.29 **Entry changes while a key is loaded.** Moving the entry to the recycle bin, deleting it, editing its key or settings, or deleting the key attachment does not touch the agent. The key stays until the vault locks (if marked), the lifetime ends, or the user removes it (reference). The record stays with the vault.
+INT-06.29 **Entry changes while a key is loaded.** Moving the entry to the recycle bin, deleting it, editing its key or settings, or deleting the key attachment does not touch Larsal's agent. The key stays until the vault locks (if marked), the lifetime ends, or the user removes it (reference). The record stays with the vault.
 
-INT-06.30 **The Loaded state.** Larsal lists the agent (INT-06.19) when the detail view or the editor's SSH page shows an entry with an SSH key, and after each add or remove. A key whose lifetime ended shows Not loaded at the next list. No polling.
+INT-06.30 **The Loaded state.** Larsal's agent holds the key. A key whose lifetime ended shows Not loaded the next time the state is read. No polling, no other agent asked.
 
 ### Ask before each use (D-INT06-1)
 
 Rules INT-06.31 to INT-06.36 apply: option (b) was decided (spec/decisions.md LD-173). INT-06.37 records why option (a) was not chosen; INT-06.37, MI06-34 and test cases T29, T32 and T60 are kept for history and are not built.
 
-INT-06.31 **Where these keys go.** A key with "Ask before each use" on is never sent to the system agent. Larsal keeps it, decrypted, inside its own agent (INT-06.32) from the add until it is removed: by the lock of its vault (always, whatever remove-on-lock says: Larsal keeps no decrypted key of a locked vault, AT-C01), by lifetime, by "Remove from SSH Agent", by "Remove All Keys…", by turning the feature off, or by quitting. The add, remove and record rules of INT-06.22 to INT-06.29 apply unchanged.
+INT-06.31 **Where keys go** (LD-385, INT-06.E24.07). Every loaded key, ordinary or asking, stays decrypted inside Larsal's agent (INT-06.32) from the load until it leaves: by the lock of its vault (always, LD-387), by lifetime, by "Remove from SSH Agent", by "Remove All Keys…", by turning the feature off, or by quitting. No key goes to another agent.
 
-INT-06.32 **Larsal's own agent socket.** Path `~/Library/Application Support/Larsal/agent.sock` (placeholder name, renamed with D1), mode 0600 in a folder of mode 0700. Larsal creates it when S-SSH-01 is on and Larsal runs, removes a stale file of that name first only when it is a socket owned by the user, and deletes it at quit or when the feature is turned off. Every connection must come from the current user (`getpeereid`); others are closed at once. Larsal reads the same message framing and limits as INT-06.14.
+INT-06.32 **Larsal's own agent socket.** Path `~/Library/Application Support/Larsal/agent.sock` (placeholder name, renamed with D1), mode 0600 in a folder of mode 0700. Larsal creates it when S-SSH-01 is on and Larsal runs, removes a stale file of that name first only when it is a socket owned by the user, and deletes it at quit or when the feature is turned off. Every connection must come from the current user (`getpeereid`); others are closed at once. Larsal reads the same message framing and limits as INT-06.14. A connection may stay open without a message for 600 seconds; at most 32 connections are served at once and one more is closed at once (INT-06.E24.08).
 
-INT-06.33 **What Larsal's agent answers.**
-- 11 (list): the public blobs and comments of the keys it holds (all of them belong to unlocked vaults, INT-06.31), followed by the list of the system agent (INT-06.11) when one is reachable.
-- 13 (sign: `string` key blob, `string` data, `uint32` flags): for a key it holds, Larsal asks the question (INT-06.34); Allow Once signs the data and replies 14 (`string` signature: `string` algorithm name, `string` signature blob); Deny, the timeout or a lock reply 5. RSA follows the flags: 2 means `rsa-sha2-256`, 4 means `rsa-sha2-512`, neither means `ssh-rsa` with SHA-1, which Larsal refuses with 5 (OpenSSH has not used it by default since 8.8). For a key it does not hold, Larsal forwards the request to the system agent and passes the reply back.
-- 27 (extension) named `session-bind@openssh.com`: Larsal records the host key for that connection (used by INT-06.34) and replies 6 after the signature in it checks with the host key; other extensions are forwarded.
-- Every other message (17, 18, 19, 25 and the rest) is forwarded to the system agent byte for byte. With no system agent: 5.
-- Signing uses only approved crates through larsal-crypto (AGENTS rule 3): Ed25519 (`ed25519-dalek`) and ECDSA P-256 (`p256`). RSA needs an RSA crate (the same question as D-INT04-2) and P-384, P-521 and the `sk-` types are not signed by Larsal. For those types the switch "Ask before each use" is disabled with MI06-33.
+INT-06.33 **What Larsal's agent answers** (INT-06.E24.08, INT-06.E24.17, INT-06.E24.18, LD-389, LD-390). Nothing is forwarded.
+- 11 (list): the public blobs and comments of the keys it holds now, every one of an unlocked vault; with every vault locked, an empty list.
+- 13 (sign: `string` key blob, `string` data, `uint32` flags): for a key it holds, a key that asks before each use asks first (INT-06.34); then Larsal signs and replies 14 (`string` signature: `string` algorithm name, `string` signature blob). Ed25519 (RFC 8709), ECDSA P-256 with SHA-256, P-384 with SHA-384 and P-521 with SHA-512 (RFC 5656) take flags 0 only. RSA takes exactly one of the flags 2 (`rsa-sha2-256`) and 4 (`rsa-sha2-512`) (RFC 8332); no flag, both flags or any other bit is failure, and SHA-1 never runs. A key it does not hold, a key of a locked vault, Deny, the question's time running out, a lock or lifetime end before the signature is sent, and every failure: 5.
+- 18 (remove one) and 19 (remove all): act on the keys of Larsal's agent only; 18 replies 6 when it held the key, else 5; 19 replies 6.
+- 27 (extension) named `session-bind@openssh.com`: checked and kept for that connection (used by INT-06.34), never passed on; 6 when the host key's signature checks, 5 when it does not or the host key's type cannot be checked.
+- Every other message: 5, and nothing changes. Among them 17 and 25 (add), 20 and 26 (smartcard add: no library is ever loaded), 21 (smartcard remove), 22 and 23 (agent lock and unlock: the vault's lock is Larsal's lock), and every other extension.
+- Signing runs only in larsal-crypto (AGENTS rule 3, `ssh.rs`). RSA signs with blinding and a fresh draw from the OS random source for every signature (RUSTSEC-2023-0071, LD-389). Keys on a security key (`sk-` types) are not loaded: MI06-38 until E24-S3d.
 
 INT-06.34 **The question** (frame `dialogs-ssh-key-use`). Larsal comes to the front and shows a dialog: title MI06-29, text MI06-30 (or MI06-31 when the host is unknown), buttons "Deny" and "Allow Once" (the primary button, as drawn; Return chooses it, Escape chooses Deny).
 - The program is the name of the process at the other end of the socket, read from the kernel by its process id (`LOCAL_PEERPID`), for example `ssh` or `git`.
@@ -188,18 +178,13 @@ INT-06.34 **The question** (frame `dialogs-ssh-key-use`). Larsal comes to the fr
 
 INT-06.35 **Lifetime in Larsal's agent.** Larsal removes the key from its own agent when the lifetime ends, counted from the add.
 
-INT-06.36 **Setting it up.** SSH clients reach Larsal's agent only when told to. The settings page shows Larsal's socket and a button that copies the line `IdentityAgent "<path>"` for `~/.ssh/config` (MI06-32). Because Larsal's agent forwards everything it does not handle, a host pointed at it still sees the system agent's keys while Larsal runs. When Larsal is not running, the socket is gone and `ssh` falls back to its key files.
+INT-06.36 **Setting it up.** SSH clients reach Larsal's agent only when told to. The settings page shows Larsal's socket and the button "Copy Setup Line", which copies the line `IdentityAgent "<path>"` for the hosts that should use Larsal's keys in `~/.ssh/config` (MI06-32). Larsal's agent passes nothing to another agent, so a host pointed at it sees only Larsal's keys. When Larsal is not running, the socket is gone and `ssh` falls back to its own key files. Keys added to other agents before stay there; the page says so (MI06-39).
 
-INT-06.37 **Option (a) instead.** "Ask before each use" sends the confirm limit (INT-06.15) to the system agent, which then asks through its askpass helper before every use. A stock Mac has no helper: the launchd job of the system agent has no `SSH_ASKPASS` and no `DISPLAY` in its environment (observed with `launchctl print`), and an OpenSSH agent without a helper refuses every signature of such a key (observed on a throwaway agent: reply 5). So under (a) Larsal shows MI06-34 when the switch is turned on and with each add of such a key; the dialog frame is not used.
+INT-06.37 Retired with option (a) (LD-385). **Option (a) instead.** "Ask before each use" sends the confirm limit (INT-06.15) to the system agent, which then asks through its askpass helper before every use. A stock Mac has no helper: the launchd job of the system agent has no `SSH_ASKPASS` and no `DISPLAY` in its environment (observed with `launchctl print`), and an OpenSSH agent without a helper refuses every signature of such a key (observed on a throwaway agent: reply 5). So under (a) Larsal shows MI06-34 when the switch is turned on and with each add of such a key; the dialog frame is not used.
 
 ### Settings page
 
-INT-06.38 **SSH Agent settings page** (frame `settings-settings-ssh-agent`; APP-01.31).
-- "Work with the SSH agent" (VoiceOver "SSH") with the line "Adds keys from entries to the system agent.": S-SSH-01. The rows below, under the heading "Agent", are disabled while it is off (APP-01.5).
-- "Status": the socket path in use (INT-06.11) in the code font, or "Not set"; and the state: "Connected" when a list request (INT-06.19) succeeds, else "Not connected" with the reason (MI06-01, MI06-02 or MI06-03). Larsal checks when the page opens, when the switch turns on and when the socket setting changes.
-- "Use a different socket": a switch (VoiceOver "Socket"); on, it shows a path field for S-SSH-02 (spaces trimmed on save). Off clears S-SSH-02.
-- "Security key provider", "For sk-ed25519 keys on a hardware key.": a picker with "Built-in" (sends `internal`) and "Choose a library…" (MI06-26; a file chooser; the path is stored in S-SSH-03). With S-SSH-03 empty, the provider is `SSH_SK_PROVIDER` from Larsal's environment, else `internal` (reference). MI06-28 shows under the picker when "Built-in" is chosen: observed on this Mac, the system OpenSSH has no built-in provider (`ssh-keygen -t ed25519-sk` says no provider was given), and an OpenSSH agent accepts only provider libraries in its allowed folders.
-- Under D-INT06-1 (b): one more row, "Larsal's agent", with Larsal's socket path, the state "Ready" or the error, and the button "Copy Setup Line" (MI06-32). The mockup has no such row (D-INT06-7).
+INT-06.38 **SSH Agent settings page** (frame `ssh-agent` of the E24 proposals; APP-01.31). Group "Agent": "Work with SSH keys" (VoiceOver "SSH") with the line "Only unlocked vault keys. Programs ask Larsal before using a key.": S-SSH-01; "Socket" with Larsal's socket in the code font, the home folder shown as `~`; when Larsal's agent could not start while S-SSH-01 is on, the pill "Not running" with the reason as its help. Group "Setup for selected hosts": the line `IdentityAgent "‹socket›"` in the code font with "Copy Setup Line" (disabled while S-SSH-01 is off, APP-01.5; after copying, "Setup line copied." under the line: MI06-32); "Program approvals" with "Review Program Approvals…" (waits for E24-S3b). Under the groups, MI06-39. The rows "Status", "Use a different socket" and "Security key provider" are gone with S-SSH-02 and S-SSH-03.
 
 ### Editor page and detail view
 
@@ -217,7 +202,7 @@ INT-06.41 **Choosing the key.** The attachment picker lists the draft's attachme
 
 INT-06.42 **The key panel.** It reads the selected key whenever the source changes or the page opens (INT-06.5 to INT-06.8; no decryption). Readable: type, fingerprint, comment (or MI06-27 for an encrypted key until an add decrypted it in this session), public key line. Not readable: the panel shows the message of INT-06.5 or INT-06.6 in place of the rows. No source chosen: MI06-36. "Copy public key" copies the public key line (not a secret; APP-03 decides the clipboard handling).
 
-INT-06.43 **Detail view row** (frame `states-server-with-ssh-key`). For an entry with an SSH key: a field "SSH key · ‹type›" with the fingerprint and a copy button ("Copy fingerprint"); a field "SSH agent" with the state ("Loaded" or "Not loaded") and a note: "Removed when the vault locks" when remove-on-lock is on or the key asks before each use (INT-06.31), else "Stays loaded after the vault locks", with ", removed after ‹n› min" added when the lifetime switch is on (MI06-25). The quick action "Load key" runs INT-06.27. A key that cannot be read shows its message in the field instead.
+INT-06.43 **Detail view row** (frame `states-server-with-ssh-key`). For an entry with an SSH key: a field "SSH key · ‹type›" with the fingerprint and a copy button ("Copy fingerprint"); a field "SSH agent" with the state ("Loaded" or "Not loaded") and a note: "Removed when the vault locks" for every key (LD-387), with ", removed after ‹n› min" added when the lifetime switch is on (MI06-25). The quick action "Load key" runs INT-06.27. A key that cannot be read shows its message in the field instead.
 
 INT-06.44 **No key generator.** Larsal does not create SSH keys (D-INT06-6). The reference's editor has a generator (RSA 2048 to 4096, ECDSA 256 to 521, Ed25519) that writes the new key as an attachment named after its type.
 
@@ -227,10 +212,10 @@ Larsal's own wording; IDs are ours; ‹…› marks a placeholder. No text is ta
 
 | ID | Kind | Rule | Larsal text |
 |---|---|---|---|
-| MI06-01 | error | INT-06.11 | No SSH agent was found. macOS normally provides one through SSH_AUTH_SOCK; you can also set a socket in SSH Agent settings. |
-| MI06-02 | error | INT-06.14, INT-06.19 | Larsal couldn't reach the SSH agent at ‹path›. |
-| MI06-03 | error | INT-06.13 | Larsal won't use ‹path›: it is not an SSH agent socket that belongs to you. (Also for a missing socket or folder: nothing is sent, LD-183.) |
-| MI06-04 | error | INT-06.15 | The SSH agent did not take the key of “‹title›”. Then, per case: "It may not accept a time limit." (lifetime on); "Keys on a security key need a provider the agent accepts. Check SSH Agent settings." (`sk-` type) |
+| MI06-01 | error | INT-06.11 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-02 | error | INT-06.14, INT-06.19 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-03 | error | INT-06.13 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-04 | error | INT-06.15 | Retired (LD-385, LD-390; the id is never reused) |
 | MI06-05 | error | INT-06.23 | This key is already loaded from another open vault, ‹vault name›. Lock that vault or remove the key there first. |
 | MI06-06 | error | INT-06.5 | “‹title›” has no attachment named ‹name›. |
 | MI06-07 | error | INT-06.5 | Larsal can't open the key file ‹path›. |
@@ -245,24 +230,26 @@ Larsal's own wording; IDs are ours; ‹…› marks a placeholder. No text is ta
 | MI06-16 | error | INT-06.9 | This key's passphrase protection uses ‹n› rounds; Larsal allows at most 1,000. Protect it again with fewer rounds, for example "ssh-keygen -p -a 100 -f ‹file›". |
 | MI06-17 | error | INT-06.20 | The time limit must be at least 1 minute. |
 | MI06-18 | banner | INT-06.22 | Some SSH keys were not loaded: ‹titles›. Button "Details" lists each title with its message. |
-| MI06-19 | banner | INT-06.24 | Larsal couldn't take the key of “‹title›” out of the SSH agent. Use Remove All Keys from SSH Agent… to clear it. |
-| MI06-20 | toast | INT-06.18 | Every key was removed from the SSH agent. |
-| MI06-21 | error | INT-06.18 | The SSH agent did not remove its keys. |
-| MI06-22 | state | INT-06.38 | Connected / Not connected |
+| MI06-19 | banner | INT-06.24 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-20 | toast | INT-06.28 | Every key Larsal loaded was removed from Larsal's SSH agent. Keys added to other agents stay there. |
+| MI06-21 | error | INT-06.18 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-22 | state | INT-06.38 | Retired (LD-385, LD-390; the id is never reused) |
 | MI06-23 | state | INT-06.40, INT-06.43 | Loaded in agent / Loaded / Not loaded |
 | MI06-24 | note | INT-06.2 | Larsal can't read this entry's SSH settings. Saving this page replaces them. |
-| MI06-25 | note | INT-06.43 | Removed when the vault locks / Stays loaded after the vault locks / , removed after ‹n› min |
-| MI06-26 | label | INT-06.38 | Built-in / Choose a library… |
+| MI06-25 | note | INT-06.43 | Removed when the vault locks / , removed after ‹n› min |
+| MI06-26 | label | INT-06.38 | Retired (LD-385, LD-390; the id is never reused) |
 | MI06-27 | placeholder | INT-06.8, INT-06.42 | Shown after the key is unlocked |
-| MI06-28 | hint | INT-06.38 | The SSH agent built into macOS has no built-in provider. To use keys that live on a security key, choose a provider library. |
+| MI06-28 | hint | INT-06.38 | Retired (LD-385, LD-390; the id is never reused) |
 | MI06-29 | dialog title | INT-06.34 | Allow ‹program› to use “‹entry title›”? |
 | MI06-30 | dialog text | INT-06.34 | ‹program› wants to sign in to ‹host› with this key. |
 | MI06-31 | dialog text | INT-06.34 | ‹program› wants to sign with this key. |
-| MI06-32 | row | INT-06.36 | Larsal's agent · ‹path› · Ready. Button "Copy Setup Line"; toast after copying: Setup line copied. Add it to ~/.ssh/config for the hosts that should use keys that ask first. |
-| MI06-33 | hint | INT-06.33 | Asking before each use works with Ed25519 and ECDSA P-256 keys. |
-| MI06-34 | warning | INT-06.37 | The SSH agent in macOS can't ask you. With this on, every use of the key is refused unless the agent has an askpass helper. |
+| MI06-32 | row | INT-06.36, INT-06.38 | Socket · ‹path›. Setup for selected hosts: IdentityAgent "‹path›". Button "Copy Setup Line"; toast after copying: Setup line copied. |
+| MI06-33 | hint | INT-06.33 | Retired (LD-385, LD-390; the id is never reused) |
+| MI06-34 | warning | INT-06.37 | Retired (LD-385, LD-390; the id is never reused) |
 | MI06-35 | toast | INT-06.42, INT-06.43 | Public key copied / Fingerprint copied |
 | MI06-36 | note | INT-06.42 | Choose the private key: an attachment or a file. |
+| MI06-38 | error | INT-06.33, INT-06.E24.17 | Key type needs a reviewed signing backend |
+| MI06-39 | note | INT-06.36, INT-06.38 | No system-agent keys are forwarded. Existing copies elsewhere must be removed or revoked separately. |
 
 
 ## Edge cases and errors
@@ -367,61 +354,65 @@ Demo vault V (`ssh-demo.larsalvault`, password `demo-ssh-vault`, S-SSH-01 on):
 | T17 INT-06.6 | K1, K2, Kr, and test assets for P-384, P-521, `sk-ssh-ed25519` and `sk-ecdsa` (public parts made by the `ssh-key` crate's test helpers) | Show the key panel | Types `ED25519`, `ECDSA`, `RSA 3072`, `ECDSA P-384`, `ECDSA P-521`, `ED25519-SK`, `ECDSA-SK` |
 | T18 INT-06.7 | E1 (K1e, encrypted) | Open the SSH page | Type `ED25519`, fingerprint `SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc`, comment MI06-27, public key line without comment; no decryption ran (spy) |
 | T19 INT-06.8 | E2 (K1 without comment, user `alex`) | Load into SSH Agent; list the agent | Comment `alex@id_plain` |
-| T20 INT-06.9 | E1 with password `demo-ssh-pass` | Load | Reply 6; the agent lists K1's blob with comment `demo@app` |
+| T20 INT-06.9 | E1 with password `demo-ssh-pass` | Load | Reply 6; the agent lists K1's blob with comment `demo@app`. Retired (LD-385, E24-S3a): replaced by T19/T39 in Larsal's agent and E24-S17 |
 | T21 INT-06.9 | E1 with password empty; with `wrong-pass` | Load | MI06-14 (no KDF ran, spy); MI06-15 |
 | T22 INT-06.9 | Attachment K1big | Load | MI06-16 naming 1001, returned in under 50 ms (no KDF ran) |
 | T23 INT-06.9 | E1's password set to `{REF:P@T:Shared}` and an entry "Shared" with password `demo-ssh-pass` | Load | Added |
 | T24 INT-06.10 | Debug build with the secret wipe hook | Load E1, then scan the process memory for `demo-ssh-pass` and for K1's 32-byte seed `4571b783af8586364697dd7d05efd44a89b8ee822c3aa8986adb0822ed2a0619` after 1 s | Not found outside the vault's own protected field storage (AT-C01 method) |
-| T25 INT-06.11 | `SSH_AUTH_SOCK` unset, S-SSH-02 empty | Open the settings page | Status "Not set", MI06-01 |
-| T26 INT-06.13 | S-SSH-02 = a regular file; = a symbolic link to the throwaway socket; = a socket owned by another user (test fixture run as root in CI only) | Open the settings page | MI06-03 each; nothing written to any of them |
-| T27 INT-06.14 | A fake agent that accepts and never answers; one that answers with a 300 KiB reply; one that answers byte 99 | Load E1 | MI06-02 after 2 s; MI06-02; MI06-02 |
-| T28 INT-06.15 | E1 with lifetime on, 120 | Load, recording the bytes sent (fake agent) | Message 25; after the comment: `01 00 00 00 78`; no other limit |
-| T29 INT-06.15 | Under (a): E1 with confirm and lifetime 120 | Load (fake agent) | Message 25 ending in `01 00 00 00 78 02` |
-| T30 INT-06.15 | An `sk-ssh-ed25519` test key; S-SSH-03 empty, `SSH_SK_PROVIDER` unset | Load (fake agent) | Message 25 ending in byte 255, `string` `sk-provider@openssh.com`, `string` `internal` |
-| T31 INT-06.15 | Throwaway OpenSSH agent; E1 with lifetime 2 | Load; list at once; list after 4 s | Listed; then not listed (AT-H02, lifetime) |
-| T32 INT-06.15 | Askpass agent (exit 0), option (a), E1 with confirm | Load; then `ssh-keygen -Y sign -n file -f k1.pub data` with that agent | Signature made; the askpass log holds one prompt naming `demo@app` and K1's fingerprint (AT-H02, confirm). With exit 1: the signing fails |
-| T33 INT-06.16 | E1 loaded with lifetime 120 | Turn the lifetime off on the page, Add to agent now; wait past 120 s (fake clock in a fake agent) | One key; the second add sent message 17; still listed |
-| T34 INT-06.17 | Throwaway agent without K1 | Remove from SSH Agent on E1 | Reply 5; the page shows "Not loaded"; no error |
-| T35 INT-06.18 | Throwaway agent holding K1 and K2 (K2 added with `ssh-add`) | Tools, Remove All Keys from SSH Agent…, Remove All | Message 19 only (no message 9); agent empty; MI06-20 |
-| T36 INT-06.19 | Fake agent answering a count of 1,000,000 in a 9-byte reply | Open E1's SSH page | MI06-02; no large allocation |
+| T25 INT-06.11 | `SSH_AUTH_SOCK` unset, S-SSH-02 empty | Open the settings page | Status "Not set", MI06-01. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
+| T26 INT-06.13 | S-SSH-02 = a regular file; = a symbolic link to the throwaway socket; = a socket owned by another user (test fixture run as root in CI only) | Open the settings page | MI06-03 each; nothing written to any of them. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
+| T27 INT-06.14 | A fake agent that accepts and never answers; one that answers with a 300 KiB reply; one that answers byte 99 | Load E1 | MI06-02 after 2 s; MI06-02; MI06-02. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
+| T28 INT-06.15 | E1 with lifetime on, 120 | Load, recording the bytes sent (fake agent) | Message 25; after the comment: `01 00 00 00 78`; no other limit. Retired (LD-385, E24-S3a): replaced by E24-S18 (T37 keeps the lifetime 0 refusal) |
+| T29 INT-06.15 | Under (a): E1 with confirm and lifetime 120 | Load (fake agent) | Message 25 ending in `01 00 00 00 78 02`. Retired (LD-385, E24-S3a): replaced by E24-S18 (T37 keeps the lifetime 0 refusal) |
+| T30 INT-06.15 | An `sk-ssh-ed25519` test key; S-SSH-03 empty, `SSH_SK_PROVIDER` unset | Load (fake agent) | Message 25 ending in byte 255, `string` `sk-provider@openssh.com`, `string` `internal`. Retired (LD-385, E24-S3a): replaced by E24-S18 (T37 keeps the lifetime 0 refusal) |
+| T31 INT-06.15 | Throwaway OpenSSH agent; E1 with lifetime 2 | Load; list at once; list after 4 s | Listed; then not listed (AT-H02, lifetime). Retired (LD-385, E24-S3a): replaced by T50/T71 in Larsal's agent |
+| T32 INT-06.15 | Askpass agent (exit 0), option (a), E1 with confirm | Load; then `ssh-keygen -Y sign -n file -f k1.pub data` with that agent | Signature made; the askpass log holds one prompt naming `demo@app` and K1's fingerprint (AT-H02, confirm). With exit 1: the signing fails. Retired (LD-385, E24-S3a) with INT-06.37 |
+| T33 INT-06.16 | E1 loaded with lifetime 120 | Turn the lifetime off on the page, Add to agent now; wait past 120 s (fake clock in a fake agent) | One key; the second add sent message 17; still listed. Retired (LD-385, E24-S3a): replaced by E24-S18 (T37 keeps the lifetime 0 refusal) |
+| T34 INT-06.17 | Throwaway agent without K1 | Remove from SSH Agent on E1 | Reply 5; the page shows "Not loaded"; no error. Retired (LD-385, E24-S3a): replaced by R06-3/E24-S18 and T70/LD-390 |
+| T35 INT-06.18 | Throwaway agent holding K1 and K2 (K2 added with `ssh-add`) | Tools, Remove All Keys from SSH Agent…, Remove All | Message 19 only (no message 9); agent empty; MI06-20. Retired (LD-385, E24-S3a): replaced by R06-3/E24-S18 and T70/LD-390 |
+| T36 INT-06.19 | Fake agent answering a count of 1,000,000 in a 9-byte reply | Open E1's SSH page | MI06-02; no large allocation. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
 | T37 INT-06.20 | E1 with lifetime on, stored 0 | Load | MI06-17; nothing sent |
 | T38 INT-06.20 | Stored 90 | Open the page | Stepper shows 2 min; saving without touching it keeps 90; pressing More then Less stores 120 |
 | T39 INT-06.22 | V locked; throwaway agent empty | Unlock V | E1 and E2 hold the same key K1, so the agent lists one key, with the comment of the later add in tree order (`alex@id_plain`); E3 is not added (add off); E4 fails; E5 is not tried; MI06-18 names "Old key" only |
 | T40 INT-06.22 | V unlocked with E1 added, S-SSH-01 on | Lock, unlock again with E1 still in the agent (remove-on-lock turned off first) | No message for E1 |
 | T41 INT-06.23 | V and a copy W (other path, same keys) | Unlock V, then W | W's adds of K1 fail with MI06-05 naming V |
-| T42 INT-06.24 | V unlocked; then Load into SSH Agent on E1 (remove on; this later add of K1 sets its record, INT-06.16) and on E3 (K2, remove off) | Lock V; list the agent within 1 s | K1 gone, K2 still there (AT-H01); Larsal holds no record of V |
-| T43 INT-06.24 | Agent killed after unlock | Lock V | The lock finishes; MI06-19 for E1 after the unlock view shows |
-| T44 INT-06.24 | Close V's window instead of locking | List the agent | Same as T42 |
-| T45 INT-06.25 | E1 and K2 loaded as in T42 | Quit Larsal | K1 gone, K2 stays |
-| T46 INT-06.26 | V unlocked; E1 (remove on) and E3's K2 (remove off) loaded by Larsal; K9 added by `ssh-add` | Turn S-SSH-01 off | K1 and K2 gone; K9 stays (LD-63) |
-| T47 INT-06.27 | E1 in the editor, unsaved change: remove-on-lock off | Add to agent now; then lock V without saving (discard) | Added; at lock K1 stays (the record took the page value) |
-| T48 INT-06.27 | E1 loaded with remove on | Open the editor, turn remove-on-lock off, Cancel the editor, lock | K1 stays (the record changed at once, as the reference) |
+| T42 INT-06.24 | V unlocked; then Load into SSH Agent on E1 (remove on; this later add of K1 sets its record, INT-06.16) and on E3 (K2, remove off) | Lock V; list the agent within 1 s | K1 gone, K2 still there (AT-H01); Larsal holds no record of V. Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T43 INT-06.24 | Agent killed after unlock | Lock V | The lock finishes; MI06-19 for E1 after the unlock view shows. Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T44 INT-06.24 | Close V's window instead of locking | List the agent | Same as T42. Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T45 INT-06.25 | E1 and K2 loaded as in T42 | Quit Larsal | K1 gone, K2 stays. Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T46 INT-06.26 | V unlocked; E1 (remove on) and E3's K2 (remove off) loaded by Larsal; K9 added by `ssh-add` | Turn S-SSH-01 off | K1 and K2 gone; K9 stays (LD-63). Retired (LD-385, E24-S3a): replaced by T46 in Larsal's agent |
+| T47 INT-06.27 | E1 in the editor, unsaved change: remove-on-lock off | Add to agent now; then lock V without saving (discard) | Added; at lock K1 stays (the record took the page value). Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T48 INT-06.27 | E1 loaded with remove on | Open the editor, turn remove-on-lock off, Cancel the editor, lock | K1 stays (the record changed at once, as the reference). Retired (LD-385, E24-S3a): replaced by E24-S15 |
 | T49 INT-06.29 | E1 loaded | Move E1 to the recycle bin; list the agent | K1 still listed |
-| T50 INT-06.30 | E1 loaded with lifetime 2 (throwaway agent) | Open the detail view after 4 s | "Not loaded" |
-| T51 INT-06.31 | (b): E1 with confirm on; E2's add on unlock off (E2 holds the same K1) | Unlock V | The system agent does not list K1; Larsal's agent lists K1 followed by the system agent's keys |
+| T50 INT-06.30 | E1 loaded with lifetime 2 (throwaway agent) | Open the detail view after 4 s | "Not loaded". Retired (LD-385, E24-S3a): replaced by T50/T71 in Larsal's agent |
+| T51 INT-06.31 | (b): E1 with confirm on; E2's add on unlock off (E2 holds the same K1) | Unlock V | The system agent does not list K1; Larsal's agent lists K1 followed by the system agent's keys. Retired (LD-385, E24-S3a): replaced by E24-S07 and E24-S18 |
 | T52 INT-06.32 | (b): Larsal running, feature on | `stat` Larsal's socket and folder; connect as another user (CI fixture) | Modes 0600 and 0700; the other user's connection is closed at once |
 | T53 INT-06.33 | (b): E1 with confirm loaded; `ssh-keygen -Y sign` through Larsal's socket | Answer Allow Once | A valid Ed25519 signature (checked with `ssh-keygen -Y verify`) |
-| T54 INT-06.33 | (b): K2 (ECDSA P-256) with confirm; Kr with the switch | Open the page for Kr; sign with K2 | Kr: "Ask before each use" disabled with MI06-33; K2: signature checks |
-| T55 INT-06.33 | (b): Larsal's agent; `ssh-add -l` and `ssh-add k9` through Larsal's socket | Run | The list shows Larsal's keys then the system agent's; K9 lands in the system agent (forwarded) |
+| T54 INT-06.33 | (b): K2 (ECDSA P-256) with confirm; Kr with the switch | Open the page for Kr; sign with K2 | Kr: "Ask before each use" disabled with MI06-33; K2: signature checks. Retired (LD-385, E24-S3a): replaced by E24-S17 |
+| T55 INT-06.33 | (b): Larsal's agent; `ssh-add -l` and `ssh-add k9` through Larsal's socket | Run | The list shows Larsal's keys then the system agent's; K9 lands in the system agent (forwarded). Retired (LD-385, E24-S3a): replaced by E24-S07 and E24-S18 |
 | T56 INT-06.33 | (b): RSA key in Larsal's agent (only if an RSA crate is approved); sign request with flags 0 | Send | Reply 5 |
 | T57 INT-06.34 | (b): sign request from `ssh` with a checked session binding for host key H; `known_hosts` has `web01.example H` | Show | Title "Allow ssh to use “Server root · web-01”?", text with `web01.example`; Escape gives 5 |
 | T58 INT-06.34 | (b): two sign requests at once; no answer | Wait | One dialog at a time; the first ends as Deny after 60 s (fake clock), then the second shows |
 | T59 INT-06.34 | (b): dialog open | Lock V | Dialog closes; reply 5 |
-| T60 INT-06.37 | (a): turn "Ask before each use" on for E1 | Look | MI06-34 under the switch |
-| T61 INT-06.38 | Settings page, throwaway agent at S-SSH-02 | Open | Status shows the path and "Connected"; with the agent stopped: "Not connected" and MI06-02 |
-| T62 INT-06.38 | Provider picker | Choose "Built-in"; choose a library at `/tmp/spec-int06/libsk.dylib` | S-SSH-03 = empty and MI06-28 shown (the picker shows Built-in when S-SSH-03 is empty and `SSH_SK_PROVIDER` unset); S-SSH-03 = the path |
+| T60 INT-06.37 | (a): turn "Ask before each use" on for E1 | Look | MI06-34 under the switch. Retired (LD-385, E24-S3a) with INT-06.37 |
+| T61 INT-06.38 | Settings page, throwaway agent at S-SSH-02 | Open | Status shows the path and "Connected"; with the agent stopped: "Not connected" and MI06-02. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
+| T62 INT-06.38 | Provider picker | Choose "Built-in"; choose a library at `/tmp/spec-int06/libsk.dylib` | S-SSH-03 = empty and MI06-28 shown (the picker shows Built-in when S-SSH-03 is empty and `SSH_SK_PROVIDER` unset); S-SSH-03 = the path. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
 | T63 INT-06.40 | E1 in the editor | Read the page | Texts and VoiceOver names of frame `editor-editor-ssh-agent`; stepper "10 min" disabled while the lifetime switch is off |
 | T64 INT-06.41 | E1 with attachments `id_ed25519` (444 B), `notes.txt`, and the settings attachment | Open the picker | Two items, sorted, with sizes; no settings attachment |
 | T65 INT-06.42 | E3 | Copy public key | Clipboard holds K2's public key line with comment `ecdsa@app`; MI06-35 |
 | T66 INT-06.43 | E1 loaded, remove on, lifetime on 10 min | Show the detail view | "SSH key · ED25519", the fingerprint, "Loaded", "Removed when the vault locks, removed after 10 min", button "Load key" |
 | T67 INT-06.44 | Editor SSH page | Look for a key generator | None |
-| T68 INT-06.12 | Fake agent that records connections and answers slowly (1 s) | Load E1, and press Remove from SSH Agent while the add runs | Two connections one after the other, each with exactly one message; the remove starts only after the add's reply |
-| T69 INT-06.21 | S-SSH-01 off; fake agent at S-SSH-02 counting connections | Unlock V, select E1, open the editor | Zero connections; Larsal's own agent socket does not exist |
+| T68 INT-06.12 | Fake agent that records connections and answers slowly (1 s) | Load E1, and press Remove from SSH Agent while the add runs | Two connections one after the other, each with exactly one message; the remove starts only after the add's reply. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
+| T69 INT-06.21 | S-SSH-01 off; fake agent at S-SSH-02 counting connections | Unlock V, select E1, open the editor | Zero connections; Larsal's own agent socket does not exist. Retired (LD-385, E24-S3a): replaced by the E24-S07 decoy cases |
 | T70 INT-06.28 | (b): Larsal's agent holds K1 (E1 with ask on); the system agent holds K2 from E3 | Remove All Keys from SSH Agent…, Remove All; then lock V | Both agents empty, Larsal's records empty; the lock sends no remove message |
 | T71 INT-06.35 | (b): E1 with ask on and lifetime 2 | List Larsal's socket at once and after 4 s | Listed, then not listed |
 | T72 INT-06.36 | (b): settings page | Press Copy Setup Line | The clipboard holds `IdentityAgent "` + Larsal's socket path + `"`; MI06-32's toast shows |
 | T73 INT-06.39 | S-SSH-01 on; E6 (no settings) | Open the editor | The SSH Agent page is listed and shows the defaults (main switch off, `From a file on this Mac` selected, 10 min) |
-| T74 INT-06.31 | (b): E1 with confirm on and remove-on-lock off, loaded; debug build with the secret wipe hook | Lock V; list Larsal's socket; scan the process memory for K1's seed after 1 s | Nothing listed from V; the detail note before the lock read "Removed when the vault locks"; seed not found (AT-C01 method) |
+| T74 INT-06.31 | (b): E1 with confirm on and remove-on-lock off, loaded; debug build with the secret wipe hook | Lock V; list Larsal's socket; scan the process memory for K1's seed after 1 s | Nothing listed from V; the detail note before the lock read "Removed when the vault locks"; seed not found (AT-C01 method). Retired (LD-385, E24-S3a): replaced by E24-S15 |
+| T75 INT-06.33 | Larsal's agent holding K1 | send 17, 25, 20, 26, 21, 22, 23 and an unknown extension | each 5; the list unchanged; no file, library or other socket opened |
+| T76 INT-06.33 | an RSA key loaded | sign with flags 0, 2, 4, 6, 1, 8 | 2 and 4 give `rsa-sha2-256` and `rsa-sha2-512` signatures that check; the others 5 |
+| T77 INT-06.24 | a sign request held before the release; a lock | lock at each order point | no signature leaves after the lock started; the lock never waits for it |
+| T78 INT-06.22 | A plain file at Larsal's socket path; S-SSH-01 on, so the page shows "Not running"; V with E1 (key K2, add on unlock) | Unlock V; remove the file and turn the agent on (OK); lock V and unlock it again | After the first unlock Larsal's agent holds nothing and the file is unchanged; after OK the agent runs and still holds nothing; after the next unlock it holds K2; after a lock, nothing |
 
 ## How this was learned
 
