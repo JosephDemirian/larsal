@@ -22,6 +22,11 @@ struct LarsalSettingsView: View {
         .foregroundStyle(Tok.text)
         .frame(minWidth: 760, minHeight: 520)
         .background(Tok.ground)
+        .overlay(alignment: .top) {
+            if let grants = model.approvals {
+                SshApprovalsSheet(model: model, grants: grants)
+            }
+        }
         .overlay {
             // E16-S9: Add a server over the window (mockup `.scrim`).
             if let add = model.addServer {
@@ -34,6 +39,10 @@ struct LarsalSettingsView: View {
         .onExitCommand {
             guard model.addServer == nil else {
                 model.addServer = nil
+                return
+            }
+            guard model.approvals == nil else {
+                model.approvals = nil
                 return
             }
             model.cancel()

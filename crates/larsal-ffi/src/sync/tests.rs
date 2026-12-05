@@ -7857,6 +7857,49 @@ fn syn03_2_c1r4_05_a_new_download_keeps_another_server_vaults_link() {
     assert!(!files.iter().any(|f| f.ends_with("/Personal.larsalvault")));
 }
 
+/// CRY-05.11, CRY-05 T20, E25-S5 ruling (6): the app's own path to Larsal's
+/// server, through larsal-ffi's public calls only (`sync_fingerprint`,
+/// `sync_add_server`, `sync_sign_up`, `sync_put_vault`): every connection
+/// agrees X25519MLKEM768 over TLS 1.3, read from rustls on the server's
+/// side (the tap holds Larsal's server's own TLS configuration). The same
+/// calls against a ClientHello recorder send `supported_versions` 0x0304
+/// alone and `supported_groups` and `key_share` 0x11EC alone, and fail.
+#[test]
+fn cry05_11_t20_the_app_agrees_x25519mlkem768_over_tls13_with_larsal_server() {
+    let app = larsal_server();
+    let tap = Scripted::tap(&app);
+    let address = tap.address();
+    let a = first_proxied(&address, app.pin, app.port, "cry05-11-a");
+    put(&a, &address);
+    assert!(tap.requests().iter().any(|r| r.method == "PUT"));
+    let agreed = tap.agreed();
+    assert!(!agreed.is_empty());
+    println!(
+        "CRY-05 T20 app (larsal-ffi) and Larsal's server: {} requests, agreed {agreed:?}",
+        tap.requests().len()
+    );
+    for deal in agreed {
+        let hybrid = (
+            Some(ProtocolVersion::TLSv1_3),
+            Some(NamedGroup::X25519MLKEM768),
+        );
+        assert_eq!(deal, hybrid);
+    }
+    let hellos = Hellos::record();
+    let b = Mac::new("cry05-11-b", false);
+    assert!(b.s.sync_fingerprint(hellos.address()).is_err());
+    let printed = client::printed(&app.pin);
+    assert!(b.s.sync_add_server(hellos.address(), printed).is_err());
+    let only = Hello {
+        versions: vec![0x0304],
+        groups: vec![0x11EC],
+        shares: vec![0x11EC],
+    };
+    let seen = hellos.hellos();
+    println!("CRY-05 T20 app ClientHellos (sync_fingerprint, sync_add_server): {seen:04X?}");
+    assert_eq!(seen, [only.clone(), only]);
+}
+
 // E16-S9: E16-S7b's carried rows, the bookmarks of LD-355 and Stop syncing.
 
 /// SYN-03.12 (C1R5-01, F-590; Checker 1's c1r5_p3): the cost question asked
