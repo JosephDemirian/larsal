@@ -357,7 +357,7 @@ def sentinels(owner=None):
 
 def sentinel_changes(before, after):
     """The one compare of every caller (ruling 16): (changed, ctime_only). A change of anything but ctime, appearing or vanishing included, is changed and stops the run.
-    A change of ctime alone is listed as {path, before, after}: an attribute, flag or ACL write, or a rewrite of the same mode or owner (Tripwire's ReadOnly mask without hashes)."""
+    A change of ctime alone is listed as {path, before, after}: an attribute, flag or ACL write, or a rewrite of the same mode or owner (a common file-integrity checker's read-only mask without hashes)."""
     changed, ctime = [], []
     for p in sorted(set(before) | set(after)):
         x, y = before.get(p), after.get(p)
