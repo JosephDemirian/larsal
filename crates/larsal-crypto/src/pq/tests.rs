@@ -797,7 +797,8 @@ fn t08_weak_ed25519_half_is_refused() {
 /// module of larsal-crypto names ml_dsa or a composite half. E25-S3 adds one
 /// test-only function (CRY-05 T29's KEM shared secret, under its cfg line),
 /// makes T10's decapsulation count crate-wide in test builds only, and shares
-/// `seal`'s receiving key check crate-wide (the account keys' checks).
+/// the decode that starts `seal`'s receiving key check crate-wide (the
+/// account keys' checks).
 /// E25-S5's TLS group (`tls.rs`) names ml_kem for its ML-KEM-768 half, and
 /// its one public item is the group, so neither half stands alone.
 #[test]
