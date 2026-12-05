@@ -558,7 +558,7 @@ Additions to existing crates and files (new files or new functions, no existing 
 | The web page's JavaScript | List text, the one Show or Copy value, sealed bytes from the server, the session token | The account secret, account keys, vault keys, the decrypted vault outside what it was given (they stay in wasm memory); but served code can read wasm memory (B19, B22) |
 | larsal-server | What "What the server sees" above lists, plus WebAuthn public keys and the PRF-wrapped blob, which it cannot open | The PRF output, the account password, any vault content |
 
-The web vault trusts the server that serves its code; the Mac app and the signed extension do not (B22). That is a known limit, said on the sign-in page and written by the lead like LD-266 (4); the signed release manifest and, later, the extension's check of the served files narrow it.
+The web vault trusts the server that serves its code; the Mac app and the signed extension do not (B22). Whoever runs the server, or breaks into it, can serve changed code to a web user; the signed manifest is checked by the server itself, so it stops a changed or older folder under an intact server binary, never the server's operator (LD-872; B22 (1), LD-340 (2)). That is a known limit, said in full on the sign-in page without a click (`MSG-WEB-SERVED-CODE`) and written by the lead like LD-266 (4); the signed release manifest and, later, the extension's check of the served files narrow it.
 
 ### Rules for this part
 

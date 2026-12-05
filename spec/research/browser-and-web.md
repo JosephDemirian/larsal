@@ -308,6 +308,8 @@ Checks that need a Verify agent or a test:
 - The size of `vault.wasm` with larsal-crypto, larsal-model, larsal-format and larsal-proto, and what larsal-core adds.
 - PRF support per browser on macOS 26 (Safari 18 is confirmed by Apple; Chrome and Firefox only by a vendor blog).
 
+- Known limit (LD-872, LD-274 (6)): the web vault trusts the server that serves its code. Whoever runs the server, or breaks into it, can serve changed code to a web user; the signed manifest is checked by the server itself, so it stops a changed or older folder under an intact server binary, never the server's operator (B22 (1), LD-340 (2)). The limit's words are `MSG-WEB-SERVED-CODE`, shown in full on the sign-in screen without a click. WEB-01.22's six limits (typed secrets pass through a JavaScript string; the page's code can read wasm memory, and values the browser's engine keeps outside it cannot be wiped; the clipboard clear; no rollback detection on the web; the browser's password saving; browser extensions the user allows on the site can read the page, outside its CSP) are on the same screen, behind `MSG-WEB-LIMITS`. Nothing calls the web vault as safe as the Mac app.
+
 Later work:
 - The extension checks the web vault's served files against the signed manifest (B22 (3)).
 - The web vault pages packaged inside the extension (B22 (4)). They fetch the vault from Larsal's server and keep it in memory only, so INT-01's rule that the extension never stores a password still holds; the lead rules whether the extension may talk to Larsal's server without the Mac.
