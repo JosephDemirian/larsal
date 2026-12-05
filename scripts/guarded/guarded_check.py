@@ -14,12 +14,13 @@ ORDER = ['static', 'rust', 'native', 'docs', 'fuzz']
 SKIP_EMPTY = {'.git', 'target', '.serena', '.impeccable'}
 HOLD_POLL, HOLD_MAX = 30, 1800
 # Replace refs and grafts off: a local ref or file must not change what a commit's hash reads as, in no diff. The variable wins over the repository's own core.useReplaceRefs.
-GIT_ENV = dict(L.SMALL_ENV, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', HOME='/nonexistent', DEVELOPER_DIR=L.XCODE, GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE='/dev/null')
+# Ruling (12): the real git by its full path, with no DEVELOPER_DIR; xcrun_db is the run's tripwire once the root exists.
+GIT_ENV = dict(L.SMALL_ENV, GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', HOME='/nonexistent', GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE='/dev/null')
 GIT_MODES = ('100644', '100755', '120000')
 
 
 def git(repo, *a, data=None):
-    return subprocess.run(['/usr/bin/git', '-C', str(repo), '-c', 'core.fsmonitor=false', *a], env=GIT_ENV, input=data, capture_output=True, check=True).stdout
+    return subprocess.run([L.GIT, '-C', str(repo), '-c', 'core.fsmonitor=false', *a], env=GIT_ENV, input=data, capture_output=True, check=True).stdout
 
 
 def resolve(arg, repo):
@@ -74,7 +75,7 @@ def export(given, commit, tree, R):
     seen = {}
     listed = git(given, 'ls-tree', '-r', '-z', '--full-tree', commit).split(b'\0')
     rows = []
-    q = subprocess.Popen(['/usr/bin/git', '-C', str(given), 'cat-file', '--batch'], env=GIT_ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    q = subprocess.Popen([L.GIT, '-C', str(given), 'cat-file', '--batch'], env=GIT_ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     restricted = 0
     try:
         for entry in listed:
@@ -173,7 +174,7 @@ def copy_tool(R):
 def executables(toolchain):
     o = L.OWNER
     rust = o + '/.rustup/toolchains/' + toolchain + '/bin/'
-    names = [L.PY, L.SANDBOX, L.NM, '/usr/bin/env', '/usr/bin/git', '/usr/bin/jq', '/usr/bin/log', '/bin/ps', '/bin/cp', '/bin/bash', L.XCODE + '/usr/bin/xcodebuild', rust + 'cargo', rust + 'rustc'] + [o + '/.cargo/bin/' + n for n in ('cargo', 'rustc', 'cargo-deny', 'cargo-audit', 'cargo-geiger', 'cargo-fuzz')]
+    names = [L.PY, L.SANDBOX, L.NM, '/usr/bin/env', L.GIT, '/usr/bin/jq', '/usr/bin/log', '/bin/ps', '/bin/cp', '/bin/bash', L.XCODE + '/usr/bin/xcodebuild', rust + 'cargo', rust + 'rustc'] + [o + '/.cargo/bin/' + n for n in ('cargo', 'rustc', 'cargo-deny', 'cargo-audit', 'cargo-geiger', 'cargo-fuzz')]
     return {p: L.sha(os.path.realpath(p)) for p in names}
 
 
@@ -182,7 +183,8 @@ class Run:
         self.args, self.R, self.commit = args, R, commit
         self.hold_seconds = 0
         self.hold_ran_out = False
-        self.marks = []  # What this run did at the busy mark beyond its own take and remove: run.json and summary.txt.
+        self.marks = []  # What this run did at the busy mark: run.json and summary.txt.
+        self.made, self.mine = None, None  # This run's mark, from its first heavy step to its end (ruling 9).
 
     def hold(self):
         """Wait while the hold file exists. The wait is idle time: it does not spend the total alarm, so the alarm cannot end it. Only a stop signal or HOLD_MAX does, and neither starts the step."""
@@ -240,10 +242,25 @@ class Run:
         finally:
             os.close(fd)
 
+
+    def create(self, b, data):
+        """Under the lock: the mark made by exclusive create, only while the path is free. Returns its stat, or None."""
+        try:
+            fd = os.open(b, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            return None
+        try:
+            os.write(fd, data)
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+
     def put(self, b, data, found):
         """Under the lock: data goes in at b by swapping names with a new file beside it (renamex_np RENAME_SWAP), so a mark exists at every instant.
         What came out must be the file read as found, by inode and bytes: then returns (the new mark's stat, the name that now holds what came out).
-        Otherwise the swap is undone and None returned; nothing else is touched, so no run's mark is ever removed by a reading that went stale (F5)."""
+        Otherwise the swap is undone and None returned; nothing else is touched, so no run's mark is ever removed by a reading that went stale (F5).
+        F-863: when the mark went between the read and the swap, nothing came out: the new file goes, the event is recorded and GONE returned.
+        A .new file stays only as README rule 13 says: the driver killed between making it and the swap, or another writer changing the mark between the two swaps."""
         tmp = '%s.%s.new' % (b, Path(self.R).name)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
@@ -251,11 +268,25 @@ class Run:
             made = os.fstat(fd)
         finally:
             os.close(fd)
-        L.swap(tmp, b)
+        try:
+            L.swap(tmp, b)
+        except FileNotFoundError:
+            os.unlink(tmp)
+            self.marks.append(dict(event='gone between reading and taking: nothing swapped, the new file removed', why=found['why'], at=time.time()))
+            return GONE
         st = os.lstat(tmp)
         if (st.st_dev, st.st_ino) == found['inode'] and L.read_regular(tmp) == found['raw']:
             return made, tmp
-        L.swap(tmp, b)
+        try:
+            L.swap(tmp, b)
+        except FileNotFoundError:  # The new mark went from b too: what came out goes back only onto a free name, never over another file.
+            try:
+                os.link(tmp, b)
+                os.unlink(tmp)
+            except FileExistsError:
+                pass
+            self.marks.append(dict(event='changed between reading and taking, then gone: put back if the name was free', why=found['why'], at=time.time()))
+            return None
         st = os.lstat(tmp)
         if (st.st_dev, st.st_ino) == (made.st_dev, made.st_ino):
             os.unlink(tmp)  # The new file, back beside the mark.
@@ -263,20 +294,18 @@ class Run:
         return None
 
     def take(self, b, mine):
-        """One try, under the lock: made exclusively when the path is free, or swapped in for a dead run's line or the --busy-from words, which move into this root. Returns this run's mark's stat, or None for a hold."""
+        """One try, under the lock: made exclusively when the path is free, or swapped in for a dead run's line or the --busy-from words, which move into this root. Returns this run's mark's stat, or None for a hold.
+        F-863: when what it would replace went before the swap, the mark is made by exclusive create under the same lock."""
         with self.locked(b):
-            try:
-                fd = os.open(b, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            except FileExistsError:
-                fd = None
-            if fd is not None:
-                try:
-                    os.write(fd, mine)
-                    return os.fstat(fd)
-                finally:
-                    os.close(fd)
+            made = self.create(b, mine)
+            if made:
+                return made
             found = self.stale(b) or self.words(b)
             got = found and self.put(b, mine, found)
+            if got is GONE:
+                made = self.create(b, mine)
+                self.marks.append(dict(event='made after the mark it would replace was gone' if made else 'the path was taken again: a hold', why=found['why'], mark=found['mark'], at=time.time()))
+                return made
             if not got:
                 return None
             dest = Path(self.R, 'busy-mark-%d-%s.txt' % (len(self.marks), 'stale' if found['event'] == 'removed as stale' else 'words'))
@@ -285,47 +314,81 @@ class Run:
             L.say('busy mark', found['event'] + ':', found['why'])
             return got[0]
 
-    def leave(self, b, mine, made):
-        """On every way out, under the lock, and only while the mark is still this run's by inode and bytes: with --busy-to it is swapped for that one line of words, else removed. Not this run's: left alone and recorded."""
+    def leave(self, b, mine, made, words):
+        """On every way out, under the lock, and only while the mark is still this run's by inode and bytes: swapped for the words when given, else removed. Not this run's: left alone and recorded.
+        F-863: this run's mark gone on the way out: the words are made by exclusive create only while the path is free, and recorded."""
+        data = words and words.encode() + b'\n'
         with self.locked(b):
+            gone = False
             try:
                 st = os.lstat(b)
                 ours = (st.st_dev, st.st_ino) == (made.st_dev, made.st_ino) and L.read_regular(b) == mine
+            except FileNotFoundError:
+                ours, gone = False, True
             except OSError:
                 ours = False
             if not ours:
-                self.marks.append(dict(event='not this run\'s on the way out: left alone', at=time.time()))
+                if gone and data:
+                    got = self.create(b, data)
+                    self.marks.append(dict(event='this run\'s mark was gone on the way out: ' + ('--busy-to words made' if got else 'the path was taken again, left alone'), mark=words if got else None, at=time.time()))
+                else:
+                    self.marks.append(dict(event='gone on the way out' if gone else 'not this run\'s on the way out: left alone', at=time.time()))
                 return
-            if not self.args.busy_to:
+            if not data:
                 os.unlink(b)
+                self.marks.append(dict(event='removed on the way out', why='no --busy-to' if not self.args.busy_to else 'stopped or not PASS: no --busy-to words', at=time.time()))
                 return
-            got = self.put(b, self.args.busy_to.encode() + b'\n', dict(inode=(made.st_dev, made.st_ino), raw=mine, why='--busy-to'))
-            if got:
+            got = self.put(b, data, dict(inode=(made.st_dev, made.st_ino), raw=mine, why='--busy-to'))
+            if got is GONE:
+                got = self.create(b, data)
+                self.marks.append(dict(event='this run\'s mark was gone on the way out: ' + ('--busy-to words made' if got else 'the path was taken again, left alone'), mark=words if got else None, at=time.time()))
+            elif got:
                 os.unlink(got[1])  # This run's own mark, swapped out.
-                self.marks.append(dict(event='left as words', why='--busy-to', mark=self.args.busy_to, at=time.time()))
+                self.marks.append(dict(event='left as words', why='--busy-to', mark=words, at=time.time()))
 
-    @contextlib.contextmanager
-    def busy(self):
-        """The busy mark names this run in one JSON line, from before the native step's first attempt through its end compare (ruling 3). Taken by take(); a hold is waited on, polled every HOLD_POLL s for at most HOLD_MAX s; given up by leave() on every way out."""
+    def acquire(self):
+        """Ruling (9): the busy mark names this run in one JSON line from before its first heavy step to its end, one mark with no gap. Taken by take() after the hold wait, before the step's first command;
+        a hold is waited on, polled every HOLD_POLL s for at most HOLD_MAX s. F-862: the stop signal is read before every take and through the wait, so a stopped run never takes the mark."""
         b = self.args.busy
-        if not b:
-            yield
+        if not b or self.made:
             return
-        mine = (json.dumps(dict(pid=os.getpid(), start=L.start_time(os.getpid()), commit=self.commit, root=str(self.R), boot=L.boot_time()), sort_keys=True) + '\n').encode()
+        self.mine = (json.dumps(dict(pid=os.getpid(), start=L.start_time(os.getpid()), commit=self.commit, root=str(self.R), boot=L.boot_time()), sort_keys=True) + '\n').encode()
         t0 = time.monotonic()
         while True:
-            made = self.take(b, mine)
+            if L.stop_signal:
+                raise Held('stopped by a signal before the busy mark was taken')
+            made = self.take(b, self.mine)
             if made:
                 break
-            assert time.monotonic() - t0 < HOLD_MAX, 'busy mark held by another run'
-            time.sleep(HOLD_POLL)
+            if time.monotonic() - t0 >= HOLD_MAX:
+                raise Held('busy mark held by another run after %d seconds' % HOLD_MAX)
+            for _ in range(HOLD_POLL):
+                if L.stop_signal:
+                    break
+                time.sleep(1)
+        self.made = made
+        self.marks.append(dict(event='taken', at=time.time()))
         waited = time.monotonic() - t0
         self.hold_seconds += waited
         L.extend_deadline(waited)
-        try:
-            yield
-        finally:
-            self.leave(b, mine, made)
+        if L.stop_signal:  # The signal came during the take itself: the mark goes at once, with no words.
+            self.release(False)
+            raise Held('stopped by a signal as the busy mark was taken: removed')
+
+    def release(self, words_allowed):
+        """On every way out. The --busy-to words only for a run that was not stopped and, for part A, reads PASS (ruling 9); else the mark is removed."""
+        if not self.made:
+            return
+        made, self.made = self.made, None
+        self.leave(self.args.busy, self.mine, made, self.args.busy_to if words_allowed and not L.stop_signal else None)
+
+
+class Held(Exception):
+    """The busy mark could not be taken: the steps left do not start."""
+
+
+GONE = 'gone'
+
 
 
 def words_line(w):
@@ -335,8 +398,13 @@ def words_line(w):
     return w
 
 
-def part_of(path, commit, tool, steps):
-    """Ruling 6: part B names part A's root. Part A ran this commit with this very tool copy (the tool's own file hashes), steps static and rust only, and reads PASS; part B runs native, docs and fuzz. Returns what part B prints, or raises ValueError naming each mismatch."""
+def file_sha(p):
+    return L.sha(p) if p else None
+
+
+def part_of(path, commit, tool, steps, baseline, waivers):
+    """Ruling 6: part B names part A's root. Part A ran this commit with this very tool copy (the tool's own file hashes), steps static and rust only, and reads PASS; part B runs native, docs and fuzz.
+    F-855: part A ran with the same baseline file and the same waiver file (or none both), by the SHA-256 its run.json holds. Returns what part B prints, part A's baseline and waiver lines with it, or raises ValueError naming each mismatch."""
     if steps != ['native', 'docs', 'fuzz']:
         raise ValueError('part B runs --only native,docs,fuzz, not %s' % ','.join(steps))
     A = Path(path).resolve()
@@ -351,10 +419,19 @@ def part_of(path, commit, tool, steps):
         bad.append('part A ran steps %s, not static,rust' % run.get('steps'))
     if s.get('overall') != 'PASS':
         bad.append('part A reads %s, not PASS' % s.get('overall'))
+    for what, mine in (('baseline', baseline), ('waivers', waivers)):
+        if run.get(what + '_sha256', 'none recorded') != file_sha(mine):
+            bad.append('part A ran with another %s file: SHA-256 %s, this part %s' % (what, run.get(what + '_sha256', 'none recorded'), file_sha(mine)))
     if bad:
         raise ValueError('; '.join(bad))
-    first = L.read_regular(A / 'summary.txt').decode('utf-8', 'replace').splitlines()[0]
-    return dict(root=str(A), overall=first, total_seconds=s.get('total_seconds'), hold_wait_seconds=s.get('hold_wait_seconds'), baseline=(s.get('baseline') or {}).get('file'))
+    text = L.read_regular(A / 'summary.txt').decode('utf-8', 'replace').splitlines()
+    return dict(root=str(A), overall=text[0], total_seconds=s.get('total_seconds'), hold_wait_seconds=s.get('hold_wait_seconds'), baseline=(s.get('baseline') or {}).get('file'),
+                lines=[x for x in text if x.startswith(('baseline:', 'waivers:'))])
+
+
+def role_of(steps, part):
+    """F-855: a run of record is a full run, part A (--only static,rust) or part B (--part-of). Any other --only run is not one."""
+    return 'full' if steps == ORDER else 'B' if part is not None else 'A' if steps == ['static', 'rust'] else 'other'
 
 
 def main():
@@ -379,9 +456,12 @@ def main():
     import gc_summary
     started, wall = time.monotonic(), time.time()
     given, commit, tree = resolve(a.target, a.repo)
+    role = role_of(steps, a.part_of)
     try:  # Before any run time is spent: the summary would refuse the same files at the end.
+        if role in ('A', 'B') and not a.baseline:
+            raise ValueError('part %s of a run of record needs --baseline' % role)
         if a.baseline:
-            gc_summary.baseline_tests(a.baseline, steps == ORDER, commit)
+            gc_summary.baseline_tests(a.baseline, gc_summary.NEEDS.get(role, ()), commit)
             if a.waivers:
                 gc_summary.waiver_rows(a.waivers)
     except (OSError, ValueError) as e:
@@ -389,20 +469,79 @@ def main():
     part = None
     if a.part_of:  # Ruling 6: before the root and before any step.
         try:
-            part = part_of(a.part_of, commit, tool_hashes(HERE), steps)
+            part = part_of(a.part_of, commit, tool_hashes(HERE), steps, a.baseline, a.waivers)
         except (OSError, ValueError, KeyError, IndexError, AttributeError) as e:
             sys.exit('refused: --part-of %s: %s' % (a.part_of, e))
     R = Path(subprocess.run(['/usr/bin/mktemp', '-d', '/private/tmp/larsal-gc-%s-XXXX' % commit[:7]], env=L.SMALL_ENV, capture_output=True, check=True).stdout.decode().strip())
     os.chmod(R, 0o700)
+    # Ruling (2), F-854: from here every way out writes run.json and the summary and ends FAIL (or NEEDS_REVIEW), never 0 or 4.
+    GIT_ENV['xcrun_db'] = L.set_tripwire(R)
+    run = Run(a, R, commit)
+    row = dict(commit=commit, tree=tree, given=str(given), steps=steps, role=role, argv=sys.argv, baseline=a.baseline, waivers=a.waivers, baseline_sha256=file_sha(a.baseline), waivers_sha256=file_sha(a.waivers), started=wall, part_of=part, xcrun_tripwire=GIT_ENV['xcrun_db'])
+    crash = None
+    try:
+        steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree)
+    except Exception:
+        crash = traceback.format_exc(limit=6)
+        L.say('driver crashed after the root:', crash)
+    return finish(R, run, row, role, crash)
+
+
+def save_row(R, row):
+    """run.json is written again on the way out, with the busy marks, so it is replaced, not made exclusively. Only the driver writes the root's top folder."""
+    Path(R, 'run.json').write_text(json.dumps(row, indent=1, sort_keys=True, default=str) + '\n')
+
+
+def finish(R, run, row, role, crash):
+    """The way out of every run that made a root. The mark goes last, after the summary: its words only for a run that was not stopped and, for part A, reads PASS."""
+    import gc_summary
+    end = row.setdefault('end', {})
+    if crash:
+        end['driver_crash'] = crash
+    s = None
+    try:
+        row['busy_marks'] = run.marks
+        save_row(R, row)
+        s = gc_summary.write(R)
+    except Exception:
+        end['summary_crash'] = traceback.format_exc(limit=6)
+    try:
+        run.release(bool(s) and s['overall'] == 'PASS' if role == 'A' else bool(s) or not crash)
+    except Exception:
+        end['mark_crash'] = traceback.format_exc(limit=6)
+    try:
+        row['busy_marks'] = run.marks
+        save_row(R, row)
+        s = gc_summary.write(R)
+    except Exception:
+        end['summary_crash'] = traceback.format_exc(limit=6)
+        s = fallback(R, row)
+    print(gc_summary.plain(s) if 'steps' in s else L.read_regular(R / 'summary.txt').decode(), flush=True)
+    return gc_summary.exit_code(s)
+
+
+def fallback(R, row):
+    """When the summary itself cannot be written: a minimal one, Overall FAIL, with each crash as text."""
+    reasons = ['%s: %s' % (k.replace('_', ' '), row['end'][k].strip().splitlines()[-1]) for k in ('driver_crash', 'summary_crash', 'mark_crash') if row['end'].get(k)]
+    s = dict(overall='FAIL', partial=row.get('steps') != ORDER, requested=row.get('steps'), commit=row.get('commit'), root=str(R), failures=reasons or ['the summary could not be written'], role=row.get('role'))
+    for n, data in (('summary.json', json.dumps(s, indent=1, sort_keys=True) + '\n'), ('summary.txt', 'Overall FAIL, commit %s, root %s\n' % (row.get('commit'), R) + ''.join('  %s\n' % x for x in s['failures']))):
+        with contextlib.suppress(OSError):
+            Path(R, n).write_text(data)
+    with contextlib.suppress(OSError):
+        save_row(R, row)
+    return s
+
+
+def steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree):
     assert len(str(R / 's')) <= 37, 'W-15: source root too long: ' + str(R / 's')
     L.start_clock()
     tool_before = tool_hashes(HERE)
+    row['tool_sha256'] = tool_before
     copy_tool(R)
     (R / 'results').mkdir(mode=0o700)
     assert tool_hashes(R / 'tool') == tool_before
-    run = Run(a, R, commit)
-    ctx = dict(R=R, tool=R / 'tool', T=L.user_temp(), hold=run.hold, busy=run.busy)
-    row = dict(commit=commit, tree=tree, given=str(given), steps=steps, argv=sys.argv, baseline=a.baseline, waivers=a.waivers, T=ctx['T'], tool_sha256=tool_before, started=wall, part_of=part)
+    ctx = dict(R=R, tool=R / 'tool', T=L.user_temp(), hold=run.hold)
+    row['T'] = ctx['T']
     L.say('root', R, 'commit', commit, 'steps', ','.join(steps))
     # 1. Source.
     source_row = dict(step='source', reasons=[])
@@ -434,29 +573,36 @@ def main():
         why = safety or L.stopping()
         result = dict(step=s, reasons=[], safety=None)
         if why:
-            result['reasons'].append('not run: ' + why)
+            result['reasons'].append('not run: ' + str(why))
         else:
             t0 = time.monotonic()
             try:
                 run.hold()
+                run.acquire()  # Ruling (9): after the hold wait, before the first heavy command; kept to the end.
                 L.check_sealed()
                 os.umask(0o022 if s == 'native' else 0o077)
                 result = runners[s](ctx)
                 if L.stopping():
                     result['reasons'].append('stopped by ' + L.stopping())
-                changed = {k: v for k, v in L.sentinels().items() if row['sentinels_before'][k] != v}
+                changed, ctime = L.sentinel_changes(row['sentinels_before'], L.sentinels())
+                result['sentinels_ctime_only'] = ctime
                 if changed:
-                    result['safety'] = 'owner sentinel changed: %s' % sorted(changed)
+                    result['safety'] = '; '.join('owner sentinel changed: ' + p for p in changed)
                 left = L.images_under(R)
                 if left:
                     result['safety'] = 'process left under the root: %s' % left
             except L.Custody as e:
                 result['reasons'].append('custody: %s' % e)
                 result['safety'] = 'custody: %s' % e
+            except Held as e:
+                result['reasons'].append('busy mark: %s' % e)
+                result['safety'] = 'busy mark: %s' % e
             except Exception:
                 result['reasons'].append('step crashed: ' + traceback.format_exc(limit=4))
             result['step_seconds'] = round(time.monotonic() - t0, 1)
             os.umask(0o077)
+        if isinstance(result.get('safety'), (list, tuple)):  # F-854: a safety reason is one line of text, whatever a step hands back.
+            result['safety'] = '; '.join(str(x) for x in result['safety'])
         L.save(R / 'results' / (s + '.json'), result)
         safety = safety or result.get('safety')
         L.say(s, 'done,', len(result['reasons']), 'reasons', result.get('step_seconds'))
@@ -478,19 +624,15 @@ def main():
         native_new = []
     try:
         new_reports = sorted(L.diag_names() - diag_before)
-        changed = sorted(k for k, v in L.sentinels().items() if row['sentinels_before'][k] != v)
+        after = L.sentinels()
+        changed, ctime = L.sentinel_changes(row['sentinels_before'], after)
     except (OSError, KeyError, TypeError) as e:  # A gate that cannot read its data fails.
-        new_reports, changed = [], ['the crash folder or a sentinel could not be read: %r' % e]
+        new_reports, after, changed, ctime = [], None, ['the crash folder or a sentinel could not be read: %r' % e], []
     try:
         L.check_sealed()
     except L.Custody as e:
         custody_changed.append(str(e))
-    row['busy_marks'] = run.marks
-    row['end'] = dict(custody_changed=custody_changed, source_changed=source_changed, native_copy_new_names=native_new, sentinels_changed=changed, left_under_root=L.images_under(R), alarm=L.stopping(), diagnostic_reports_new=new_reports, total_seconds=round(time.monotonic() - started - run.hold_seconds, 1), wall_seconds=round(time.time() - wall, 1), hold_wait_seconds=round(run.hold_seconds, 1), custody=dict(tool_files=len(tool_before), executables=len(row.get('executables_before', {})), changed=len(custody_changed)))
-    L.save(R / 'run.json', row)
-    s = gc_summary.write(R)
-    print(gc_summary.plain(s), flush=True)
-    return gc_summary.exit_code(s)
+    row['end'] = dict(custody_changed=custody_changed, source_changed=source_changed, native_copy_new_names=native_new, sentinels_after=after, sentinels_changed=changed, sentinels_ctime_only=ctime, left_under_root=L.images_under(R), alarm=L.stopping(), diagnostic_reports_new=new_reports, total_seconds=round(time.monotonic() - started - run.hold_seconds, 1), wall_seconds=round(time.time() - wall, 1), hold_wait_seconds=round(run.hold_seconds, 1), custody=dict(tool_files=len(tool_before), executables=len(row.get('executables_before', {})), changed=len(custody_changed)))
 
 
 if __name__ == '__main__':

@@ -180,6 +180,7 @@ def environment():
         TEST_RUNNER_HOME=r + '/home', TEST_RUNNER_CFFIXED_USER_HOME=r + '/home', TEST_RUNNER_TMPDIR=r + '/tmp/',
         TEST_RUNNER_LARSAL_TEST_INSTANCE_DIR=r + '/instance', TEST_RUNNER_LARSAL_TEST_HIDDEN='1', TEST_RUNNER_SSH_AUTH_SOCK=r + "/no-owner-ssh.sock", TEST_RUNNER_DYLD_INSERT_LIBRARIES="/Applications/Xcode.app/Contents/Developer/usr/lib/libMainThreadChecker.dylib:/usr/lib/libRPAC.dylib:" + r + "/bin/guard-board.dylib", TEST_RUNNER_LARSAL_GUARD_LOG=r + "/lane-out/guard/general-board.log", LARSAL_GUARD_LOG=r + "/lane-out/guard/general-board.log",
         PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1', LC_ALL='C',
+        xcrun_db=r + '/tmp/xcrun_db',  # Ruling (12): xcrun's cache inside the lane's own write root, never the owner's T.
     )
 
 
@@ -245,12 +246,13 @@ class Sampler(threading.Thread):
         seconds = round(time.monotonic() - t0, 2)
         changed = row is None or path != (row.get('later_images') or [row['path']])[-1]
         if row is None:
-            row = table[pid] = dict(pid=pid, parent=parent, path=path, started=born, samples=0, sandbox_check=sandboxed(pid), seconds=seconds, in_tree=in_tree)
+            row = table[pid] = dict(pid=pid, parent=parent, path=path, started=born, samples=0, first_reads=0, sandbox_check=sandboxed(pid), seconds=seconds, in_tree=in_tree)
         elif changed:
             row.setdefault('later_images', []).append(path)
         if born and born != row['started'] and born not in row.get('later_starts', []):
             row.setdefault('later_starts', []).append(born)
         row['samples'] += bool(path)
+        row['first_reads'] += bool(path) and path == row['path'] and 'later_images' not in row  # F-368: how long the first image stayed.
         if changed and path and INTEREST.search(path):
             got = procargs(pid)
             if got is not None:
@@ -261,7 +263,7 @@ class Sampler(threading.Thread):
                     self.args[pid] = got
 
     def ps(self, t0):
-        r = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,uid=,comm='], env=dict(PATH='/usr/bin:/bin', HOME=str(R / 'home')), capture_output=True, timeout=30)
+        r = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,uid=,comm='], env=dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), xcrun_db=L.SMALL_ENV['xcrun_db']), capture_output=True, timeout=30)
         uid = str(os.getuid())
         for line in r.stdout.decode('utf-8', 'replace').splitlines():
             parts = line.split(None, 4)
@@ -278,7 +280,7 @@ class Sampler(threading.Thread):
         mine = {p for p in list(self.tree) + [p for p, a in self.args.items()]}
         if not mine:
             return
-        r = subprocess.run([PY, '-B', '-I', str(L.sealed(TOOL_DIR / 'windows.py'))] + [str(p) for p in sorted(mine)], env=dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp')), capture_output=True, timeout=20)
+        r = subprocess.run([PY, '-B', '-I', str(L.sealed(TOOL_DIR / 'windows.py'))] + [str(p) for p in sorted(mine)], env=dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp'), xcrun_db=L.SMALL_ENV['xcrun_db']), capture_output=True, timeout=20)
         row = json.loads(r.stdout or b'null')
         if not isinstance(row, list):  # A watcher that sees nothing is not a clean sample: the receipt shows it.
             raise RuntimeError('window list unavailable: %r' % (row,))
@@ -327,7 +329,7 @@ DEFAULT_ROW = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}[+-]\d{4}) 0x([
 
 def log_env():
     """log(1) reads $LOGRC, else <the user database's home>/.logrc, and never HOME: LOGRC=/dev/null keeps any owner's .logrc out of every log call."""
-    return dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp'), LC_ALL='C', LOGRC='/dev/null')
+    return dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp'), LC_ALL='C', LOGRC='/dev/null', xcrun_db=L.SMALL_ENV['xcrun_db'])
 
 
 def alive(p):
@@ -335,9 +337,8 @@ def alive(p):
     return L.wait_exit(p, time.monotonic() + .1, obey_alarm=False) is not None
 
 
-def start_streams(d, cap):
-    """Both readers in their own groups, before the attempt. Reading: alive, and the header printed within 30 s. --timeout ends them if the driver dies first."""
-    procs = {}
+def start_streams(d, cap, procs):
+    """Both readers in their own groups, before the attempt, each put in procs as it starts, so the caller's finally stops what started (F-859). Reading: alive, and the header printed within 30 s. --timeout ends them if the driver dies first."""
     for style, name in STREAMS:
         with (d / name).open('xb') as o, (d / (name + '.stderr')).open('xb') as e:
             procs[style] = subprocess.Popen(['/usr/bin/log', 'stream', '--style', style, '--timeout', str(int(cap) + 600), '--predicate', STREAM_PREDICATE], env=log_env(), stdin=subprocess.DEVNULL, stdout=o, stderr=e, start_new_session=True)
@@ -415,6 +416,8 @@ def scrub_streams(d, keep, sents):
         return line.startswith((HEADER.decode(), 'Timestamp', DROPPED)) or bool(g) and mine(g[3])
     removed = {}
     for style, name in STREAMS:
+        if not os.path.lexists(d / name):  # A reader whose start failed before its file (F-859).
+            continue
         lines = L.read_regular(d / name).splitlines(True)
         out = [b for b in lines if ours(style, b.decode('utf-8', 'replace'))]
         (d / name).write_bytes(b''.join(out))
@@ -585,27 +588,48 @@ def images_of(row):
     return [p for p in [row.get('path')] + row.get('later_images', []) if p]
 
 
+# F-368, F-354: the parent's image is passed over for at most this many reads of a pid. The longest honest fork-to-exec stay read in kept attempts: 2 reads
+# (app09 to Larsal, B1 of /private/tmp/larsal-gc-d8d85a3-vH2C, 3 reads, one of them Larsal; README limit 28).
+FORK_READS = 2
+
+
+def first_reads(row):
+    """How many samples read the pid's first image. Kept evidence from before this count has samples only: then every read but one per later image is counted, so it can only fail."""
+    return row['first_reads'] if 'first_reads' in row else row.get('samples', 0) - len(images_of(row)) + 1
+
+
+def in_fork_window(row, tree):
+    """The pid's first image is its parent's and was read at most FORK_READS times: between fork and exec, the kernel names the child by its parent."""
+    seen = images_of(row)
+    return bool(seen) and seen[0] in images_of(tree.get(row['parent']) or {}) and 0 < first_reads(row) <= FORK_READS
+
+
 def forked_once(row, tree):
-    """One sample read an image, and it was the parent's: the pid may have been between fork and exec, so what it became was never seen. A row with no count (kept evidence) is not this."""
-    return row.get('samples') == 1 and images_of(row)[0] in images_of(tree.get(row['parent']) or {})
+    """Read at most FORK_READS times, always with its parent's image, and no other image: what the pid became was never seen."""
+    return len(images_of(row)) == 1 and in_fork_window(row, tree)
 
 
 def xctest_pids(tree):
-    """The pids that became xctest, by the last image read. A fork of xctest read once may have become anything, so no guard line is asked of it."""
+    """The pids that became xctest, by the last image read. A fork of xctest read only in its fork window may have become anything, so no guard line is asked of it."""
     return [q for q, r in tree.items() if os.path.basename((images_of(r) or [''])[-1]) == 'xctest' and not forked_once(r, tree)]
 
 
 def gate_identity(rows, tree):
-    """A signing identifier can be self-chosen. A sampled process using a sensitive grant as xctest or Larsal must be that image, in every sample. The kernel names a fork by its parent until exec, so one first image is not read: its parent's, under a basename other than the kernel row's name, with a later image read or read only once. What that leaves unseen: README, limit 28. A process the 0.1 s sampler missed is not covered."""
+    """A signing identifier can be self-chosen. A sampled process using a sensitive grant as xctest or Larsal must be that image, in every sample. The kernel names a fork by its parent until exec,
+    so the first image is passed over when it is the parent's, under a basename other than the kernel row's name compared without case, for at most FORK_READS reads; a pid read longer with it fails.
+    Larsal must be an image named Larsal under the build's products. What that leaves unseen: README, limit 28. A process the 0.1 s sampler missed is not covered."""
     fails = []
-    want = dict(xctest=lambda p: p == XCTEST_IMAGE, Larsal=lambda p: p.startswith(str(S) + '/target/xcode/'))
+    want = dict(xctest=lambda p: p == XCTEST_IMAGE, Larsal=lambda p: p.startswith(str(S) + '/target/xcode/') and os.path.basename(p) == 'Larsal')
     for x in rows:
         row = tree.get(x['pid']) or {}
         seen = images_of(row)
         if x['process'] not in want or not seen:
             continue
-        if os.path.basename(seen[0]) != x['process'] and (forked_once(row, tree) or (len(seen) > 1 and seen[0] in images_of(tree.get(row['parent']) or {}))):
-            seen = seen[1:]
+        if os.path.basename(seen[0]).casefold() != x['process'].casefold() and seen[0] in images_of(tree.get(row['parent']) or {}):
+            if in_fork_window(row, tree):
+                seen = seen[1:]
+            else:
+                fails.append('sensitive grant %s used by pid %s named %s: its parent\'s image %s read %d times, more than %d' % (x['target'], x['pid'], x['process'], seen[0], first_reads(row), FORK_READS))
         fails += ['sensitive grant %s used by pid %s named %s from another image: %s' % (x['target'], x['pid'], x['process'], p) for p in seen if not want[x['process']](p)]
     return sorted(set(fails))
 
@@ -789,6 +813,46 @@ def gate_windows(rec, samples, stage):
     return fails
 
 
+def output_size(out):
+    """The stall check's read of the lane's *.std* files: names from the folder opened without following a link, each by lstat, regular files only (gc_lib's no-follow rule, F-861)."""
+    fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        total = 0
+        for n in os.listdir(fd):
+            if '.std' in n:
+                try:
+                    s = os.stat(n, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                total += s.st_size if stat.S_ISREG(s.st_mode) else 0
+        return total
+    finally:
+        os.close(fd)
+
+
+def ended_early(d, lane, before):
+    """F-861: an exception after the lane started. The lane is stopped by its group as the cap and the stall stop it, the group closed, the sampler stopped, and T cleaned of
+    nothing it cannot prove its own (no row was read, so every new T name is listed and left). The busy mark is the driver's for the whole run, so it stays until this returns."""
+    p = lane.get('p')
+    for f in (lane.get('so'), lane.get('se')):
+        if f:
+            f.close()
+    if lane.get('sampler'):
+        lane['sampler'].stop_flag.set()
+        lane['sampler'].join(timeout=10)
+    if p is None:
+        return
+    if 'closed' not in lane:
+        L.stop_group(p, 20)
+        lane['closed'] = L.close_group(p)
+    closed = lane['closed']
+    tree = lane['sampler'].tree if lane.get('sampler') else {}
+    alive = {q: image(q) for q in tree if q != p.pid}
+    row = dict(exit=closed['exit'], group_survivors=closed['survivors'], group_left_after_kill=closed['left_after_kill'], group_absent=closed['group_absent'],
+               descendants_alive=[dict(pid=q, image=a) for q, a in sorted(alive.items()) if a], t_cleanup=t_cleanup(before, (lane['started'], time.time()), set(), set(tree)))
+    save(d / 'ended-early.json', row)
+
+
 # ---- One attempt.
 def attempt(name, stage):
     assert re.fullmatch(r'[A-Za-z0-9-]+', name)
@@ -814,19 +878,21 @@ def attempt(name, stage):
     save(d / 'owner-simulator-before.json', sim_before)
     kind = stage[0]
     L.check_sealed()
-    streams, live = start_streams(d, cap)
+    streams, live, lane = {}, {}, {}
     read = False
-    try:  # F6: whatever ends this attempt early, the finally stops both readers and scrubs their files.
+    try:  # F6, F-859, F-861: from before the first reader starts. Whatever ends this attempt early, the finally stops the lane and both readers and scrubs their files.
+        live.update(start_streams(d, cap, streams)[1])
         live['sentinel'] = sentinel(d)
         argv = ['/usr/bin/sandbox-exec', '-f', str(L.sealed(d / 'profile.sb')), '/bin/bash', str(L.sealed(TOOL_DIR / 'native-lane.sh')), stage, str(out)]
         rec = dict(attempt=name, stage=stage, argv=argv, cwd=str(S), cap=cap, sentinels_before=L.sentinels(OWNER), stopped=None, needs_at_start=len(needs()), stream=live)
         rec['started'] = time.time()
-        so = (d / 'lane.stdout').open('xb')
-        se = (d / 'lane.stderr').open('xb')
-        p = subprocess.Popen(argv, cwd=S, env=env, stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
+        so = lane['so'] = (d / 'lane.stdout').open('xb')
+        se = lane['se'] = (d / 'lane.stderr').open('xb')
+        p = lane['p'] = subprocess.Popen(argv, cwd=S, env=env, stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
         rec['pid'] = p.pid
+        lane['started'] = rec['started']
         save(d / 'started.json', rec)
-        sampler = Sampler(p.pid, d, kind != 'A')
+        sampler = lane['sampler'] = Sampler(p.pid, d, kind != 'A')
         sampler.start()
         t0 = time.monotonic()
         state = dict(size=0, change=t0, read=t0)
@@ -838,7 +904,7 @@ def attempt(name, stage):
                 return 'a window from this run listed on screen'
             if now - state['read'] >= 1:
                 state['read'] = now
-                size = sum(f.stat().st_size for f in out.glob('*.std*') if f.is_file())
+                size = output_size(out)
                 if size != state['size']:
                     state['size'], state['change'] = size, now
             return 'no output for %d seconds' % stall if now - state['change'] > stall else None
@@ -854,7 +920,7 @@ def attempt(name, stage):
         sampler.stop_flag.set()
         sampler.join(timeout=10)
         # The leader stays unreaped until its group is named and has had the SIGKILL. Group first; only then the log and T.
-        closed = L.close_group(p)
+        closed = lane['closed'] = L.close_group(p)
         rec['exit'] = closed['exit']
         rec['group_survivors'], rec['group_left_after_kill'] = closed['survivors'], closed['left_after_kill']
         rec['group_after_exit'] = 'gone' if closed['group_absent'] else 'still present'
@@ -879,7 +945,8 @@ def attempt(name, stage):
         read = True
     finally:
         if not read:
-            if 'closed' not in live:
+            ended_early(d, lane, before)
+            if streams and 'closed' not in live:
                 live.update(stop_streams(streams))
             scrub_streams(d, set(), [s for s in (live.get('sentinel'), live.get('sentinel_end')) if s and 'pid' in s])
     rec['kernel_rows'] = dict({k: rec['log'][k] for k in ('stream_rows', 'show_rows', 'read_by_both', 'merged', 'kept', 'own', 'by_name_only', 'other_rows_removed')}, sentinel_row=live['sentinel_row'], end_sentinel_row=live['end_sentinel_row'], exits={k: v['exit'] for k, v in live['closed'].items()}, finished=bool(live['finished']), loss=len(live['loss']), dropped_notices=live['dropped_notices'], missed=len(live['missed']))
@@ -890,7 +957,7 @@ def attempt(name, stage):
     rec['t_new_left'] = [r['path'] for r in after if r['path'].lower() not in was]
     rec['t_foreign_gone_or_changed'] = [k for k, v in was.items() if not any(r['path'].lower() == k and r['inode'] == v for r in after)]
     rec['sentinels_after'] = L.sentinels(OWNER)
-    rec['sentinels_changed'] = [k for k in rec['sentinels_before'] if rec['sentinels_before'][k] != rec['sentinels_after'][k]]
+    rec['sentinels_changed'], rec['sentinels_ctime_only'] = L.sentinel_changes(rec['sentinels_before'], rec['sentinels_after'])
     sim_after = L.sim_devices(OWNER)
     save(d / 'owner-simulator-after.json', sim_after)
     sim_fails, sim_info = gate_sim(sim_before, sim_after)
@@ -931,9 +998,17 @@ def attempt(name, stage):
     rec['gate_failures'] = failures
     save(d / 'gates.json', dict(failures=failures, guard=rec['guard'], window_samples=sampler.window_samples, sensitive_totals={t: sum(r['count'] for r in sensitive if r['target'] == t) for t in SENSITIVE}, sensitive_processes=sorted({(r['target'], r['process']) for r in sensitive}), t_new_foreign=rec['t_new_foreign'], diagnostic_reports_new=rec['diagnostic_reports_new'], diagnostic_reports_own=rec['diagnostic_reports_own'], diagnostic_reports_not_ours=rec['diagnostic_reports_not_ours'], owner_simulator=rec['owner_simulator']))
     save(d / 'receipt.json', rec)
-    rec['safety'] = [x for x in failures if x.startswith(('a window', 'stopped: a window', 'owner sentinel', 'general board', 'the guard failed', 'sensitive grant', 'process left', 'same-group process still', 'foreign T object', 'a process outside', 'a test bundle', 'owner simulator folder'))]
+    rec['safety'] = safety_of(failures)
     L.say('native attempt', name, 'exit', rec['exit'], 'seconds', rec['seconds'], 'gate failures', len(failures))
     return rec
+
+
+SAFETY = ('owner simulator folder', 'a window', 'stopped: a window', 'owner sentinel', 'general board', 'the guard failed', 'sensitive grant', 'process left', 'same-group process still', 'foreign T object', 'a process outside', 'a test bundle')
+
+
+def safety_of(failures):
+    """The gate failures that stop the steps left, as one line of text, or None (F-854: a list here crashed the driver)."""
+    return '; '.join(x for x in failures if x.startswith(SAFETY)) or None
 
 
 # ---- Setup: folders, the two small programs, SwiftLint. Runs outside the sandbox; the profile keeps bin read-only for the lane.
@@ -942,7 +1017,7 @@ def setup():
         (R / n).mkdir(mode=0o700, parents=True, exist_ok=True)
     env = environment()
     clang = [env['CC'], '-isysroot', env['SDKROOT'], '-mmacosx-version-min=14.0']
-    small = dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp') + '/', DEVELOPER_DIR=env['DEVELOPER_DIR'], CLANG_MODULE_CACHE_PATH=env['CLANG_MODULE_CACHE_PATH'])
+    small = dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp') + '/', CLANG_MODULE_CACHE_PATH=env['CLANG_MODULE_CACHE_PATH'], xcrun_db=L.SMALL_ENV['xcrun_db'])  # Unsandboxed: no DEVELOPER_DIR (ruling 12).
     subprocess.run(clang + ['-O1', '-DPRIVATE_TMP="%s/compiler-tmp/"' % R, '-o', 'bin/swiftc', 'tool/swiftc-launch.c'], cwd=R, env=small, check=True)
     dylib = L.guard_dylib(R, TOOL_DIR)
     # A copy, so the profile keeps the owner's home closed. check.sh's --path answer points here because HOME does.
@@ -956,8 +1031,16 @@ def setup():
     return {p: L.sha(p) for p in (str(R / 'bin/swiftc'), str(dylib), str(lint))}
 
 
+# What the native build itself adds to its private source copy (target is left out of the compare). Any other new name fails.
+NATIVE_OUTPUTS = ('macos/LarsalCore/Generated', 'macos/LarsalCore/.swiftpm', 'macos/Larsal.xcodeproj/project.xcworkspace')
+
+
+def foreign_names(new):
+    return [x for x in new if not any(x == o or x.startswith(o + '/') for o in NATIVE_OUTPUTS)]
+
+
 def run(ctx, attempts=(('G1', 'G'), ('A1', 'A'), ('B1', 'B'))):
-    """Setup, then G, A and B, one attempt each, no retry, under one busy mark. Only a safety reason skips what is left."""
+    """Setup, then G, A and B, one attempt each, no retry. The busy mark is the driver's, held for the whole run (ruling 9). Only a safety reason skips what is left."""
     root = ctx['R']
     subprocess.run(['/bin/cp', '-cRp', str(root / 'e'), str(root / 's')], check=True, env=L.SMALL_ENV)
     expected = [int(x) for x in L.read_regular(Path(ctx['tool'], 'tables/native-expected.txt')).split()]
@@ -965,27 +1048,26 @@ def run(ctx, attempts=(('G1', 'G'), ('A1', 'A'), ('B1', 'B'))):
     configure(root, ctx['tool'], ctx['T'], ctx.get('owner', L.OWNER), L.rust_toolchain(root / 's'), expected, ctx.get('withheld'))
     pins = setup()
     out = dict(step='native', reasons=[], safety=None, attempts={}, pins=pins, expected=dict(swift=expected[0], app09=expected[1]))
-    with ctx['busy']():  # Ruling 3: one mark from before the first attempt through the end compare, so no other run starts between attempts. The hold is still read before each attempt.
-        for name, stage in attempts:
-            if out['safety'] or L.stopping():
-                out['reasons'].append(name + ' not started: ' + str(out['safety'] or L.stopping()))
-                continue
-            if stage == 'B':  # The last read before the tests start. A plan that moved is not run.
-                bad = gate_xctestrun(S / 'target/xcode/Build/Products')
-                if bad:
-                    out['reasons'] += [name + ' not started: ' + x for x in bad]
-                    out['safety'] = bad
-                    continue
-            ctx['hold']()
-            bad = L.compare_copy(S, R, ignore=('target',))[0]  # New names are the build's own; the end compare reads them.
+    for name, stage in attempts:
+        if out['safety'] or L.stopping():
+            out['reasons'].append(name + ' not started: ' + str(out['safety'] or L.stopping()))
+            continue
+        if stage == 'B':  # The last read before the tests start. A plan that moved is not run.
+            bad = gate_xctestrun(S / 'target/xcode/Build/Products')
             if bad:
-                raise L.Custody('native copy changed before attempt %s: %s' % (name, bad[:5]))
-            L.stop_on_configs(S, R / 'home/.cargo', 'attempt ' + name)
-            rec = attempt(name, stage)
-            out['attempts'][name] = {k: rec.get(k) for k in ('exit', 'seconds', 'stopped', 'gate_failures', 'window_samples', 'group_after_exit', 'group_survivors', 'descendants_alive_after_exit', 'guard', 'diagnostic_reports_new', 'diagnostic_reports_not_ours', 'sentinels_changed', 't_new_foreign', 'safety', 'fork_window_once', 'kernel_rows', 'owner_simulator')}
-            out['reasons'] += [name + ': ' + x for x in rec['gate_failures']]
-            out['safety'] = rec['safety'] or None
-        moved = {p: h for p, h in pins.items() if L.sha(p) != h}
-        if moved:
-            out['reasons'].append('SwiftLint or guard library changed during the run: %s' % sorted(moved))
+                out['reasons'] += [name + ' not started: ' + x for x in bad]
+                out['safety'] = '; '.join(bad)
+                continue
+        ctx['hold']()
+        bad, new = L.compare_copy(S, R, ignore=('target',))
+        if bad or foreign_names(new):  # F-333 (C2R3-06): a new name that is not the build's own is read before each attempt, not only at the end.
+            raise L.Custody('native copy changed before attempt %s: %s' % (name, (bad + foreign_names(new))[:5]))
+        L.stop_on_configs(S, R / 'home/.cargo', 'attempt ' + name)
+        rec = attempt(name, stage)
+        out['attempts'][name] = {k: rec.get(k) for k in ('exit', 'seconds', 'stopped', 'gate_failures', 'window_samples', 'group_after_exit', 'group_survivors', 'descendants_alive_after_exit', 'guard', 'diagnostic_reports_new', 'diagnostic_reports_not_ours', 'sentinels_changed', 'sentinels_ctime_only', 't_new_foreign', 'safety', 'fork_window_once', 'kernel_rows', 'owner_simulator')}
+        out['reasons'] += [name + ': ' + x for x in rec['gate_failures']]
+        out['safety'] = rec['safety']
+    moved = {p: h for p, h in pins.items() if L.sha(p) != h}
+    if moved:
+        out['reasons'].append('SwiftLint or guard library changed during the run: %s' % sorted(moved))
     return out

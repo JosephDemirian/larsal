@@ -20,6 +20,8 @@ STATES = {'ok', 'ignored', 'skipped', 'FAILED'}
 NATIVE_OUTPUTS = ('macos/LarsalCore/Generated', 'macos/LarsalCore/.swiftpm', 'macos/Larsal.xcodeproj/project.xcworkspace')
 # The baseline floor fires only past this gap: a small lane that doubles with a story's tests is honest. app09, the smallest lane a floor must catch missing, holds 18.
 FLOOR_GAP = 16
+# F-855: the steps that name tests a run of record's baseline must hold: a full run, part A (--only static,rust), part B (--part-of). Any other --only run is not one.
+NEEDS = dict(full=('rust', 'native', 'docs'), A=('rust',), B=('native', 'docs'))
 
 
 def load(p):
@@ -86,6 +88,7 @@ def rust(R, withheld=()):
     r = Path(R, 'r/state/replay')
     table = load(Path(R, 'tool/tables/programs.json'))
     alone = dict(named=0, passed=0, rows=[])
+    planned_keys = set()
     for lane in RUST_LANES:
         plan_file = r / (lane + '-replay-plan.json')
         if not plan_file.exists():
@@ -131,8 +134,40 @@ def rust(R, withheld=()):
         if row['ran'] != row['planned']:
             all_fails.append('rust lane %s ran %d of %d' % (lane, row['ran'], row['planned']))
         out[lane] = row
+        planned_keys.update(x['binding']['key'] for x in plan)
+        if lane == 'release':
+            release_alone(R, alone, all_fails)
+    # F-856: a test the table names as ignored for a program no plan row has would never run, so it fails.
+    all_fails += ['named ignored test has no program: %s::%s' % (k, n) for k, v in sorted(table.items()) for n in v.get('ignored', []) if k not in planned_keys]
     totals = {k: sum(x[k] for x in out.values()) for k in ('planned', 'ran', 'passed', 'failed', 'ignored')}
     return dict(lanes=out, total=totals, ignored_alone=alone), names, all_fails
+
+
+def release_alone(R, alone, fails):
+    """Ruling (11), F-612: the stack-depth test in release, run alone by the tool's own command after the release lane, recounted from its stdout and counted on the ignored-alone line as release. F-769: ssh_stack_wipe whole, in the same build."""
+    P = Path(R, 'r/proof/release-ignored')
+    try:
+        res = load(P / 'result.json')
+    except (OSError, ValueError):
+        fails.append('ignored test did not run in release: no result (%s)' % (P / 'result.json'))
+        return
+    fails += res.get('reasons', [])
+    for run in res.get('runs', []):
+        totals, states = parse_tests(text(P / (run['program'] + '.stdout')))
+        test = run.get('ignored_test')
+        if test:
+            ok = states == {test: 'ok'} and (totals['passed'], totals['failed'], totals['ignored'], totals['not_ok_lines']) == (1, 0, 0, 0) and run['exit'] == 0
+            name = 'release:larsal-crypto/larsal_crypto::%s (release)' % test
+        else:
+            ok = totals['passed'] > 0 and not totals['failed'] and not totals['not_ok_lines'] and run['exit'] == 0
+            name = 'release:larsal-crypto/%s, whole, %d passed (release)' % (run['program'], totals['passed'])
+        alone['named'] += 1
+        alone['passed'] += ok
+        alone['rows'].append(dict(test=name, state='ok' if ok else 'failed', seconds=run.get('seconds') if ok else None, why=None if ok else 'exit %s, states %s, result lines %s' % (run['exit'], states, totals)))
+        if not ok:
+            fails.append('ignored test failed in release: %s' % name)
+    if not any(r.get('ignored_test') for r in res.get('runs', [])):
+        fails.append('ignored test did not run in release: %s' % res.get('test'))
 
 
 def swift(R, want_swift, want_app09):
@@ -298,7 +333,7 @@ def baseline_commit(path):
     return data.get('commit') if isinstance(data, dict) else None
 
 
-def baseline_tests(path, full=False, commit=None):
+def baseline_tests(path, need=(), commit=None):
     """The baseline's tests, or ValueError naming what is wrong with its shape. Read at the start of a run, before any time is spent, and again by the summary. A baseline made from the commit under test cannot show that commit's lost test."""
     data = load(path)
     tests = data.get('tests', data) if isinstance(data, dict) else None
@@ -309,12 +344,19 @@ def baseline_tests(path, full=False, commit=None):
     odd = [k for k, v in tests.items() if not isinstance(v, str) or v not in STATES][:3]
     if odd:
         raise ValueError('a test has no state word, so its state would not be compared: %s' % odd)
-    if full:
+    if need:
         have = {scope_of(k) for k in tests}
-        missing = [s for s in ('rust', 'native', 'docs') if s not in have]
+        missing = [s for s in need if s not in have]
         if missing:
             raise ValueError('it holds no tests of step %s, so a lost test would go unseen' % ', '.join(missing))
     return tests
+
+
+def file_sha(p):
+    try:
+        return L.sha(p) if p else None
+    except OSError:
+        return 'cannot be read'
 
 
 def waiver_rows(path):
@@ -326,27 +368,29 @@ def waiver_rows(path):
     return rows
 
 
-def baseline_row(path, waivers, names, requested, full, commit=None):
-    """Returns the compare row and its failures. A full run without a baseline that covers each step that names tests cannot pass: nothing would catch a lost test."""
+def baseline_row(path, waivers, names, requested, role, commit=None):
+    """Returns the compare row and its failures. A run of record (a full run, part A, part B) without a baseline that covers each of its steps that name tests cannot pass: nothing would catch a lost test.
+    Any other --only run needs none and is not a part of a run of record."""
     fails, base, w, made_from = [], {}, [], None
+    need = NEEDS.get(role, ())
     if path:
         try:
-            base = baseline_tests(path, full, commit)
+            base = baseline_tests(path, need, commit)
             made_from = baseline_commit(path)
             w = waiver_rows(waivers) if waivers else []
         except (OSError, ValueError) as e:
             fails.append('the baseline cannot be read: %s: %r' % (path, e))
             base = {}
-    elif full:
-        fails.append('a full run needs a baseline: none given, so a lost test would go unseen')
+    elif need:
+        fails.append('a %s needs a baseline: none given, so a lost test would go unseen' % ('full run' if role == 'full' else 'part %s of a run of record' % role))
     fails += ['a waiver has no reason: %s' % x.get('test') for x in w if not x.get('why')]
-    if full and path and base:
-        # ponytail: half is a floor, not a count. A baseline half as long as the run passes this line, and the plain line shows the number compared.
-        for lane in sorted({lane_of(k) for k in names}):
+    if need and path and base:
+        # ponytail: half is a floor, not a count. A baseline half as long as the run passes this line, and the plain line shows the number compared. Over this run's own lanes only (F-855).
+        for lane in sorted({lane_of(k) for k in names if scope_of(k) in need}):
             was, now = sum(lane_of(k) == lane and v == 'ok' for k, v in base.items()), sum(lane_of(k) == lane for k in names)
             if was * 2 < now and now - was > FLOOR_GAP:
                 fails.append('the baseline holds %d passing tests of lane %s against %d in this run: too few to catch a lost test' % (was, lane, now))
-    row = dict(file=str(path) if path else None, made_from=made_from, waiver_file=str(waivers) if waivers else None, **compare_baseline(names, base, w, requested))
+    row = dict(file=str(path) if path else None, made_from=made_from, waiver_file=str(waivers) if waivers else None, role=role, of_record=bool(need), sha256=file_sha(path), waivers_sha256=file_sha(waivers), waiver_rows=len(w), **compare_baseline(names, base, w, requested))
     fails += ['test lost: ' + k for k in row['lost']] + ['test newly ignored: ' + k for k in row['newly_ignored']]
     return row, fails
 
@@ -444,11 +488,24 @@ def summarize(R, baseline=None, waivers=None):
         failures += fails
     # Baseline.
     partial = sorted(requested) != sorted(STEPS)
-    base_row, base_fails = baseline_row(baseline, waivers, names, requested, not partial, run['commit'])
+    role = run.get('role') or ('full' if not partial else 'other')
+    base_row, base_fails = baseline_row(baseline, waivers, names, requested, role, run['commit'])
     failures += base_fails
     # The run as a whole.
     end = run.get('end', {})
-    failures += ['owner sentinel changed: ' + k for k in end.get('sentinels_changed', ['end row missing'])]
+    # Ruling (16): the one compare of gc_lib. A change of anything but ctime fails; ctime alone is listed.
+    if run.get('sentinels_before') and isinstance(end.get('sentinels_after'), dict):
+        changed, ctime = L.sentinel_changes(run['sentinels_before'], end['sentinels_after'])
+    else:
+        changed, ctime = end.get('sentinels_changed', ['end row missing']), []
+    failures += ['owner sentinel changed: ' + k for k in changed]
+    ctime_only = [dict(x, where='end') for x in ctime] + [dict(x, where=s) for s in STEPS for x in (results[s] or {}).get('sentinels_ctime_only') or []]
+    ctime_only += [dict(x, where='native ' + k) for k, v in ((results['native'] or {}).get('attempts') or {}).items() for x in v.get('sentinels_ctime_only') or []]
+    # Ruling (12): no unsandboxed call may run xcrun; its cache path for every such call is this file.
+    if os.path.lexists(Path(R, 'driver-xcrun_db')):
+        failures.append('an unsandboxed call ran xcrun: %s exists' % Path(R, 'driver-xcrun_db'))
+    # Ruling (2): a crash of the driver after the root is a failure with its text.
+    failures += ['%s: %s' % (k.replace('_', ' '), end[k].strip().splitlines()[-1]) for k in ('driver_crash', 'summary_crash', 'mark_crash') if end.get(k)]
     failures += ['process left under the root: %(pid)d %(path)s' % x for x in end.get('left_under_root', [])]
     failures += ['tool or executable changed during the run: ' + x for x in end.get('custody_changed', [])]
     failures += ['source copy changed: ' + x for x in end.get('source_changed', [])]
@@ -458,7 +515,7 @@ def summarize(R, baseline=None, waivers=None):
     # The commit's manifest against the tool the run took.
     drift = gc_pins.tool_drift(load(Path(R, 'manifest.json'))['rows'], run.get('tool_sha256') or {}) if Path(R, 'manifest.json').exists() else []
     overall = 'NEEDS_REVIEW' if withheld or drift else 'PASS' if not failures else 'FAIL'
-    out = dict(tool_drift=drift, grant_withheld=withheld, grants_read=(run.get('grants') or {}).get('rows'), overall=overall, partial=partial, requested=requested, commit=run['commit'], tree=run['tree'], root=R, steps=steps, counts=counts, baseline=base_row, failures=failures, total_seconds=end.get('total_seconds'), hold_wait_seconds=end.get('hold_wait_seconds'), custody=end.get('custody'), crash_listing=end.get('diagnostic_reports_new'), busy_marks=run.get('busy_marks') or [], part_of=run.get('part_of'), native_copy_new_names=end.get('native_copy_new_names'), where=dict(summary_json=R + '/summary.json', summary_text=R + '/summary.txt', test_names=R + '/test-names.json', static_logs=R + '/g/logs', rust_programs=R + '/r/state/replay', rust_lanes=R + '/r/state/run-lanes', native_receipts=R + '/runs', native_logs=R + '/lane-out', fuzz_logs=R + '/g/logs/artifacts'))
+    out = dict(tool_drift=drift, grant_withheld=withheld, grants_read=(run.get('grants') or {}).get('rows'), overall=overall, partial=partial, requested=requested, commit=run['commit'], tree=run['tree'], root=R, steps=steps, counts=counts, baseline=base_row, failures=failures, total_seconds=end.get('total_seconds'), hold_wait_seconds=end.get('hold_wait_seconds'), custody=end.get('custody'), crash_listing=end.get('diagnostic_reports_new'), busy_marks=run.get('busy_marks') or [], part_of=run.get('part_of'), sentinels_ctime_only=ctime_only, role=role, native_copy_new_names=end.get('native_copy_new_names'), where=dict(summary_json=R + '/summary.json', summary_text=R + '/summary.txt', test_names=R + '/test-names.json', static_logs=R + '/g/logs', rust_programs=R + '/r/state/replay', rust_lanes=R + '/r/state/run-lanes', native_receipts=R + '/runs', native_logs=R + '/lane-out', fuzz_logs=R + '/g/logs/artifacts'))
     return out, names
 
 
@@ -477,6 +534,7 @@ def plain(s):
     if s.get('part_of'):
         a = s['part_of']
         lines.append('part B of a two-part run; part A: root %s, %s s of the owner cap (hold wait %s s), its line: %s' % (a['root'], a['total_seconds'], a['hold_wait_seconds'], a['overall']))
+        lines += ['part A ' + x for x in a.get('lines', [])]
     if s['grant_withheld']:
         lines.append('grant withheld: needs review (%d). Each runs at base with no grant; a table change in a reviewed commit is the only way back:' % len(s['grant_withheld']))
         lines += ['  %s: %s' % (k, '; '.join(v)) for k, v in sorted(s['grant_withheld'].items())]
@@ -513,11 +571,17 @@ def plain(s):
     if c.get('fuzz'):
         lines.append('fuzz: %d routes, all exit zero %s, fewest runs %d; new routes picked up: %s' % (c['fuzz']['routes'], c['fuzz']['all_exit_zero'], c['fuzz']['runs_min'], c['fuzz'].get('new_routes') or 'none'))
     b = s['baseline']
-    lines.append('baseline: %s, made from %s: %d compared, %d lost, %d newly ignored, %d waived, %d new tests' % (b['file'] or 'none given', b['made_from'] or 'no named commit', b['compared'], len(b['lost']), len(b['newly_ignored']), len(b['waived']), b['new_tests']))
+    lines.append('baseline: %s, SHA-256 %s, made from %s: %d compared, %d lost, %d newly ignored, %d waived, %d new tests' % (b['file'] or 'none given', b.get('sha256'), b['made_from'] or 'no named commit', b['compared'], len(b['lost']), len(b['newly_ignored']), len(b['waived']), b['new_tests']))
+    lines.append('waivers: %s, SHA-256 %s, %s rows' % (b.get('waiver_file') or 'none given', b.get('waivers_sha256'), b.get('waiver_rows')))
+    if not b.get('of_record'):
+        lines.append('not a part of a run of record: --only %s is neither a full run, part A (--only static,rust) nor part B (--part-of)' % ','.join(s['requested']))
     lines.append('time: %s s of the owner cap, hold wait %s s' % (s['total_seconds'], s['hold_wait_seconds']))
     lines += ['busy mark %(event)s: %(why)s, mark %(mark)s, moved to %(moved_to)s' % dict(dict(why='', mark=None, moved_to=None), **m) for m in s.get('busy_marks', [])]
     on_purpose = (s['counts'].get('rust') or {}).get('crash_reports') or {}
     lines.append('crash reports new during the run: %s; on purpose: %s; own and not on purpose: %s. A report outside these belongs to another process on this Mac; a failing lane says so itself.' % (s.get('crash_listing'), ['%(child)s %(report)s' % x for x in on_purpose.get('on_purpose_children', [])], on_purpose.get('other_own_reports')))
+    lines.append('larsal reports on purpose (F-851, the CLI\'s SIGQUIT re-raise inside its program\'s run window): %s' % ['%(report)s %(program)s pid %(pid)s parent %(parent)s window %(window)s %(path)s' % x for x in on_purpose.get('cli_on_purpose', [])])
+    lines.append('larsal reports outside every CLI program\'s window, listed only (README, limit 18): %s' % on_purpose.get('larsal_outside_cli_windows'))
+    lines += ['owner sentinel ctime only: %(path)s (%(before)s to %(after)s), %(where)s' % x for x in s.get('sentinels_ctime_only') or []]
     lines.append('native copy new names, the build\'s own: %s' % s.get('native_copy_new_names'))
     if s['failures']:
         lines.append('FAILURES (%d):' % len(s['failures']))
@@ -565,7 +629,8 @@ def self_test():
     got = compare_baseline({'doc-net:crates/a.rs - x - compile fail': 'ok'}, {'doc-net:crates/a.rs - x (line 9) - compile fail': 'ok'}, [], ['docs'])
     assert got['lost'] == [] and got['new_tests'] == 0 and got['compared'] == 1
     assert exit_code(dict(overall='PASS', partial=False)) == 0 and exit_code(dict(overall='PASS', partial=True)) == 4 and exit_code(dict(overall='FAIL', partial=False)) == 1 and exit_code(dict(overall='NEEDS_REVIEW', partial=False)) == 3
-    assert baseline_row(None, None, {}, STEPS, True)[1] and not baseline_row(None, None, {}, ['fuzz'], False)[1]
+    assert baseline_row(None, None, {}, STEPS, 'full')[1] and not baseline_row(None, None, {}, ['fuzz'], 'other')[1]
+    assert baseline_row(None, None, {}, ['static', 'rust'], 'A')[1] and baseline_row(None, None, {}, ['native', 'docs', 'fuzz'], 'B')[1]
     fn = gc_pins.functions('a() {\n  x\n}\nb() { y; }\nrest\n')
     assert fn == {'a': 'a() {\n  x\n}', 'b': 'b() { y; }'}
     seen = {}
@@ -601,12 +666,17 @@ def self_test():
     N.S = Path('/s')
     want = N.XCTEST_IMAGE
     app = '/s/target/xcode/Larsal'
-    tree = {1: dict(pid=1, parent=0, path=want, samples=9), 2: dict(pid=2, parent=1, path=want, later_images=[app, None], samples=5), 3: dict(pid=3, parent=1, path=want, samples=1), 4: dict(pid=4, parent=1, path=want, samples=5), 5: dict(pid=5, parent=1, path=app, later_images=['/x/Larsal'], samples=5), 6: dict(pid=6, parent=1, path='/x/Larsal', later_images=[app], samples=5)}
+    tree = {1: dict(pid=1, parent=0, path=want, samples=9), 2: dict(pid=2, parent=1, path=want, later_images=[app, None], samples=5, first_reads=1), 3: dict(pid=3, parent=1, path=want, samples=1), 4: dict(pid=4, parent=1, path=want, samples=5), 5: dict(pid=5, parent=1, path=app, later_images=['/x/Larsal'], samples=5), 6: dict(pid=6, parent=1, path='/x/Larsal', later_images=[app], samples=5)}
     grant = lambda pid: [dict(process='Larsal', pid=pid, target='t')]
     assert not N.gate_identity(grant(2), tree) and not N.gate_identity(grant(3), tree) and all(N.gate_identity(grant(p), tree) for p in (4, 5, 6))
     assert N.xctest_pids(tree) == [1, 4] and [r['pid'] for r in tree.values() if N.forked_once(r, tree)] == [3]
     rogue = {7: dict(pid=7, parent=0, path='/x/Larsal', samples=9), 8: dict(pid=8, parent=7, path='/x/Larsal', later_images=[app], samples=9), 9: dict(pid=9, parent=7, path='/x/Larsal', samples=1)}
     assert N.gate_identity(grant(8), rogue) and N.gate_identity(grant(9), rogue) and N.forked_once(rogue[9], rogue)
+    # F-368: the parent's image for N reads passes, N + 1 fails; a name that differs only by case is never passed over.
+    fork = lambda n: {1: dict(pid=1, parent=0, path=want, samples=9), 2: dict(pid=2, parent=1, path=want, later_images=[app], samples=n + 1, first_reads=n)}
+    assert not N.gate_identity(grant(2), fork(N.FORK_READS)) and any('more than %d' % N.FORK_READS in x for x in N.gate_identity(grant(2), fork(N.FORK_READS + 1)))
+    low = '/s/target/xcode/larsal'
+    assert N.gate_identity(grant(2), {1: dict(pid=1, parent=0, path=low, samples=9), 2: dict(pid=2, parent=1, path=low, later_images=[app], samples=2, first_reads=1)})
     assert str(Path('/c/bin')) in L.absent_configs('/s', '/c')
     held = {5: dict(started=[100, 0]), 6: dict(started=[90, 0], later_starts=[[140, 0]]), 7: dict()}
     ours = lambda **k: N.report_is_ours(dict(dict(pid=1, parent=1, path='/Users/USER/*/x', launched=150), **k), [dict(tree=held, started=90, read=200)], '/private/tmp/r')

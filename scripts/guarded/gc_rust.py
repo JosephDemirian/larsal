@@ -1,5 +1,5 @@
 """The Rust step, route R2b with its pins computed per run: build, capture with the recorder, reconcile, import screen, byte checks, admissions from one table, plans, then every program alone under its profile through the helper. No test filter, no retry."""
-import hashlib, json, os, re, resource, shutil, stat, subprocess, time
+import datetime, hashlib, json, os, re, resource, shutil, stat, subprocess, time
 from pathlib import Path
 import gc_lib as L
 import gc_pins, gc_profiles
@@ -37,7 +37,7 @@ def lane_env(r, lane, toolchain, owner=L.OWNER):
         SDKROOT=L.XCODE + '/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk', SSH_AUTH_SOCK=r + '/run/instance/no-owner-ssh.sock', SWIFT_MODULECACHE_PATH=rt + '/swift-modules',
         TEST_RUNNER_CFFIXED_USER_HOME=rt + '/home', TEST_RUNNER_HOME=rt + '/home', TEST_RUNNER_LARSAL_TEST_HIDDEN='1', TEST_RUNNER_LARSAL_TEST_INSTANCE_DIR=r + '/run/instance',
         TEST_RUNNER_SSH_AUTH_SOCK=r + '/run/instance/no-owner-ssh.sock', TEST_RUNNER_TMPDIR=r + '/run/tmp/', TMPDIR=r + '/run/tmp/',
-        XDG_CACHE_HOME=rt + '/cache', XDG_CONFIG_HOME=rt + '/config', XDG_DATA_HOME=rt + '/data')
+        XDG_CACHE_HOME=rt + '/cache', XDG_CONFIG_HOME=rt + '/config', XDG_DATA_HOME=rt + '/data', xcrun_db=r + '/run/tmp/xcrun_db')  # Ruling (12): inside every write root of the family.
 
 
 def prepare(R, tool):
@@ -234,7 +234,7 @@ def screen(r):
     """Returns the ledger row and each program's undefined symbols; the symbols are read by the byte checks and kept nowhere else."""
     parser_check()
     P, rs = r / 'proof/import', str(r)
-    env = dict(HOME=rs + '/home', CFFIXED_USER_HOME=rs + '/home', TMPDIR=rs + '/tmp/', XDG_CACHE_HOME=rs + '/cache', DEVELOPER_DIR=L.XCODE, PATH='/usr/bin:/bin', SSH_AUTH_SOCK=rs + '/no-ssh.sock', LC_ALL='C', PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1', CLANG_MODULE_CACHE_PATH=rs + '/cache/modules', SWIFT_MODULECACHE_PATH=rs + '/cache/swift-modules')
+    env = dict(HOME=rs + '/home', CFFIXED_USER_HOME=rs + '/home', TMPDIR=rs + '/tmp/', XDG_CACHE_HOME=rs + '/cache', DEVELOPER_DIR=L.XCODE, PATH='/usr/bin:/bin', SSH_AUTH_SOCK=rs + '/no-ssh.sock', LC_ALL='C', PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1', CLANG_MODULE_CACHE_PATH=rs + '/cache/modules', SWIFT_MODULECACHE_PATH=rs + '/cache/swift-modules', xcrun_db=rs + '/tmp/xcrun_db')
 
     def limits():
         resource.setrlimit(resource.RLIMIT_FSIZE, (4 * 1024 * 1024, 4 * 1024 * 1024))
@@ -501,7 +501,7 @@ def run_lane(r, lane, cap, B, rows, ignored=None):
         row = L.held(argv, plan['cwd'], plan['environment'], O / (t + '.stdout'), O / (t + '.stderr'), max(1, deadline - time.monotonic()), grace=2, on_start=lambda pid: L.save(O / (t + '-started.json'), dict(pid=pid, target=t, key=plan['binding']['key'], ignored_test=test)))
         refused = refusal(B, row['pid'], since)
         seen = watch(B) if watched is not None else None
-        result = dict(target=t, key=plan['binding']['key'], ignored_test=test, argv=argv[2:], pid=row['pid'], exit=row['exit'], seconds=row['seconds'], cap=row['cap'], stopped=row['stopped'], helper_refusal=refused, ssh_watch_before=watched, ssh_watch_after=seen, ssh_watch_unchanged=None if watched is None else watched == seen, timed_out=bool(row['stopped']), group_absent=row['group_absent'], survivors=row['survivors'], left_after_kill=row['left_after_kill'], surviving_descendants_cleaned=not row['stopped'] and row['survivor_signaled'], stdout_sha256=L.sha(O / (t + '.stdout')), stderr_sha256=L.sha(O / (t + '.stderr')), executable_identity_unchanged=L.identity(plan['executable']) == plan['identity'], executable_hash_unchanged=L.sha(plan['executable']) == plan['executable_sha256'])
+        result = dict(target=t, key=plan['binding']['key'], ignored_test=test, argv=argv[2:], pid=row['pid'], began=began, ended=time.time(), exit=row['exit'], seconds=row['seconds'], cap=row['cap'], stopped=row['stopped'], helper_refusal=refused, ssh_watch_before=watched, ssh_watch_after=seen, ssh_watch_unchanged=None if watched is None else watched == seen, timed_out=bool(row['stopped']), group_absent=row['group_absent'], survivors=row['survivors'], left_after_kill=row['left_after_kill'], surviving_descendants_cleaned=not row['stopped'] and row['survivor_signaled'], stdout_sha256=L.sha(O / (t + '.stdout')), stderr_sha256=L.sha(O / (t + '.stderr')), executable_identity_unchanged=L.identity(plan['executable']) == plan['identity'], executable_hash_unchanged=L.sha(plan['executable']) == plan['executable_sha256'])
         if row['exit'] != 0 or refused or result['surviving_descendants_cleaned']:
             result['denials'] = denials(row['pid'], began, time.time())
         if plan.get('guard') and not refused:
@@ -614,16 +614,134 @@ def reconcile(r, target_base, source_base, remove=False):
     return dict(status='PASS' if not t['issues'] and not s['issues'] and not f['issues'] else 'FAIL', target=t, source=s, finite=f)
 
 
-def crash_reports(r, before, stems, owner=L.OWNER):
-    """New crash reports that bear this step's own program names. Only the two on-purpose SIGQUIT children of larsal_platform pass, and they are named."""
-    known, bad = [], []
+# Ruling (10), F-851: the CLI's own SIGQUIT re-raise. The tests of these programs make the larsal program raise it on purpose, by these paths only.
+CLI_PACKAGE = 'larsal-cli/'
+CLI_ON_PURPOSE = {'fil02': ('larsal::files::start',), 'int10': ('larsal::files::start', 'clip path of int10_29_d')}
+CLI_PATHS = (('larsal::files::start', ('6larsal5files5start',)), ('clip path of int10_29_d', ('6larsal8commands4clip',)))
+
+
+def report_time(text):
+    return datetime.datetime.strptime(text, '%Y-%m-%d %H:%M:%S.%f %z').timestamp()
+
+
+def larsal_path(body):
+    """The F-851 path that raised this report, or None: SIGQUIT, raised by raise_caught under the signal guard's drop, under larsal::files::start or the clip command."""
+    if body.get('exception', {}).get('signal') != 'SIGQUIT':
+        return None
+    frames = L.triggered_frames(body)
+    at = lambda after, *marks: next((i for i, f in enumerate(frames) if i > after and all(m in f for m in marks)), None)
+    a = at(-1, '7signals12raise_caught')
+    b = None if a is None else next((i for i, f in enumerate(frames) if i > a and '9QuitGuard' in f and 'drop' in f.lower()), None)
+    if b is None:
+        return None
+    return next((name for name, marks in CLI_PATHS if at(b, *marks) is not None), None)
+
+
+def larsal_report(owner, n, windows):
+    """A larsal report inside the run window of one of this run's CLI programs: on purpose with its program and window, or the reason it is own. None when it falls in no CLI window."""
+    body = L.report_body(owner, n)
+    try:
+        t0, t1 = report_time(body['procLaunch']), report_time(body['captureTime'])
+    except (TypeError, KeyError, ValueError):
+        return dict(report=n, why='cannot be read or has no launch and capture time')  # Cannot be placed outside a window: own.
+    inside = [w for w in windows if w['key'].split(':', 1)[-1].startswith(CLI_PACKAGE) and w['began'] - 1 <= t0 and t1 <= w['ended'] + 2]
+    if not inside:
+        return None
+    w = inside[0]
+    path, program = larsal_path(body), w['key'].rsplit('/', 1)[-1]
+    row = dict(report=n, program=w['key'], target=w['target'], window=[round(w['began'], 3), round(w['ended'], 3)], pid=body.get('pid'), parent=body.get('parentPid'), signal=body.get('exception', {}).get('signal'), path=path)
+    if path not in CLI_ON_PURPOSE.get(program, ()):
+        row['why'] = 'not the on-purpose SIGQUIT re-raise of fil02 or int10 (signal %s, path %s)' % (row['signal'], path)
+    return row
+
+
+def crash_reports(r, before, stems, windows=(), owner=L.OWNER):
+    """New crash reports that bear this step's own program names. Only the two on-purpose SIGQUIT children of larsal_platform pass, and they are named.
+    A larsal report (the CLI) is placed by its launch and capture time: inside a CLI program's run window it is on purpose or own; outside every one it is listed (README, limit 18)."""
+    known, bad, cli, outside = [], [], [], []
     for n in sorted(L.diag_names(owner) - before):
         m = L.REPORT_NAME.match(n)
+        if m and m[1] == 'larsal':
+            row = larsal_report(owner, n, windows)
+            if row is None:
+                outside.append(n)
+            elif 'why' in row:
+                bad.append('%s: %s' % (n, row['why']))
+            else:
+                cli.append(row)
+            continue
         if not m or m[1] not in stems:
             continue
         child = L.on_purpose_child(owner, n) if m[1].startswith('larsal_platform-') else None
         (known if child else bad).append(dict(report=n, child=child) if child else n)
-    return dict(on_purpose_children=known, other_own_reports=bad)
+    return dict(on_purpose_children=known, other_own_reports=bad, cli_on_purpose=cli, larsal_outside_cli_windows=outside)
+
+
+# Ruling (11), F-612: the stack-depth test in release, by a command of the tool's own. routes.json and check.sh stay as they are.
+RELEASE_IGNORED = dict(key='workspace:larsal-crypto/larsal_crypto', test='pq::tests::cry05_17_pq_stack_depth', cap=240, profile='harness-runtime-base.sb')
+# F-769: ssh_stack_wipe in the same build and the same form (its four tests run their children alone). larsal-ffi's stack tests are left out: their release build alone took 115 s (README, Live kernel rows 16).
+RELEASE_WHOLE = ('ssh_stack_wipe',)
+
+
+def release_ignored(r, toolchain):
+    """After the release lane: build larsal-crypto's lib test and ssh_stack_wipe in release under the build profile, into a target folder of its own under target/tmp, screen their imports, then run the depth test alone and ssh_stack_wipe whole under the release lane's runtime profile. One cap of 240 s for build and runs, apart from the lane caps."""
+    P = r / 'proof/release-ignored'
+    P.mkdir(mode=0o700)
+    t = r / 'target/tmp/release-ignored'
+    deadline = time.monotonic() + RELEASE_IGNORED['cap']
+    env = lane_env(str(r), 'release', toolchain)
+    env.update(CARGO_BUILD_JOBS='4', CARGO_TARGET_DIR=str(t))
+    env.pop('CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER')
+    env.pop('LARSAL_CAPTURE_LAUNCH_DIR')
+    out = dict(key=RELEASE_IGNORED['key'], test=RELEASE_IGNORED['test'], cap=RELEASE_IGNORED['cap'], runs=[], reasons=[])
+    L.stop_on_configs(r / 'source', r / 'cargo-home', 'release ignored build')
+    L.check_sealed()
+    argv = [L.OWNER + '/.cargo/bin/cargo'] + OT + ['--release', '-p', 'larsal-crypto', '--lib'] + sum((['--test', x] for x in RELEASE_WHOLE), []) + ['--no-run', '--message-format=json']
+    b = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/build-cargo.sb')] + argv, r / 'source', env, P / 'build.stdout', P / 'build.stderr', max(1, deadline - time.monotonic()))
+    out['build'] = dict(exit=b['exit'], seconds=b['seconds'], stopped=b['stopped'])
+    if not L.row_clean(b):
+        out['reasons'].append('release ignored build failed: exit %s' % b['exit'])
+        return out
+    exes = {}
+    for x in (P / 'build.stdout').read_text().splitlines():
+        x = json.loads(x) if x.startswith('{') else {}
+        if x.get('reason') == 'compiler-artifact' and x.get('executable') and x['profile']['test'] and x['package_id'].split('#')[0].endswith('/larsal-crypto'):
+            exes[x['target']['name']] = x['executable']
+    want = ['larsal_crypto'] + list(RELEASE_WHOLE)
+    if sorted(exes) != sorted(want) or not all(e.startswith(str(t) + '/release/') for e in exes.values()):
+        out['reasons'].append('release ignored build made %s, not %s' % (sorted(exes), want))
+        return out
+    parser_check()
+    profile = L.sealed(r / 'profiles' / RELEASE_IGNORED['profile'])
+    run_env = {k: v for k, v in env.items() if not k.startswith('CARGO_')}
+    run_env.update(CARGO_MANIFEST_DIR=str(r / 'source/crates/larsal-crypto'), CARGO_PKG_NAME='larsal-crypto')
+    for name in want:
+        exe = exes[name]
+        pinned = L.pin(exe)
+        nm = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/import-admit.sb'), L.NM, '-u', exe], r, dict(PATH='/usr/bin:/bin', LC_ALL='C', HOME=str(r / 'home'), TMPDIR=str(r / 'tmp') + '/', xcrun_db=str(r / 'tmp/xcrun_db')), P / (name + '.nm.stdout'), P / (name + '.nm.stderr'), max(1, min(NM_CAP, deadline - time.monotonic())))
+        try:
+            symbols((P / (name + '.nm.stdout')).read_bytes())
+            clean = L.row_clean(nm) and not (P / (name + '.nm.stderr')).stat().st_size
+        except (AssertionError, UnicodeError):
+            clean = False
+        if not clean or L.pin(exe) != pinned:
+            out['reasons'].append('release ignored: import screen refused %s' % name)
+            return out
+        tail = ['--ignored', '--exact', RELEASE_IGNORED['test'], '--test-threads', '1'] if name == 'larsal_crypto' else []
+        began = time.time()
+        row = L.held([L.SANDBOX, '-f', profile, exe] + tail, r / 'source/crates/larsal-crypto', run_env, P / (name + '.stdout'), P / (name + '.stderr'), max(1, deadline - time.monotonic()), grace=2)
+        text = L.read_regular(P / (name + '.stdout')).decode('utf-8', 'replace')
+        done = re.search(r'^test result: ok\. (\d+) passed; 0 failed', text, re.M)
+        run = dict(program=name, ignored_test=tail[2] if tail else None, pid=row['pid'], began=began, ended=time.time(), exit=row['exit'], seconds=row['seconds'], stopped=row['stopped'], group_absent=row['group_absent'], survivors=row['survivors'], passed=int(done[1]) if done else 0, unchanged=L.pin(exe) == pinned)
+        out['runs'].append(run)
+        if row['exit'] != 0 or row['stopped'] or not done or (tail and done[1] != '1'):
+            out['reasons'].append('release ignored: %s exit %s' % (name, row['exit']))
+        if not row['group_absent'] or row['survivors'] or not run['unchanged']:
+            out['safety'] = 'release ignored: group or executable after %s' % name
+            break
+    out['seconds'] = round(RELEASE_IGNORED['cap'] - (deadline - time.monotonic()), 1)
+    L.save(P / 'result.json', out)
+    return out
 
 
 def run(ctx):
@@ -664,6 +782,7 @@ def run(ctx):
     L.save(r / 'proof/source-baseline.json', sorted(source_base.values(), key=lambda x: x['path']))
     stems = {x['target'].split('-', 1)[1] for rows_ in plans.values() for x in rows_}
     ignored = {k: v['ignored'] for k, v in L.load(tool / 'tables/programs.json').items() if v.get('ignored')}  # Ruling 4: run alone after their program, withheld or not.
+    windows = []  # Every program's run window, for the larsal reports (ruling 10).
     for lane, cap in RUN_CAPS:
         if out['safety'] or L.stopping():
             out['lanes'][lane] = dict(not_started=out['safety'] or L.stopping())
@@ -674,6 +793,7 @@ def run(ctx):
         check_plan(r, lane, B, binding_sha)
         custody(B)
         results, not_run, safety = run_lane(r, lane, cap, B, plans[lane], ignored)
+        windows += results
         custody(B)
         procs = processes(r, lane_start)
         rec = reconcile(r, target_base, source_base, remove=False)
@@ -704,11 +824,16 @@ def run(ctx):
         if safety or procs['survivors'] or procs['own_sshd_born_after_lane_start']:
             out['safety'] = safety or lane + ': process left'
         L.say('rust lane', lane, row['programs'], 'of', row['planned'], 'seconds', row['seconds'], 'reasons', reasons)
+        if lane == 'release' and not out['safety'] and not L.stopping():
+            x = out['release_ignored'] = release_ignored(r, toolchain)
+            out['reasons'] += x['reasons']
+            out['safety'] = x.get('safety')
+            L.say('rust release ignored', x.get('seconds'), 'reasons', x['reasons'])
     # The names the helper can prove ours go now, so a later run's PID cannot collide with them.
     last = reconcile(r, target_base, source_base, remove=True)
     L.save(r / 'state/run-lanes/final.reconcile.json', last)
     out['finite_removed'] = len(last['finite']['removed'])
-    out['crash_reports'] = crash_reports(r, diag_before, stems)
+    out['crash_reports'] = crash_reports(r, diag_before, stems, windows)
     if out['crash_reports']['other_own_reports']:
         out['reasons'].append('crash report of an own program: %s' % out['crash_reports']['other_own_reports'])
     return out

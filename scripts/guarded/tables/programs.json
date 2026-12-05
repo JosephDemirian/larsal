@@ -370,6 +370,18 @@
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
+ "workspace:larsal-crypto/file_primitives": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-crypto/file_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-crypto/folder_primitives": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:larsal-crypto/hash": {
   "classes": [],
   "profile": "harness-runtime-base.sb"

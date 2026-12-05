@@ -8,7 +8,16 @@ XCODE = '/Applications/Xcode.app/Contents/Developer'
 TC = XCODE + '/Toolchains/XcodeDefault.xctoolchain/usr/bin'
 NM = TC + '/llvm-nm'
 SANDBOX = '/usr/bin/sandbox-exec'
-SMALL_ENV = dict(PATH='/usr/bin:/bin', LC_ALL='C')
+GIT = XCODE + '/usr/bin/git'  # Ruling (12): the real git by its full path. /usr/bin/git is an xcrun shim.
+# Every unsandboxed call of the driver carries no DEVELOPER_DIR and this xcrun_db: <run root>/driver-xcrun_db once the root exists (set_tripwire), a file no call may make.
+# Before the root only git rev-parse (GIT) and mktemp run; they get a path that cannot be made.
+SMALL_ENV = dict(PATH='/usr/bin:/bin', LC_ALL='C', xcrun_db='/var/empty/xcrun_db')
+
+
+def set_tripwire(root):
+    """Ruling (12): an unsandboxed xcrun writes its cache here; the summary fails a run where the file exists."""
+    SMALL_ENV['xcrun_db'] = str(Path(root, 'driver-xcrun_db'))
+    return SMALL_ENV['xcrun_db']
 
 
 def owner_home(lookup=pwd.getpwuid, wait=60):
@@ -331,15 +340,34 @@ def row_clean(row):
 SENTINELS = ['Library/Preferences/com.apple.dt.Xcode.plist', 'Library/Preferences/com.apple.dt.xcodebuild.plist', 'Library/Developer/Xcode/DerivedData', 'Library/Developer/Xcode/UserData', 'Library/Caches/org.swift.swiftpm', 'Library/org.swift.swiftpm', '.cargo/config.toml', '.swiftpm']
 
 
-def sentinels(owner=OWNER):
+def sentinels(owner=None):
+    """Ruling (16): each path's errno when absent, else mode, inode, links, uid, gid, mtime and ctime, and a file's size. Read by lstat only."""
     out = {}
     for p in SENTINELS:
         try:
-            s = os.lstat(owner + '/' + p)
-            out[p] = dict(mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns, inode=s.st_ino)
-        except FileNotFoundError as e:
+            s = os.lstat((owner or OWNER) + '/' + p)
+        except OSError as e:
             out[p] = e.errno
+            continue
+        out[p] = dict(mode=s.st_mode, inode=s.st_ino, nlink=s.st_nlink, uid=s.st_uid, gid=s.st_gid, mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns)
+        if not stat.S_ISDIR(s.st_mode):
+            out[p]['size'] = s.st_size
     return out
+
+
+def sentinel_changes(before, after):
+    """The one compare of every caller (ruling 16): (changed, ctime_only). A change of anything but ctime, appearing or vanishing included, is changed and stops the run.
+    A change of ctime alone is listed as {path, before, after}: an attribute, flag or ACL write, or a rewrite of the same mode or owner (Tripwire's ReadOnly mask without hashes)."""
+    changed, ctime = [], []
+    for p in sorted(set(before) | set(after)):
+        x, y = before.get(p), after.get(p)
+        if x == y:
+            continue
+        if isinstance(x, dict) and isinstance(y, dict) and {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {'ctime_ns'}:
+            ctime.append(dict(path=p, before=x['ctime_ns'], after=y['ctime_ns']))
+        else:
+            changed.append(p)
+    return changed, ctime
 
 
 LIB = ctypes.CDLL('/usr/lib/libproc.dylib')
@@ -433,18 +461,25 @@ REPORT_NAME = re.compile(r'(.+?)-\d{4}-\d{2}-\d{2}-\d{6}')
 ON_PURPOSE = re.compile(r'\d+(guard_child|prompt_child)')  # The two larsal_platform tests that raise SIGQUIT in a forked child on purpose.
 
 
-def on_purpose_child(owner, name):
-    """Which of the two known children wrote this report, or None. Reads only a report that bears this run's own test program name."""
-    p = owner + '/Library/Logs/DiagnosticReports/' + name
+def report_body(owner, name):
+    """A crash report's body, read with no link followed, or None when it cannot be read or parsed."""
     try:
-        _, _, rest = read_regular(p).decode('utf-8', 'replace').partition('\n')
-        body = json.loads(rest)
+        _, _, rest = read_regular(owner + '/Library/Logs/DiagnosticReports/' + name).decode('utf-8', 'replace').partition('\n')
+        return json.loads(rest)
     except (OSError, ValueError):
         return None
-    if body.get('exception', {}).get('signal') != 'SIGQUIT':
+
+
+def triggered_frames(body):
+    return [f.get('symbol', '') for t in body.get('threads', []) if t.get('triggered') for f in t.get('frames', [])]
+
+
+def on_purpose_child(owner, name):
+    """Which of the two known children wrote this report, or None. Reads only a report that bears this run's own test program name."""
+    body = report_body(owner, name)
+    if body is None or body.get('exception', {}).get('signal') != 'SIGQUIT':
         return None
-    frames = [f.get('symbol', '') for t in body.get('threads', []) if t.get('triggered') for f in t.get('frames', [])]
-    hit = {m.group(1) for f in frames for m in [ON_PURPOSE.search(f)] if m}
+    hit = {m.group(1) for f in triggered_frames(body) for m in [ON_PURPOSE.search(f)] if m}
     return sorted(hit)[0] if len(hit) == 1 else None
 
 
@@ -487,7 +522,7 @@ def guard_dylib(R, tool):
     for n in ('bin', 'home', 'tmp', 'modules', 'modules/clang'):
         (R / n).mkdir(mode=0o700, exist_ok=True)
     sdk = XCODE + '/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'
-    env = dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp') + '/', DEVELOPER_DIR=XCODE, CLANG_MODULE_CACHE_PATH=str(R / 'modules/clang'))
+    env = dict(PATH='/usr/bin:/bin', HOME=str(R / 'home'), TMPDIR=str(R / 'tmp') + '/', CLANG_MODULE_CACHE_PATH=str(R / 'modules/clang'), xcrun_db=SMALL_ENV['xcrun_db'])  # Unsandboxed: no DEVELOPER_DIR (ruling 12).
     subprocess.run([TC + '/clang', '-isysroot', sdk, '-mmacosx-version-min=14.0', '-O1', '-dynamiclib', '-o', 'bin/guard-board.dylib', 'tool/guard-board.c', '-framework', 'AppKit', '-framework', 'CoreFoundation', '-lobjc'], cwd=R, env=env, check=True)
     os.chmod(out, 0o500)
     want = load(Path(tool, 'tables/routes.json'))['binaries']['guard-board.dylib']

@@ -15,7 +15,8 @@ def env_for(g):
         PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1', CARGO_HOME=g + '/cargo-home', CARGO_TARGET_DIR=g + '/target', CARGO_NET_OFFLINE='true', CARGO_BUILD_JOBS='4',
         DEVELOPER_DIR=dev, SDKROOT=dev + '/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk', CC=tc + '/clang', CXX=tc + '/clang++', AR=tc + '/ar', RANLIB=tc + '/ranlib',
         CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=tc + '/clang', CLANG_MODULE_CACHE_PATH=g + '/env/modules', SWIFT_MODULECACHE_PATH=g + '/env/swift-modules',
-        LARSAL_TEST_HIDDEN='1', LARSAL_TEST_INSTANCE_DIR=g + '/instance', SSH_AUTH_SOCK=g + '/instance/no-owner-ssh.sock')
+        LARSAL_TEST_HIDDEN='1', LARSAL_TEST_INSTANCE_DIR=g + '/instance', SSH_AUTH_SOCK=g + '/instance/no-owner-ssh.sock',
+        xcrun_db=g + '/tmp/xcrun_db')  # Ruling (12): xcrun's cache inside the guard's write root.
 
 
 def body(source, tool, logs, steps):
