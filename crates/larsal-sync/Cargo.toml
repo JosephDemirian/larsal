@@ -41,7 +41,7 @@ larsal-core = { workspace = true }
 larsal-platform = { workspace = true, features = ["net"] }
 # `test-server` only.
 larsal-server = { workspace = true, features = ["test-seams"], optional = true }
-tokio = { workspace = true, features = ["rt"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 rustls = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 

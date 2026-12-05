@@ -11,17 +11,22 @@ import Observation
 @Observable
 final class VaultSettingsModel {
     enum Page: Int, CaseIterable, Identifiable {
-        case general, security, bin, history, browser, shares
+        case general, security, bin, history, browser, shares, sync
 
         var id: Int { rawValue }
-        var title: String {
-            ["General", "Security", "Recycle Bin", "History", "Browser Keys", "Shared Groups"][rawValue]
+        /// The pages the window lists: no Sync page in a core without sync (C1-01).
+        static func shown(sync: Bool = SyncModel.available) -> [Self] {
+            allCases.filter { sync || $0 != .sync }
         }
-        /// The page's tile (mockup `VSET`; W-15's `VSET15` adds Shared Groups).
+        var title: String {
+            ["General", "Security", "Recycle Bin", "History", "Browser Keys", "Shared Groups", "Sync"][rawValue]
+        }
+        /// The page's tile (mockup `VSET`; W-15's `VSET15` adds Shared Groups,
+        /// E16-S8's `VSET8` Sync).
         var tile: (color: String, glyph: String) {
             [
                 ("teal", "keyhole"), ("blue", "lock-key"), ("gray", "trash"), ("orange", "clock-counter-clockwise"),
-                ("teal", "globe-simple"), ("green", "share-network"),
+                ("teal", "globe-simple"), ("green", "share-network"), ("cyan", "arrows-clockwise"),
             ][rawValue]
         }
     }
@@ -47,12 +52,15 @@ final class VaultSettingsModel {
 
     /// The screen's own confirmations before an action that acts at once.
     enum Confirm: Equatable {
-        case binOff, historyOff, deleteHistory, forgetSites
+        case binOff, historyOff, deleteHistory, forgetSites, stopSync
         case disconnect(String)
     }
 
     let session: Session
     let core: VaultSettings
+    /// E16-S9: the app's sync (AuxWindows); tests give their own.
+    var sync: SyncModel?
+    var syncBusy = false
     let vault: VaultInfo
     var page = Page.general
     private(set) var view: VaultSettingsView?
@@ -183,8 +191,10 @@ final class VaultSettingsModel {
                 defaultUserName: defaultUserName == view.defaultUserName ? nil : defaultUserName))
     }
 
-    /// A swatch: the public colour (FMT-03.23), not encrypted.
+    /// A swatch: the public colour (FMT-03.23), not encrypted. Nothing on a
+    /// vault linked to a server (MOD-12.4, LD-427).
     func setColour(_ swatch: String) {
+        guard publicLooksApply else { return }
         apply(Self.change(colour: Self.hex(swatch)))
     }
 

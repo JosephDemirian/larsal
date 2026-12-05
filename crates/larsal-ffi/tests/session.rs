@@ -611,3 +611,43 @@ fn ld185_weak_view_and_typed_search_are_complete() {
     assert_eq!(typed.ids.len(), 10_000);
     assert!(typed.notice.is_none());
 }
+
+/// E16-S9 round 3 (R8; C1-14, C1R2-F4, C2R2-F4), LD-317 (2): in a launch a test
+/// started (a debug core with `test-seams`, LARSAL_TEST_INSTANCE_DIR set), a
+/// session that closes keeps its test-seam device key in the process's keeper,
+/// never written; the next session over the same settings signs in with it,
+/// and the demo server's request log shows that sign-in after the restart.
+/// Never a keychain: the test stops first when the launch is not a test's.
+#[cfg(feature = "test-seams")]
+#[test]
+fn c1_14_c2r2_f4_a_restart_signs_in_with_the_key_the_closed_session_kept() {
+    use larsal_ffi::sync_seam::DemoServer;
+    assert!(
+        larsal_ffi::instance::started_by_test(),
+        "needs LARSAL_TEST_INSTANCE_DIR: the test-seam key, never a keychain"
+    );
+    let dir = std::env::temp_dir().join(format!("e16s9-c1-14-keeper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("settings")).unwrap();
+    let settings = dir.join("settings").display().to_string();
+    let server = DemoServer::start(dir.join("server").display().to_string()).unwrap();
+    let first = Session::new();
+    first.settings().use_folder(settings.clone());
+    first.sync_start();
+    first
+        .sync_add_server(server.address(), server.fingerprint())
+        .unwrap();
+    first.sync_sign_up(server.address()).unwrap();
+    drop(first);
+    let mark = server.requests().len();
+    let again = Session::new();
+    again.settings().use_folder(settings);
+    again.sync_start();
+    again.sync_server_vaults(server.address()).unwrap();
+    let after = server.requests()[mark..].to_vec();
+    assert!(
+        after.iter().any(|l| l.starts_with("POST signin 200 ")),
+        "{after:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

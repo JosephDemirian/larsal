@@ -212,6 +212,12 @@ private struct ConfirmCard: View {
             card(
                 "Disconnect “\(name)”?", "It can no longer use this vault until you connect it again.", "Disconnect",
                 .disconnect(name))
+        case .stopSync:
+            // SYN-03.15; proposed words (the frame draws the button only).
+            card(
+                "Stop syncing “\(model.vault.name)”?",
+                "This Mac's link goes. The vault keeps its key and its key-file part, and the copy on the server "
+                    + "stays.", "Stop Syncing", .stopSync)
         }
     }
 

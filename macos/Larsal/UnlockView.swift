@@ -309,13 +309,19 @@ private struct UnlockExtra: View {
     let model: UnlockModel
     var focus: FocusState<UnlockView.Field?>.Binding
 
+    /// The chosen key file; a linked vault's part reads "Key part kept for
+    /// sync" (SYN-03.2).
+    private var keyFileShown: String {
+        model.keyFileText ?? (model.keptForSync ? "Key part kept for sync" : "No key file")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Glyph(name: "file-lock")
                 VStack(alignment: .leading, spacing: 0) {
                     Text(verbatim: "Key file").frame(height: 20)
-                    Text(verbatim: model.keyFileText ?? "No key file")
+                    Text(verbatim: keyFileShown)
                         .font(.sans(12))
                         .foregroundStyle(Tok.muted)
                         .lineLimit(1)
@@ -323,12 +329,14 @@ private struct UnlockExtra: View {
                         .frame(height: 20)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // SYN-03.12: a linked vault keeps Browse… for the way back (the
+                // saved key file while the device store gives no part).
                 Button("Browse…") { model.chooseKeyFile() }
                     .buttonStyle(Btn(size: .small))
                     .focused(focus, equals: .keyFile)
                     .onDeleteCommand { model.removeKeyFile() }
                     .accessibilityLabel(Text(verbatim: "Key file"))
-                    .accessibilityValue(Text(verbatim: model.keyFileText ?? "No key file"))
+                    .accessibilityValue(Text(verbatim: keyFileShown))
                     .accessibilityHint(Text(verbatim: "Browse…"))
             }
             .padding(.horizontal, 12)

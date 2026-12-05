@@ -53,6 +53,7 @@ enum AuxWindows {
         }
         settings?.window.close()
         let model = VaultSettingsModel(session: main.session, vault: shown)
+        model.sync = main.sync
         model.changed = { [weak main] in
             main?.refresh()
             main?.main?.afterChange(select: main?.main?.selection)

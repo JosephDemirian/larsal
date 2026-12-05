@@ -132,10 +132,12 @@ fn link(c: &Server<DeviceKey>, vault: VaultId) -> Link {
         server: c.address().to_owned(),
         vault_id: vault,
         file: "demo.larsalvault".into(),
+        bookmark: Vec::new(),
         root: Uuid([1; 16]),
         highest: 0,
         server_sha: [0; 32],
         local_sha: [0; 32],
+        saved_sha: None,
         seen: measures(),
     }
 }

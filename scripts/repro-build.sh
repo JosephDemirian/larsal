@@ -19,14 +19,22 @@ cd -P "$(dirname "$0")/.."
 command -v cargo >/dev/null || . "$HOME/.cargo/env"
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 
-app=yes net=(--features net) core_args=()
+app=yes net=yes core_args=()
 for arg in "$@"; do
   case "$arg" in
     --rust) app= ;;
-    --no-net) net=() core_args=(--no-net) ;;
+    --no-net) net= core_args=(--no-net) ;;
     *) echo "repro-build: unknown argument $arg (only --rust, --no-net)" >&2; exit 2 ;;
   esac
 done
+# E16-S9 round 2 (C1-13): the core's features are build-core.sh's release
+# line, the core the app holds, so SHA256SUMS lists that core; none with
+# --no-net. This script names no feature of its own.
+core_features=()
+if [ -n "$net" ]; then
+  read -r -a core_features <<<"$(sed -n 's/^release_features=(\(.*\))$/\1/p' scripts/build-core.sh)"
+  [ "${#core_features[@]}" -gt 0 ] || { echo "repro-build: scripts/build-core.sh has no release_features line" >&2; exit 2; }
+fi
 
 # One fixed build path (reproducible-builds.org/docs/build-path; Debian
 # records it in .buildinfo): the maps below take the path out as text, but
@@ -76,7 +84,7 @@ export CARGO_TARGET_DIR=$target
 # Separate runs, as in build-core.sh: built together, cargo would unify
 # larsal-ffi's `net` feature into the app tool.
 cargo build --release --offline --locked -p larsal-cli
-cargo build --release --offline --locked -p larsal-ffi ${net[@]+"${net[@]}"}
+cargo build --release --offline --locked -p larsal-ffi ${core_features[@]+"${core_features[@]}"}
 # E7-S6: the browsers' host program, also in its own run (libc only).
 cargo build --release --offline --locked -p larsal-bridge
 out=$target/repro

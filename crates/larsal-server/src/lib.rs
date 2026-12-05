@@ -164,10 +164,13 @@ impl Server {
 
 /// Tests only: built with the `test-seams` feature, which only larsal-server's
 /// own tests and larsal-sync's test server turn on, so a release server has
-/// none of this. The test clock and the switch that lets an account with no
-/// keys row upload unsigned (E16's tests). No seam writes a device row: a
-/// second device joins only by approval (SYN-06.11) or by Recovery Kit
-/// (SYN-06.12), as on a release server (E17-S2's ruling (7)).
+/// none of this. Five seams: the test clock (`set_clock`), the switch that
+/// lets an account with no keys row upload unsigned (`allow_unsigned`, E16's
+/// tests), the request log (`requests`), the refused uploads
+/// (`refuse_uploads`) and the refused sessions (`refuse_sessions`), the last
+/// three E16-S9's. No seam writes a device row: a second device joins
+/// only by approval (SYN-06.11) or by Recovery Kit (SYN-06.12), as on a
+/// release server (E17-S2's ruling (7)).
 #[cfg(any(test, feature = "test-seams"))]
 pub struct TestSeams {
     blobs: Arc<blobs::Blobs>,
@@ -193,6 +196,35 @@ impl TestSeams {
             .unsigned
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// E16-S9: this server's request log lines (SYN-01.13) in order, and the
+    /// connections it accepted, a handshake with no request among them.
+    #[must_use]
+    pub fn requests(&self) -> (Vec<String>, u64) {
+        self.auth
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// E16-S9: the next `count` uploads answer 412, as if another Mac had
+    /// committed first (SYN-03.6).
+    pub fn refuse_uploads(&self, count: u32) {
+        self.blobs
+            .refuse
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// E16-S9 round 2 (C1-04): with `on`, every session route and every
+    /// sign-in (the challenge and the sign-in) answers 401, logged as any
+    /// request, as for a session the server no longer accepts (SYN-03.10);
+    /// off serves them again. Off when the server starts.
+    pub fn refuse_sessions(&self, on: bool) {
+        self.auth
+            .refused
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -209,11 +241,13 @@ mod tests {
         assert_eq!(rusqlite::version(), "3.53.2");
     }
 
-    /// SYN-04 T14 as E17-S2 rewrites it (ruling (7)): no seam writes a
-    /// device row. The seams are the clock and the unsigned switch, and
-    /// neither opens the store or names a device; the store writes a device
-    /// row in one place, which only sign-up, the recovery sign-in and the
-    /// approval's seal call.
+    /// SYN-04 T14 as E17-S2 rewrites it (ruling (7)), with E16-S9's seams:
+    /// no seam writes a device row. The seams are, in order, the clock
+    /// (set_clock), the unsigned switch (allow_unsigned), the request log
+    /// (requests), the refused uploads (refuse_uploads) and the refused
+    /// sessions (refuse_sessions), and none opens the store or names a
+    /// device; the store writes a device row in one place, which only
+    /// sign-up, the recovery sign-in and the approval's seal call.
     #[test]
     fn syn04_t14_no_seam_writes_a_device_row() {
         let lib = include_str!("lib.rs");
@@ -227,7 +261,17 @@ mod tests {
             .skip(1)
             .map(|f| f.split('(').next().unwrap_or(""))
             .collect();
-        assert_eq!(names, ["set_clock", "allow_unsigned"], "the seams");
+        assert_eq!(
+            names,
+            [
+                "set_clock",
+                "allow_unsigned",
+                "requests",
+                "refuse_uploads",
+                "refuse_sessions"
+            ],
+            "the seams"
+        );
         for word in [
             "store(|",
             "store::",

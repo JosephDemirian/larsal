@@ -106,6 +106,7 @@ g1() {
   run vendor scripts/check-vendor.sh  # E0-S7: only this tree is read; no stub is built for a Mac
   run server-blind scripts/check-server-blind.sh  # P16 (E16-S3): larsal-server never links the vault reader
   run sync-link scripts/check-sync-link.sh  # E16-S7a check 7: larsal-ffi without sync links nothing of larsal-sync
+  run ffi-surface scripts/check-ffi-surface.sh  # E16-S9 C1-01: one exported surface in every build (SN-05)
   run names-self-test scripts/check-names.sh --self-test  # a broken guard fails G1
   run names scripts/check-names.sh
   run unsafe unsafe_count

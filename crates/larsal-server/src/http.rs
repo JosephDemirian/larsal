@@ -147,6 +147,14 @@ pub(crate) async fn serve(
     loop {
         match listener.accept().await {
             Ok((tcp, peer)) => {
+                #[cfg(any(test, feature = "test-seams"))]
+                {
+                    let mut seen = auth
+                        .seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    seen.1 = seen.1.saturating_add(1);
+                }
                 let state = State {
                     config: config.clone(),
                     blobs: blobs.clone(),
@@ -193,7 +201,7 @@ async fn connection(tcp: tokio::net::TcpStream, acceptor: TlsAcceptor, state: St
             let started = std::time::Instant::now();
             let method = method_name(req.method());
             let (r, route) = answer(req, &state).await;
-            log_request(method, route, &r, started.elapsed());
+            log_request(&state, method, route, &r, started.elapsed());
             Ok::<_, Infallible>(r)
         }
     });
@@ -234,8 +242,19 @@ fn request_line(method: &str, route: &str, r: &Response<Body>, took: Duration) -
     )
 }
 
-fn log_request(method: &str, route: &str, r: &Response<Body>, took: Duration) {
-    crate::log(format_args!("{}", request_line(method, route, r, took)));
+fn log_request(state: &State, method: &str, route: &str, r: &Response<Body>, took: Duration) {
+    let line = request_line(method, route, r, took);
+    #[cfg(any(test, feature = "test-seams"))]
+    state
+        .auth
+        .seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0
+        .push(line.clone());
+    #[cfg(not(any(test, feature = "test-seams")))]
+    let _ = state;
+    crate::log(format_args!("{line}"));
 }
 
 /// The reply to one request and the name its log line gives it.
@@ -287,6 +306,15 @@ async fn run(
     state: &State,
 ) -> Response<Body> {
     let (blobs, auth) = (&state.blobs, &*state.auth);
+    // E16-S9 round 2 (C1-04), tests only: a server that refuses every
+    // session answers the session routes and the sign-in 401; the request
+    // is logged as any other.
+    #[cfg(any(test, feature = "test-seams"))]
+    if auth.refused.load(std::sync::atomic::Ordering::SeqCst)
+        && (route.needs_session() || matches!(route, Route::Challenge | Route::SignIn))
+    {
+        return auth::unauthorized();
+    }
     let caller = if route.needs_session() {
         match auth::caller(headers, blobs, auth).await {
             Ok(caller) => Some(caller),

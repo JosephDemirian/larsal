@@ -32,7 +32,9 @@ rusqlite = { workspace = true, features = ["bundled"] }
 
 [features]
 # E16-S5: the test clock and the unsigned-upload switch of E16's tests (lib.rs
-# `TestSeams`); E17-S2 removed SYN-04.11's second-device helper, so no seam
+# `TestSeams`), and E16-S9's request log, refused uploads and refused
+# sessions: set_clock, allow_unsigned, requests, refuse_uploads and
+# refuse_sessions. E17-S2 removed SYN-04.11's second-device helper, so no seam
 # writes a device row. Only larsal-server's own tests and larsal-sync's test
 # server turn it on; a release server has none of it.
 test-seams = []

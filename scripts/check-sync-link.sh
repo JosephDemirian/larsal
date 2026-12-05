@@ -4,13 +4,20 @@
 # other feature its Cargo.toml lists; every target; normal and build edges)
 # holds larsal-sync, when the tree with `sync` does not, or when any tree cannot
 # be read whole: cargo failed, the feature is missing, or the list lacks a crate
-# every tree holds. Fails too when scripts/build-core.sh or scripts/repro-build.sh
-# (with its `rsync` taken out first) names `sync` or --all-features: SYN-03 keeps
-# sync off in the app build. E16-S9 takes this out when it turns it on.
+# every tree holds. The features that name sync on purpose are `sync` and
+# `test-seams` (E16-S9: the Swift tests' seams, sync plus larsal-sync's test
+# server); every other one must not link it. `net,sync` (the app's release core)
+# must not link larsal-server, the test server's. Fails too when
+# scripts/build-core.sh asks for anything but `net,sync` in its release line, names
+# `test-seams` outside its debug line or asks --all-features, or when
+# scripts/repro-build.sh (with its `rsync` taken out first) names `sync`,
+# `test-seams` or --all-features: E16-S9 turns sync on in the app build through
+# build-core.sh alone.
 #
-# Those two checks are a text match. It cannot see a feature assembled at run time
-# (`f=sy; f+=nc`), one set from an environment variable or a wrapper, one asked by
-# another script, or one from Cargo config. The real build is what proves the link.
+# The script checks are a text match. They cannot see a feature assembled at run
+# time (`f=sy; f+=nc`), one set from an environment variable or a wrapper, one
+# asked by another script, or one from Cargo config. The real build is what
+# proves the link.
 #
 #   scripts/check-sync-link.sh
 set -euo pipefail
@@ -43,12 +50,18 @@ links_sync() {
 }
 build_core=$(cat scripts/build-core.sh)
 case $build_core in
-  *sync* | *--all-features*) red "scripts/build-core.sh asks for sync: it stays off in the app build" ;;
+  *--all-features*) red "scripts/build-core.sh asks for --all-features" ;;
 esac
+grep -qx 'release_features=(--features net,sync)' scripts/build-core.sh ||
+  red "scripts/build-core.sh: the release core is not net,sync"
+grep -qx 'debug_features=(--features net,sync,test-seams)' scripts/build-core.sh ||
+  red "scripts/build-core.sh: the debug core is not net,sync,test-seams"
+[ "$(grep -c 'test-seams' scripts/build-core.sh)" -eq "$(grep -c '^debug_features=' scripts/build-core.sh)" ] ||
+  red "scripts/build-core.sh names test-seams outside its debug line"
 repro_build=$(cat scripts/repro-build.sh)
 repro_build=${repro_build//rsync/}
 case $repro_build in
-  *sync* | *--all-features*) red "scripts/repro-build.sh asks for sync: it stays off in the app build" ;;
+  *sync* | *test-seams* | *--all-features*) red "scripts/repro-build.sh asks for sync itself: build-core.sh --release does" ;;
 esac
 others=$(sed -n '/^\[features\]/,/^\[/s/^\([A-Za-z0-9_-][A-Za-z0-9_-]*\) *=.*/\1/p' \
   crates/larsal-ffi/Cargo.toml)
@@ -59,7 +72,7 @@ if links_sync; then
   fail=1
 fi
 for feature in $(printf '%s\n' net $others | sort -u); do
-  [ "$feature" != sync ] || continue
+  [ "$feature" != sync ] && [ "$feature" != test-seams ] || continue
   lane --features "$feature"
   if links_sync; then
     echo "larsal-ffi with feature '$feature' links larsal-sync"
@@ -68,7 +81,17 @@ for feature in $(printf '%s\n' net $others | sort -u); do
 done
 lane --features sync
 links_sync || red "larsal-ffi with sync shows no larsal-sync: this check reads nothing"
+lane --features net,sync
+case $names in
+  *$'\n'larsal-server$'\n'*) red "larsal-ffi with net,sync (the release core) links larsal-server" ;;
+esac
+lane --features test-seams
+links_sync || red "larsal-ffi with test-seams shows no larsal-sync"
+case $names in
+  *$'\n'larsal-server$'\n'*) ;;
+  *) red "larsal-ffi with test-seams shows no larsal-server: this check reads nothing" ;;
+esac
 [ "$fail" -eq 0 ] || red "larsal-ffi links larsal-sync without its sync feature"
-echo "larsal-ffi: no larsal-sync with default features or any feature but sync; present with sync; build-core.sh and repro-build.sh name no sync"
+echo "larsal-ffi: no larsal-sync with default features or any feature but sync and test-seams; present with sync; net,sync links no larsal-server; build-core.sh's release core is net,sync and only its debug line names test-seams; repro-build.sh names no sync"
 echo "text match only for the two scripts: it cannot see a feature assembled at run time, an environment variable or wrapper, another script, or Cargo config"
 echo "check-sync-link: PASS"

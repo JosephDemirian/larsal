@@ -13,8 +13,8 @@
 #
 #   scripts/build-core.sh             debug core, for check.sh
 #   scripts/build-core.sh --release   optimized core for a Release app (Rust rule 11)
-#   scripts/build-core.sh --no-net    with no network code at all (SN-05, F-093);
-#                                     combines with --release
+#   scripts/build-core.sh --no-net    with no network code at all (SN-05, F-093),
+#                                     so no sync either; combines with --release
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v cargo >/dev/null || . "$HOME/.cargo/env"
@@ -24,14 +24,24 @@ export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer
 # macOS version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-profile=debug cargo_flags=() features=(--features net)
+profile=debug cargo_flags=() net=1
 for arg in "$@"; do
   case "$arg" in
     --release) profile=release cargo_flags=(--release) ;;
-    --no-net) features=() ;;
+    --no-net) net=0 ;;
     *) echo "build-core: unknown argument $arg (only --release, --no-net)" >&2; exit 2 ;;
   esac
 done
+# `sync` (E16-S9, SYN-03): sync with the user's own server; nothing connects
+# before the user adds one (SYN-01.2). The debug core adds the test seams: the
+# Swift tests' demo server in process and their test-seam device key and part
+# store (larsal-ffi sync_seam.rs, LD-317 (2)), each only in a launch a test
+# started. A release core never has them (scripts/check-sync-link.sh).
+release_features=(--features net,sync)
+debug_features=(--features net,sync,test-seams)
+features=()
+if [ "$net" = 1 ] && [ "$profile" = release ]; then features=("${release_features[@]}"); fi
+if [ "$net" = 1 ] && [ "$profile" = debug ]; then features=("${debug_features[@]}"); fi
 out=${CARGO_TARGET_DIR:-target}/larsal-core
 lib=${CARGO_TARGET_DIR:-target}/$profile/liblarsal_ffi.a  # cargo's output folder (E14-S4)
 bindgen=${CARGO_TARGET_DIR:-target}/debug/uniffi-bindgen-swift

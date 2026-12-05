@@ -600,6 +600,11 @@ impl Session {
                 #[cfg(feature = "sync")]
                 {
                     sv.proven = larsal_sync::sync::hash(&file.bytes);
+                    // SYN-03.3 (E16-S9 round 4, Q1): the user's save and the
+                    // run's merge save both write here; a linked file's link
+                    // keeps these bytes' hash (the sync lock is a leaf, as in
+                    // `build`).
+                    self.sync_wrote(target, copy.root.uuid, sv.proven);
                 }
                 // APP-05.26: the guard's values move up with each save.
                 self.seen(copy, &file.bytes, Some(file.version));
@@ -1112,7 +1117,16 @@ impl Session {
             .map(larsal_format::keyfile::KeyFileKey::duplicate);
         drop(sv);
         // C1R4-01: and only under the part the device store holds for the file.
-        let no_part = to_go && !key.is_some_and(|key| self.sync_is_part(&path, &key));
+        let no_part = to_go
+            && !key
+                .as_ref()
+                .is_some_and(|key| self.sync_is_part(&path, key));
+        // C1R5-02 (F-585): a key file with the file's part pointer whose part
+        // the device store does not give is that store's failure, not the file's.
+        let unread = no_part
+            && key.is_some()
+            && self.sync_has_part(&path)
+            && self.sync_part(&path).is_none();
         use larsal_format::integrity::{exact_frame, has_public_data};
         use larsal_sync::sync::{Message, Unproven};
         Some(match proven {
@@ -1120,6 +1134,7 @@ impl Session {
             Some(bytes) if !exact_frame(&bytes, &Limits::DEFAULT) => {
                 Err(Unproven(Message::SaveFirst))
             }
+            Some(_) if unread => Err(Unproven(Message::PartUnread)),
             Some(_) if no_part => Err(Unproven(Message::LocalFile)),
             Some(bytes) if to_go && has_public_data(&bytes, &Limits::DEFAULT) => {
                 Err(Unproven(Message::SaveFirst))

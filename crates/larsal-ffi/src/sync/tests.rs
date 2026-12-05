@@ -24,6 +24,11 @@ const DEMO: &str = concat!(
     "/../../testdata/option-a-personal.larsalvault"
 );
 const PASSWORD: &str = "demo-pass-7";
+/// Another demo vault (password demo-pass-8): another vault's file (C1-15).
+const WORK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/option-a-work.larsalvault"
+);
 /// The demo account password of every test account (SYN-06.2).
 const ACCOUNT_PASSWORD: &str = "demo-account-pw";
 /// The key-file part of a vault a test links by hand to a scripted server.
@@ -1142,6 +1147,7 @@ fn f284_one_server_vault_links_to_one_file() {
     let file = again.display().to_string();
     b.s.sync_with(|i| {
         i.state.links.push(Link {
+            bookmark: Vec::new(),
             file: file.clone(),
             ..download.clone()
         });
@@ -1301,6 +1307,7 @@ fn f287_write_back_keeps_identity_and_monotonic_guards() {
         a.s.with_vault(a.v, |v| Ok((v.root.uuid, measures(v))))
             .unwrap();
     let current = Link {
+        bookmark: Vec::new(),
         server: "https://127.0.0.1:8443".into(),
         vault_id: larsal_sync::state::VaultId::from_bytes([3; 16]),
         file: a.dir.join("Personal.larsalvault").display().to_string(),
@@ -1308,6 +1315,7 @@ fn f287_write_back_keeps_identity_and_monotonic_guards() {
         highest: 9,
         server_sha: [9; 32],
         local_sha: [8; 32],
+        saved_sha: None,
         seen,
     };
     a.s.sync_with(|i| {
@@ -1466,6 +1474,7 @@ fn c1_scripted_mac(tag: &str, body: Vec<u8>) -> (Mac, Scripted) {
         });
         i.servers.insert(server.address(), Arc::new(Mutex::new(c)));
         i.state.links.push(Link {
+            bookmark: Vec::new(),
             server: server.address(),
             vault_id: larsal_sync::state::VaultId::from_bytes([3; 16]),
             file: a.dir.join("Personal.larsalvault").display().to_string(),
@@ -1473,6 +1482,7 @@ fn c1_scripted_mac(tag: &str, body: Vec<u8>) -> (Mac, Scripted) {
             highest: 5,
             server_sha: [5; 32],
             local_sha: [0; 32],
+            saved_sha: None,
             seen,
         });
         i.vaults.get_mut(&a.v).unwrap().report = Some(Report {
@@ -1604,6 +1614,7 @@ fn link_to(a: &Mac, address: &str, local_sha: [u8; 32]) -> Link {
         a.s.with_vault(a.v, |v| Ok((v.root.uuid, measures(v))))
             .unwrap();
     let link = Link {
+        bookmark: Vec::new(),
         server: address.to_owned(),
         vault_id: larsal_sync::state::VaultId::from_bytes([3; 16]),
         file: a.dir.join("Personal.larsalvault").display().to_string(),
@@ -1611,6 +1622,7 @@ fn link_to(a: &Mac, address: &str, local_sha: [u8; 32]) -> Link {
         highest: 5,
         server_sha: [5; 32],
         local_sha,
+        saved_sha: None,
         seen,
     };
     a.s.sync_with(|i| {
@@ -3951,6 +3963,23 @@ fn syn03_8_the_password_given_lives_for_one_run() {
     assert!(!given(&l));
 }
 
+/// E16-S9 round 3 (R5, C2R2-F6), SYN-03.8: Stop syncing between the sheet's
+/// Open and the tick: the run finds no link and returns early, and the
+/// password given is wiped there too, not kept until the lock.
+#[test]
+fn syn03_8_c2r2_f6_the_password_given_is_wiped_when_the_run_finds_no_link() {
+    let l = Linked::new("given-stop");
+    l.a.s
+        .sync_open_copy(l.a.v, "demo-given-stop".into())
+        .unwrap();
+    let given = |l: &Linked| l.a.s.with_edit_state(l.a.v, |s| s.sync_given.is_some());
+    assert!(given(&l));
+    l.a.s.sync_stop(l.a.v).unwrap();
+    assert!(given(&l), "Stop syncing alone leaves it to the run");
+    assert!(l.a.tick(0).is_empty(), "no link: no state");
+    assert!(!given(&l), "the run that found no link wiped it");
+}
+
 /// SYN-03.12, APP-05.17: the copy sheet of a linked vault's folder asks for the
 /// password alone, and the copy opens with it and the kept part.
 #[test]
@@ -4809,6 +4838,14 @@ fn syn03_12_t23_the_part_stays_and_saves_as_a_key_file() {
         Outcome::Refused { id, .. } if id == "M07-26"
     ));
     assert_eq!(std::fs::read(&saved).unwrap(), before);
+    // M07-26 for a file that could be written too: nothing goes over it.
+    let other = a.dir.join("other.larsalkey");
+    std::fs::write(&other, b"another vault's key").unwrap();
+    assert!(matches!(
+        a.s.sync_save_part(a.v, other.display().to_string()).unwrap(),
+        Outcome::Refused { id, .. } if id == "M07-26"
+    ));
+    assert_eq!(std::fs::read(&other).unwrap(), b"another vault's key");
 
     a.s.lock(a.v).unwrap();
     a.s.sync_with(|i| i.device_store.clear());
@@ -5037,6 +5074,7 @@ fn ld427_a_merge_of_a_server_copy_with_field_12_writes_none() {
             .unwrap();
     a.s.sync_with(|i| {
         i.state.links.push(Link {
+            bookmark: Vec::new(),
             server: "https://127.0.0.1:1".to_owned(),
             vault_id: VaultId::from_bytes([3; 16]),
             file: a.dir.join("Personal.larsalvault").display().to_string(),
@@ -5044,6 +5082,7 @@ fn ld427_a_merge_of_a_server_copy_with_field_12_writes_none() {
             highest: 1,
             server_sha: [0; 32],
             local_sha: [0; 32],
+            saved_sha: None,
             seen,
         });
     });
@@ -7334,8 +7373,9 @@ fn syn03_12_c1r4_01_a_2099_file_under_another_key_file_fails_closed() {
 
 /// SYN-03.5 step 2, F-321 (C1R4-01, the belt): an unlock holds the part, then the
 /// device store holds another key file under the link's label, or none. A saved edit
-/// never goes up: `MSG-SYNC-LOCAL-FILE`, no PUT, the server's bytes as they were.
-/// With the part back in the store the edit goes up.
+/// never goes up: `MSG-SYNC-LOCAL-FILE`, or with no part `MSG-SYNC-PART-UNREAD`
+/// (C1R5-02), no PUT, the server's bytes as they were. With the part back in the
+/// store the edit goes up.
 #[test]
 fn syn03_5_c1r4_01_an_unlock_key_not_the_stores_part_never_goes_up() {
     let l = Linked::new("c1r4-01-belt");
@@ -7350,7 +7390,7 @@ fn syn03_5_c1r4_01_an_unlock_key_not_the_stores_part_never_goes_up() {
     });
     l.refuses_at_a_run();
     a.s.sync_with(|i| i.device_store.clear());
-    l.refuses_at_a_run();
+    l.refused_with("MSG-SYNC-PART-UNREAD");
     a.s.sync_with(|i| i.device_store.insert(label, SecretBytes::new(part)));
     l.uploads_at_a_run(2);
 }
@@ -7815,4 +7855,1176 @@ fn syn03_2_c1r4_05_a_new_download_keeps_another_server_vaults_link() {
             .any(|f| f.ends_with("Personal again.larsalvault"))
     );
     assert!(!files.iter().any(|f| f.ends_with("/Personal.larsalvault")));
+}
+
+// E16-S9: E16-S7b's carried rows, the bookmarks of LD-355 and Stop syncing.
+
+/// SYN-03.12 (C1R5-01, F-590; Checker 1's c1r5_p3): the cost question asked
+/// while the device store gave no part, and the answer comes after the store
+/// reads again, with A's linked file swapped for one keyed by the password and
+/// a key file Y that is not the part. The answer takes Y only if it is the
+/// part: `MSG-SYNC-PART-OTHER`, nothing opens, the store keeps the part, no PUT.
+#[test]
+fn syn03_12_c1r5_01_the_answer_checks_the_key_file_when_the_store_reads_again() {
+    let l = Linked::new("c1r5-01");
+    let a = &l.a;
+    let part = a.part();
+    let root = a.s.with_vault(a.v, |v| Ok(v.root.uuid)).unwrap();
+    let label = a.s.sync_with(|i| i.state.parts[0].label.clone());
+    let asks = |v: &mut Vault| {
+        v.encryption.kdf = larsal_model::Kdf::Argon2 {
+            kind: larsal_model::Argon2Kind::Id,
+            iterations: 1,
+            memory_kib: 8 * 129,
+            lanes: 129,
+        };
+    };
+    let synced = a.resaved(PASSWORD, asks);
+    let y = [0x45u8; 32];
+    let ypath = a.dir.join("y.larsalkey");
+    std::fs::write(&ypath, y).unwrap();
+    let swapped = resaved_with(PASSWORD, Some(&y), |v| {
+        asks(v);
+        v.root.uuid = root;
+    });
+    a.s.lock(a.v).unwrap();
+    std::fs::write(l.path(), &synced).unwrap();
+    a.s.sync_with(|i| {
+        i.state.links[0].local_sha = larsal_sync::sync::hash(&synced);
+        i.save();
+        i.device_store.clear();
+    });
+    let asked =
+        a.s.unlock(
+            a.v,
+            Some(PASSWORD.into()),
+            Some(ypath.display().to_string()),
+        )
+        .unwrap();
+    assert!(
+        matches!(asked, crate::session::UnlockResult::Ask { .. }),
+        "{asked:?}"
+    );
+    std::fs::write(l.path(), &swapped).unwrap();
+    a.s.sync_with(|i| {
+        i.device_store
+            .insert(label.clone(), SecretBytes::new(part.clone()));
+    });
+    let puts = l.proxy.count("PUT");
+    let got = a.s.approve_unlock(a.v).unwrap();
+    assert_eq!(unlock_id(got), "MSG-SYNC-PART-OTHER");
+    let kept =
+        a.s.sync_with(|i| i.device_store.get(&label).map(|p| p.expose().to_vec()));
+    assert_eq!(kept.as_deref(), Some(&part[..]), "Y never became the part");
+    assert_eq!(l.proxy.count("PUT"), puts, "no PUT");
+    // The part itself as the answer's key file still opens the file it keys.
+    std::fs::write(l.path(), &synced).unwrap();
+    let saved = a.dir.join("part.larsalkey");
+    std::fs::write(&saved, &part).unwrap();
+    let asked =
+        a.s.unlock(
+            a.v,
+            Some(PASSWORD.into()),
+            Some(saved.display().to_string()),
+        )
+        .unwrap();
+    assert!(matches!(asked, crate::session::UnlockResult::Ask { .. }));
+    assert_eq!(
+        a.s.approve_unlock(a.v).unwrap(),
+        crate::session::UnlockResult::Unlocked
+    );
+}
+
+/// SYN-03.5 step 2 (C1R5-02, C2R5-1, F-585; Checker 2's c2r5_probe19): the unlock
+/// holds the part, then the device store gives none. A run refused only for that
+/// says so, `MSG-SYNC-PART-UNREAD`, never `MSG-SYNC-LOCAL-FILE`; no PUT. Another
+/// key file under the link's label is still the file's refusal (`LOCAL-FILE`).
+#[test]
+fn syn03_5_c1r5_02_a_run_refused_for_an_unread_store_says_part_unread() {
+    let l = Linked::new("c1r5-02");
+    let a = &l.a;
+    let label = a.s.sync_with(|i| i.state.parts[0].label.clone());
+    let part = a.part();
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Renamed while the store is unread");
+    a.s.sync_with(|i| i.device_store.clear());
+    l.refused_with("MSG-SYNC-PART-UNREAD");
+    let st = a.s.sync_state(a.v).unwrap();
+    assert_eq!(st.messages[0].text, PART_UNREAD.1);
+    a.s.sync_with(|i| {
+        i.device_store
+            .insert(label.clone(), SecretBytes::new(vec![0x44; 32]));
+    });
+    l.refuses_at_a_run();
+    a.s.sync_with(|i| i.device_store.insert(label, SecretBytes::new(part)));
+    l.uploads_at_a_run(2);
+}
+
+/// SYN-03.12 (C2R5-4, F-592): `MSG-SYNC-PART-UNREAD`'s way back keeps a copy of
+/// the vault file as it is now before the file as it was last synced goes back;
+/// the run's report and the sheets give the same words.
+#[test]
+fn syn03_12_c2r5_4_part_unread_keeps_the_current_file_first() {
+    let text = PART_UNREAD.1;
+    let keep = text
+        .find("keep a copy of the vault file as it is now")
+        .unwrap();
+    let back = text
+        .find("put back the vault file as it was last synced")
+        .unwrap();
+    assert!(keep < back, "{text}");
+    assert_eq!(PART_UNREAD.0, "MSG-SYNC-PART-UNREAD");
+    let m = larsal_sync::sync::Message::PartUnread;
+    assert_eq!(
+        (m.id(), m.text("Personal", "https://x")),
+        (PART_UNREAD.0, text.to_owned())
+    );
+}
+
+/// SYN-03.12 (C2R5-2, F-591; Checker 2's c2r5_probe21, kills U6): two vaults
+/// linked on A; with the device store's part of vault 1 gone, vault 2's
+/// last-synced bytes put at vault 1's path and unlocked with the password and
+/// vault 2's part. Those bytes were last synced by vault 2's link, not by a link
+/// of this file: the unlock fails closed, vault 1's label keeps no part, no PUT.
+#[test]
+fn syn03_12_c2r5_2_another_links_last_synced_bytes_at_a_linked_path_fail_closed() {
+    use crate::wizard::{CipherChoice, EncryptionChoice, KdfChoice, Wizard};
+    let (_app, proxy, address, a) = unlinked("c2r5-2");
+    put(&a, &address);
+    a.tick(0);
+    let small = || EncryptionChoice {
+        cipher: CipherChoice::Aes256,
+        kdf: KdfChoice::Argon2id,
+        memory_mib: 1,
+        lanes: 1,
+        unlock_ms: 100,
+    };
+    let path2 = a.dir.join("Second.larsalvault");
+    let w = Wizard::new(Arc::clone(&a.s));
+    assert!(w.measure(small()).unwrap());
+    w.set_password(PASSWORD.into()).unwrap();
+    w.set_repeat(PASSWORD.into()).unwrap();
+    let out = w
+        .create(
+            "Second".into(),
+            String::new(),
+            path2.display().to_string(),
+            small(),
+            false,
+            vec![Answer::SafeMinimum, Answer::WeakPassword],
+        )
+        .unwrap();
+    let Outcome::Created { vault: two } = out else {
+        panic!("{out:?}")
+    };
+    let st = a.s.sync_put_vault(two, address.clone()).unwrap();
+    assert_eq!(st.status, SyncStatus::Synced);
+    a.tick(0);
+    let saver = a.s.with_edit_state(two, |e| e.saver.clone()).unwrap();
+    let p2 = saver
+        .lock()
+        .unwrap()
+        .key_file
+        .as_ref()
+        .unwrap()
+        .key()
+        .expose()
+        .to_vec();
+    let saved2 = a.dir.join("saved2.larsalkey");
+    std::fs::write(&saved2, &p2).unwrap();
+    let path1 = a.dir.join("Personal.larsalvault");
+    let label1 = a.s.sync_with(|i| {
+        let file = path1.to_string_lossy();
+        i.state
+            .parts
+            .iter()
+            .find(|p| p.file == file)
+            .unwrap()
+            .label
+            .clone()
+    });
+    let synced2 = a.s.sync_with(|i| {
+        let file = path2.to_string_lossy();
+        i.state
+            .links
+            .iter()
+            .find(|l| l.file == file)
+            .unwrap()
+            .local_sha
+    });
+    let bytes2 = std::fs::read(&path2).unwrap();
+    assert_eq!(
+        larsal_sync::sync::hash(&bytes2),
+        synced2,
+        "vault 2's last-synced bytes"
+    );
+    a.s.lock(a.v).unwrap();
+    std::fs::write(&path1, &bytes2).unwrap();
+    a.s.sync_with(|i| i.device_store.remove(&label1));
+    let puts = proxy.count("PUT");
+    let got =
+        a.s.unlock(
+            a.v,
+            Some(PASSWORD.into()),
+            Some(saved2.display().to_string()),
+        )
+        .unwrap();
+    assert_eq!(unlock_id(got), "MSG-SYNC-PART-UNREAD");
+    let under1 =
+        a.s.sync_with(|i| i.device_store.get(&label1).map(|p| p.expose().to_vec()));
+    assert_eq!(under1, None, "vault 2's part kept as vault 1's");
+    assert_eq!(proxy.count("PUT"), puts, "no PUT");
+}
+
+/// SYN-03.12, APP-06.14 (C1R5-03, F-591, kills N6 and E2): the cost question
+/// answered with a key file on a vault that is not linked opens it. Only a
+/// linked file's answer runs the last-synced check (`open_last_synced`).
+#[test]
+fn syn03_12_c1r5_03_the_cost_question_with_a_key_file_on_an_unlinked_vault_unlocks() {
+    let mut a = Mac::new("c1r5-03", false);
+    let key = [0x46u8; 32];
+    let kpath = a.dir.join("k.larsalkey");
+    std::fs::write(&kpath, key).unwrap();
+    let asks = resaved_with(PASSWORD, Some(&key), |v| {
+        v.encryption.kdf = larsal_model::Kdf::Argon2 {
+            kind: larsal_model::Argon2Kind::Id,
+            iterations: 1,
+            memory_kib: 8 * 129,
+            lanes: 129,
+        };
+    });
+    let path = a.dir.join("Unlinked.larsalvault");
+    std::fs::write(&path, &asks).unwrap();
+    a.v = a.s.open(path.display().to_string()).unwrap();
+    let asked =
+        a.s.unlock(
+            a.v,
+            Some(PASSWORD.into()),
+            Some(kpath.display().to_string()),
+        )
+        .unwrap();
+    assert!(
+        matches!(asked, crate::session::UnlockResult::Ask { .. }),
+        "{asked:?}"
+    );
+    assert_eq!(
+        a.s.approve_unlock(a.v).unwrap(),
+        crate::session::UnlockResult::Unlocked
+    );
+    assert!(a.s.sync_with(|i| i.state.links.is_empty() && i.device_store.is_empty()));
+}
+
+/// SYN-03.15, SYN-03 T25: Stop syncing removes this Mac's link and nothing else:
+/// lock and unlock, and the vault opens with its password and the part from the
+/// device store; the part's pointer stays; the server's copy is unchanged; the
+/// status line goes; a second Stop syncing is refused.
+#[test]
+fn syn03_15_t25_stop_syncing_removes_only_the_link() {
+    let l = Linked::new("t25");
+    let a = &l.a;
+    let before = l.stored();
+    let parts = a.s.sync_with(|i| i.state.parts.clone());
+    a.s.sync_stop(a.v).unwrap();
+    assert!(a.s.sync_with(|i| i.state.links.is_empty()));
+    assert_eq!(a.s.sync_with(|i| i.state.parts.clone()), parts);
+    assert_eq!(a.s.sync_state(a.v), None, "no status line");
+    let saved = settings_state(a);
+    assert!(
+        saved.links.is_empty() && saved.parts == parts,
+        "kept in the file"
+    );
+    assert!(matches!(a.s.sync_stop(a.v), Err(LarsalError::Refused(_))));
+    a.s.lock(a.v).unwrap();
+    a.unlock();
+    assert!(!a.s.sync_linked(a.v));
+    let puts = l.proxy.count("PUT");
+    a.s.sync_now(a.v).unwrap();
+    a.tick(60_000);
+    assert_eq!(l.proxy.count("PUT"), puts);
+    assert_eq!(stored_at(&l), before, "the server copy stays");
+}
+
+/// The state as its file holds it.
+fn settings_state(a: &Mac) -> State {
+    let file = a.s.sync_state_file().unwrap();
+    State::load(&file).unwrap()
+}
+
+/// The server's bytes for the vault Linked put, read with A's client.
+fn stored_at(l: &Linked) -> (u64, Vec<u8>) {
+    let client = l.a.s.sync_with(|i| i.servers[&l.address].clone());
+    let id = l.proxy.requests().iter().find_map(|r| {
+        r.path
+            .strip_prefix("/v1/vaults/")
+            .and_then(|id| VaultId::parse(id.split('?').next()?))
+    });
+    let reply = client.lock().unwrap().get(&id.unwrap(), 0).unwrap();
+    (reply.version.unwrap(), reply.body)
+}
+
+/// SYN-03.3, LD-355 (unavailable, no plain-path fallback): with bookmarks asked
+/// for, a link whose bookmark macOS did not resolve in this launch does not run:
+/// Error with `MSG-SYNC-FILE-UNAVAILABLE`, no request at all, the link and the
+/// server's copy as they were. Once the app gives its bookmark the link runs.
+#[test]
+fn syn03_3_ld355_a_link_whose_bookmark_did_not_resolve_never_runs() {
+    let l = Linked::new("ld355-unavailable");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    a.s.sync_require_bookmarks();
+    // The put's own file was the user's choice in this launch: it runs.
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved before");
+    l.uploads_at_a_run(2);
+    a.s.sync_bookmark_unavailable(file.clone());
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved while the file is unavailable");
+    let requests = l.proxy.requests().len();
+    let link = a.s.sync_with(|i| i.state.links.clone());
+    a.s.sync_now(a.v).unwrap();
+    for ms in [0, 2_000, 60_000] {
+        let states = a.tick(ms);
+        assert_eq!(states[0].status, SyncStatus::Error, "{states:?}");
+        assert_eq!(ids(&states[0]), ["MSG-SYNC-FILE-UNAVAILABLE"]);
+        assert!(
+            states[0].messages[0]
+                .text
+                .contains("\"Personal.larsalvault\""),
+            "{states:?}"
+        );
+    }
+    assert_eq!(l.proxy.requests().len(), requests, "no request");
+    assert_eq!(a.s.sync_with(|i| i.state.links.clone()), link);
+    a.s.sync_keep_bookmark(file.clone(), file, b"bookmark".to_vec())
+        .unwrap();
+    l.uploads_at_a_run(3);
+}
+
+/// SYN-03.3, LD-355 (restart): a new launch on the same settings folder asks
+/// for bookmarks and has resolved none: the link waits for its bookmark and
+/// sends nothing; the bookmark kept before the restart is in the state.
+#[test]
+fn syn03_3_ld355_after_a_restart_nothing_runs_before_the_bookmark_resolves() {
+    let l = Linked::new("ld355-restart");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    a.s.sync_keep_bookmark(file.clone(), file.clone(), b"kept".to_vec())
+        .unwrap();
+    let b = restart(a, Some(&l.address));
+    b.s.sync_require_bookmarks();
+    assert_eq!(
+        b.s.sync_bookmarks(),
+        [SyncBookmark {
+            file: file.clone(),
+            bookmark: b"kept".to_vec()
+        }]
+    );
+    b.unlock();
+    let requests = l.proxy.requests().len();
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-FILE-UNAVAILABLE"]);
+    assert_eq!(l.proxy.requests().len(), requests, "no request");
+}
+
+/// SYN-03.3, LD-355 (stale refresh, move): the file moved and its stale bookmark
+/// resolved to the new place; the app keeps the fresh bookmark there. The link
+/// and the part's pointer follow the file, the state file holds the fresh
+/// bookmark, and the link runs from the new place. A bookmark that is empty or
+/// too long, an unknown file and a place another link names are refused.
+#[test]
+fn syn03_3_ld355_a_moved_files_fresh_bookmark_moves_the_link() {
+    let l = Linked::new("ld355-moved");
+    let a = &l.a;
+    let old = l.path().display().to_string();
+    let new = a.dir.join("Moved.larsalvault").display().to_string();
+    a.s.sync_require_bookmarks();
+    a.s.sync_keep_bookmark(old.clone(), old.clone(), b"old".to_vec())
+        .unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    for bad in [Vec::new(), vec![1; larsal_sync::state::MAX_BOOKMARK + 1]] {
+        assert!(
+            a.s.sync_keep_bookmark(old.clone(), new.clone(), bad)
+                .is_err()
+        );
+    }
+    assert!(
+        a.s.sync_keep_bookmark("/nowhere".into(), new.clone(), b"x".to_vec())
+            .is_err()
+    );
+    a.s.sync_keep_bookmark(old.clone(), new.clone(), b"fresh".to_vec())
+        .unwrap();
+    let saved = settings_state(a);
+    assert_eq!(saved.links[0].file, new);
+    assert_eq!(saved.links[0].bookmark, b"fresh");
+    assert!(saved.parts.iter().all(|p| p.file != old) && saved.parts.iter().any(|p| p.file == new));
+    assert_eq!(a.s.sync_bookmarks()[0].file, new);
+    // The vault opened from its new place unlocks with the part the pointer
+    // now names, and its saved edit goes up from there.
+    a.s.lock(a.v).unwrap();
+    let b = Mac {
+        dir: TempDir::new("ld355-moved-spare"),
+        s: a.s.clone(),
+        v: a.s.open(new.clone()).unwrap(),
+        clock: a.clock.clone(),
+    };
+    b.unlock();
+    let puts = l.proxy.count("PUT");
+    let first = b.titles()[0].clone();
+    b.rename(&first, "Saved at the new place");
+    b.s.sync_now(b.v).unwrap();
+    b.tick(0);
+    assert_eq!(b.status(), Some(SyncStatus::Synced));
+    assert_eq!(l.proxy.count("PUT"), puts + 1);
+}
+
+/// SYN-03.6, SYN-03.13, SYN-03 T27 (E16-S9's demo server, LD-317 (4)): Larsal's
+/// own server in process, its uploads refused 3 times by its test seam. The run
+/// makes exactly 3 PUTs, all 412 in the server's own log, and ends in Error
+/// with `MSG-SYNC-BUSY` (no fourth try); the next trigger uploads the edit.
+#[test]
+fn syn03_6_e16s9_three_412s_from_the_demo_server_end_in_busy() {
+    let data = TempDir::new("e16s9-busy-server");
+    let demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let pin = client::read_printed(demo.fingerprint()).unwrap();
+    let a = first(&address, pin, "e16s9-busy");
+    put(&a, &address);
+    a.tick(0);
+    let log = || demo.seams().unwrap().requests().0;
+    demo.seams().unwrap().refuse_uploads(3);
+    let title = a.titles()[0].clone();
+    a.rename(&title, "Changed while the server is busy");
+    let before = log().len();
+    a.s.sync_now(a.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(states[0].status, SyncStatus::Error, "{states:?}");
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-BUSY"]);
+    let run: Vec<String> = log()[before..].to_vec();
+    let puts: Vec<&String> = run.iter().filter(|l| l.starts_with("PUT ")).collect();
+    assert_eq!(puts.len(), 3, "{run:?}");
+    assert!(
+        puts.iter().all(|l| l.starts_with("PUT vault_put 412 ")),
+        "{run:?}"
+    );
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced));
+    assert!(
+        log().last().unwrap().starts_with("PUT vault_put 200 "),
+        "{:?}",
+        log()
+    );
+}
+
+/// E16-S9 round 2 (C1-03): each run's report gets the next number of one
+/// counter of the session, which only moves up: a relock and unlock keeps the
+/// report's number, and the next run gets a higher one, never a number an
+/// earlier run had.
+#[test]
+fn c1_03_each_run_gets_the_next_number_of_one_session_counter() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "c103");
+    put(&a, &address);
+    let put_run = a.s.sync_state(a.v).unwrap().run;
+    assert!(put_run > 0, "the put's report has a number");
+    a.s.sync_now(a.v).unwrap();
+    let ran = a.tick(0)[0].run;
+    assert!(ran > put_run, "the next run gets a higher number");
+    a.s.lock(a.v).unwrap();
+    a.unlock();
+    assert_eq!(
+        a.s.sync_state(a.v).unwrap().run,
+        ran,
+        "the report keeps its number over the relock"
+    );
+    a.s.sync_now(a.v).unwrap();
+    let again = a.tick(0)[0].run;
+    assert!(again > ran, "a run after the unlock never reuses a number");
+}
+
+/// E16-S9 round 2 (C1-04), SYN-03.10 T19: Signed out from the server's own
+/// 401s. While the demo server refuses sessions, a run's vault request
+/// answers 401 and the client signs in once more, which answers 401: the log
+/// after the mark holds those two lines only, and the status is Signed out
+/// with `MSG-SYNC-SIGNED-OUT`. Served again, Sign In's run signs in (the
+/// challenge, the sign-in), makes its vault request and syncs.
+#[test]
+fn c1_04_signed_out_from_the_servers_own_401s() {
+    let data = TempDir::new("e16s9-signed-out");
+    let demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let pin = client::read_printed(demo.fingerprint()).unwrap();
+    let a = first(&address, pin, "c104");
+    put(&a, &address);
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced));
+    let log = || demo.seams().unwrap().requests().0;
+    demo.seams().unwrap().refuse_sessions(true);
+    let mark = log().len();
+    a.s.sync_now(a.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(states[0].status, SyncStatus::SignedOut, "{states:?}");
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-SIGNED-OUT"]);
+    let run: Vec<String> = log()[mark..].to_vec();
+    assert_eq!(run.len(), 2, "{run:?}");
+    assert!(run[0].starts_with("GET vault_get 401 "), "{run:?}");
+    assert!(run[1].starts_with("POST challenge 401 "), "{run:?}");
+    demo.seams().unwrap().refuse_sessions(false);
+    let mark = log().len();
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced));
+    let run: Vec<String> = log()[mark..].to_vec();
+    assert_eq!(run.len(), 3, "{run:?}");
+    assert!(run[0].starts_with("POST challenge 200 "), "{run:?}");
+    assert!(run[1].starts_with("POST signin 200 "), "{run:?}");
+    assert!(run[2].starts_with("GET vault_get "), "{run:?}");
+}
+
+/// E16-S9 round 2 (C1-06), SYN-03.2, SYN-03.5 step 2: read access taken away
+/// from a linked file (mode 000). Sync now and the next tick each find the
+/// read refused: Error with `MSG-SYNC-LOCAL-FILE`, no PUT, the server's bytes
+/// and the link with its bookmark as they were. With the mode restored, the
+/// next run uploads the saved change.
+#[test]
+fn c1_06_a_file_without_read_access_keeps_its_link_and_sends_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = Linked::new("c106-mode");
+    let first = l.a.titles()[0].clone();
+    l.a.rename(&first, "Saved before the mode changed");
+    let mode = |m| std::fs::set_permissions(l.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.refuses_at_a_run()));
+    mode(0o600);
+    refused.unwrap();
+    l.uploads_at_a_run(2);
+}
+
+/// E16-S9 round 2 (C1-08), SYN-03.3, LD-355 (move): a fresh bookmark that
+/// would move a link onto the file another link names is refused. Both links
+/// and both part pointers stay as they were, in memory and in the state file:
+/// the other file's pointer is not dropped. The other file holds this vault's
+/// own bytes, so only the link check refuses the move.
+#[test]
+fn c1_08_a_link_moved_onto_another_links_file_is_refused_and_its_part_stays() {
+    let l = Linked::new("c108-onto");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let other = a.dir.join("Other.larsalvault");
+    std::fs::copy(&file, &other).unwrap();
+    let other = other.display().to_string();
+    a.s.sync_with(|i| {
+        let mut link = i.state.links[0].clone();
+        link.file.clone_from(&other);
+        link.vault_id = larsal_sync::state::VaultId::from_bytes([9; 16]);
+        i.state.links.push(link);
+        let mut part = i
+            .state
+            .parts
+            .iter()
+            .find(|p| p.file == file)
+            .unwrap()
+            .clone();
+        part.file.clone_from(&other);
+        part.label = "c108-other-part".into();
+        i.state.parts.push(part);
+        i.save();
+    });
+    let before = a.s.sync_with(|i| i.state.clone());
+    assert_eq!(settings_state(a), before);
+    let refused =
+        a.s.sync_keep_bookmark(file.clone(), other.clone(), b"onto".to_vec())
+            .unwrap_err();
+    assert!(
+        matches!(&refused, LarsalError::Refused(text) if text == "Another linked vault is at that place."),
+        "{refused:?}"
+    );
+    assert_eq!(a.s.sync_with(|i| i.state.clone()), before);
+    assert_eq!(settings_state(a), before);
+    assert!(a.s.sync_with(|i| {
+        i.state
+            .parts
+            .iter()
+            .any(|p| p.file == other && p.label == "c108-other-part")
+    }));
+}
+
+/// E16-S9 round 2 (C1-15) as round 3 amends it (R2, C1R2-F1), SYN-03.3,
+/// LD-355: the way back from File unavailable is the user's choice of the file
+/// again. While the vault is unlocked, a file at another place must hold the
+/// bytes this unlock last opened or wrote, the bytes the link last synced or
+/// the bytes Larsal last saved: another vault's file, an older copy of the same
+/// vault, a changed copy and a file that does not read are refused with the
+/// words, the state as it was; the synced copy and a copy of the saved bytes
+/// each take the link and the part pointer. The status's words say the way
+/// back.
+#[test]
+fn c1_15_syn03_3_c1r2_f1_unlocked_a_chosen_file_holds_what_larsal_opened_saved_or_synced() {
+    let l = Linked::new("c115-unlocked");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let synced = a.dir.join("Synced.larsalvault");
+    std::fs::copy(&file, &synced).unwrap();
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved after the sync");
+    let saved = a.dir.join("Saved.larsalvault");
+    std::fs::copy(&file, &saved).unwrap();
+    let work = a.dir.join("Work.larsalvault");
+    std::fs::copy(WORK, &work).unwrap();
+    let older = a.dir.join("Older.larsalvault");
+    std::fs::copy(DEMO, &older).unwrap();
+    let changed = a.dir.join("Changed.larsalvault");
+    std::fs::write(&changed, flipped(&std::fs::read(&saved).unwrap(), 200)).unwrap();
+    a.s.sync_require_bookmarks();
+    a.s.sync_bookmark_unavailable(file.clone());
+    a.s.sync_now(a.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-FILE-UNAVAILABLE"]);
+    assert!(
+        states[0].messages[0]
+            .text
+            .ends_with("Nothing was uploaded. Choose the file again to sync it."),
+        "{states:?}"
+    );
+    let before = a.s.sync_with(|i| i.state.clone());
+    let not_this = "That file is not this vault as Larsal last opened, saved or synced it. \
+                    Choose the vault's own file.";
+    for (place, words) in [
+        (&work, not_this),
+        (&older, not_this),
+        (&changed, not_this),
+        (
+            &a.dir.join("None.larsalvault"),
+            "Larsal cannot read that file.",
+        ),
+    ] {
+        let place = place.display().to_string();
+        let refused =
+            a.s.sync_keep_bookmark(file.clone(), place.clone(), b"chosen".to_vec())
+                .unwrap_err();
+        assert!(
+            matches!(&refused, LarsalError::Refused(text) if text == words),
+            "{place}: {refused:?}"
+        );
+        assert_eq!(a.s.sync_with(|i| i.state.clone()), before);
+        assert_eq!(settings_state(a), before);
+    }
+    let synced = synced.display().to_string();
+    a.s.sync_keep_bookmark(file.clone(), synced.clone(), b"synced".to_vec())
+        .unwrap();
+    assert_eq!(settings_state(a).links[0].file, synced);
+    let saved = saved.display().to_string();
+    a.s.sync_keep_bookmark(synced.clone(), saved.clone(), b"chosen".to_vec())
+        .unwrap();
+    let state = settings_state(a);
+    assert_eq!(state.links[0].file, saved);
+    assert_eq!(state.links[0].bookmark, b"chosen");
+    assert!(
+        state.parts.iter().any(|p| p.file == saved)
+            && state
+                .parts
+                .iter()
+                .all(|p| p.file != file && p.file != synced)
+    );
+}
+
+/// E16-S9 round 2 (C1-15) as round 3 amends it (R2, C1R2-F1), SYN-03.3,
+/// LD-355: while the vault is locked, a chosen file at another place must hold
+/// the bytes the link last synced or the bytes Larsal last saved to it. After
+/// a save that was not synced, the saved file's copy is kept, and so is the
+/// older synced copy; another vault's file and a changed copy are refused, the
+/// state as it was. The same place needs no compare (R3: the run's own checks
+/// read the file, SYN-03.14).
+#[test]
+fn c1_15_syn03_3_c1r2_f1_locked_the_saved_file_and_the_synced_copy_are_kept() {
+    let l = Linked::new("c115-locked");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let synced = a.dir.join("Synced.larsalvault");
+    std::fs::copy(&file, &synced).unwrap();
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved after the sync");
+    let saved = a.dir.join("Saved.larsalvault");
+    std::fs::copy(&file, &saved).unwrap();
+    let work = a.dir.join("Work.larsalvault");
+    std::fs::copy(WORK, &work).unwrap();
+    let changed = a.dir.join("Changed.larsalvault");
+    std::fs::write(&changed, flipped(&std::fs::read(&saved).unwrap(), 200)).unwrap();
+    a.s.lock(a.v).unwrap();
+    let before = a.s.sync_with(|i| i.state.clone());
+    assert_eq!(
+        before.links[0].saved_sha,
+        Some(larsal_sync::sync::hash(&std::fs::read(&saved).unwrap())),
+        "the save recorded the bytes it wrote"
+    );
+    for place in [&work, &changed] {
+        let place = place.display().to_string();
+        let refused =
+            a.s.sync_keep_bookmark(file.clone(), place.clone(), b"chosen".to_vec())
+                .unwrap_err();
+        assert!(
+            matches!(&refused, LarsalError::Refused(text) if text.starts_with("That file is not this vault")),
+            "{place}: {refused:?}"
+        );
+        assert_eq!(a.s.sync_with(|i| i.state.clone()), before);
+        assert_eq!(settings_state(a), before);
+    }
+    a.s.sync_keep_bookmark(file.clone(), file.clone(), b"same".to_vec())
+        .unwrap();
+    let synced = synced.display().to_string();
+    a.s.sync_keep_bookmark(file.clone(), synced.clone(), b"synced".to_vec())
+        .unwrap();
+    assert_eq!(settings_state(a).links[0].file, synced);
+    let saved = saved.display().to_string();
+    a.s.sync_keep_bookmark(synced.clone(), saved.clone(), b"chosen".to_vec())
+        .unwrap();
+    assert_eq!(
+        settings_state(a).links[0].file,
+        saved,
+        "this Mac's newest file is kept"
+    );
+}
+
+/// E16-S9 round 3 (R2, C1R2-F1), SYN-03.3, LD-355: across a relaunch (a new
+/// session over the same settings folder, nothing unlocked), the linked file
+/// saved after its last sync and then renamed is kept by the launch's follow:
+/// the state held the bytes Larsal last saved.
+#[test]
+fn syn03_3_c1r2_f1_after_a_relaunch_the_saved_file_renamed_is_kept() {
+    let l = Linked::new("c1r2-f1-relaunch");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved, not synced");
+    a.s.lock(a.v).unwrap();
+    let renamed = a.dir.join("Renamed.larsalvault");
+    std::fs::rename(&file, &renamed).unwrap();
+    let renamed = renamed.display().to_string();
+    let s = Session::new();
+    s.settings()
+        .use_folder(a.dir.join("settings").display().to_string());
+    s.sync_keep_bookmark(file.clone(), renamed.clone(), b"followed".to_vec())
+        .unwrap();
+    assert_eq!(s.sync_bookmarks()[0].file, renamed);
+    assert_eq!(
+        State::load(&s.sync_state_file().unwrap()).unwrap().links[0].file,
+        renamed
+    );
+}
+
+/// E16-S9 round 3 (R2, C1R2-F1), SYN-03.3: a state file written before the
+/// saved hash (no `saved_sha`) loads, and only the bytes last synced count:
+/// after a relaunch the saved file at a new place is refused, and the synced
+/// copy is kept.
+#[test]
+fn syn03_3_c1r2_f1_an_old_state_counts_the_synced_bytes_only() {
+    let l = Linked::new("c1r2-f1-old");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let synced = a.dir.join("Synced.larsalvault");
+    std::fs::copy(&file, &synced).unwrap();
+    let first = a.titles()[0].clone();
+    a.rename(&first, "Saved, not synced");
+    let saved = a.dir.join("Saved.larsalvault");
+    std::fs::copy(&file, &saved).unwrap();
+    a.s.lock(a.v).unwrap();
+    let path = a.s.sync_state_file().unwrap();
+    let mut old = State::load(&path).unwrap();
+    assert!(old.links[0].saved_sha.is_some());
+    old.links[0].saved_sha = None;
+    old.save(&path).unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("saved_sha")
+    );
+    let s = Session::new();
+    s.settings()
+        .use_folder(a.dir.join("settings").display().to_string());
+    let refused = s
+        .sync_keep_bookmark(
+            file.clone(),
+            saved.display().to_string(),
+            b"chosen".to_vec(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&refused, LarsalError::Refused(text) if text.starts_with("That file is not this vault")),
+        "{refused:?}"
+    );
+    let synced = synced.display().to_string();
+    s.sync_keep_bookmark(file, synced.clone(), b"synced".to_vec())
+        .unwrap();
+    assert_eq!(s.sync_bookmarks()[0].file, synced);
+}
+
+/// E16-S9 round 2 (C1-11), SYN-01.2, SYN-04.2: Add a server's Cancel after a
+/// failed sign-up removes the server the sheet added, in memory and in the
+/// state file; a server with this Mac's account is refused and stays.
+#[test]
+fn c1_11_cancel_after_a_failed_sign_up_removes_the_server() {
+    let data = TempDir::new("c111-remove");
+    let demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let a = Mac::new("c111", false);
+    let shown = a.s.sync_fingerprint(address.clone()).unwrap();
+    a.s.sync_add_server(address.clone(), shown.clone()).unwrap();
+    assert_eq!(a.s.sync_servers(), std::slice::from_ref(&address));
+    a.s.sync_remove_server(address.clone()).unwrap();
+    assert!(a.s.sync_servers().is_empty());
+    assert!(settings_state(&a).servers.is_empty());
+    assert!(a.s.sync_remove_server(address.clone()).is_err());
+    a.s.sync_add_server(address.clone(), shown).unwrap();
+    a.s.sync_sign_up(address.clone()).unwrap();
+    let refused = a.s.sync_remove_server(address.clone()).unwrap_err();
+    assert!(matches!(refused, LarsalError::Refused(_)), "{refused:?}");
+    assert_eq!(a.s.sync_servers(), [address]);
+}
+
+/// E16-S9 round 2 (R3), SYN-01.2, SYN-01.13, SYN-01.14, LD-273 (8): the
+/// request log of Larsal's own server, E17's routes served too, around the
+/// fingerprint step. Continue (one handshake) and Cancel log nothing; at
+/// They match a server that shows another certificate logs nothing and
+/// nothing is pinned; after They match `GET health` comes first. Each step's
+/// log is printed for the proof (`--nocapture`).
+#[test]
+fn r3_syn01_13_ld273_8_the_request_log_around_the_fingerprint_step() {
+    let data = TempDir::new("r3-log");
+    let mut demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let log = |demo: &larsal_sync::test_server::Demo| demo.seams().unwrap().requests();
+    let a = Mac::new("r3-log", false);
+    let shown = a.s.sync_fingerprint(address.clone()).unwrap();
+    println!("after Continue: {:?}", log(&demo));
+    assert!(log(&demo).0.is_empty());
+    println!("after Cancel (nothing is called): {:?}", log(&demo));
+    demo.start_again(true).unwrap();
+    let mismatch = a.s.sync_add_server(address.clone(), shown).unwrap_err();
+    println!(
+        "after They match, another certificate: {:?} {mismatch:?}",
+        log(&demo)
+    );
+    assert!(log(&demo).0.is_empty());
+    assert!(a.s.sync_servers().is_empty());
+    let shown = a.s.sync_fingerprint(address.clone()).unwrap();
+    assert!(log(&demo).0.is_empty());
+    a.s.sync_add_server(address.clone(), shown).unwrap();
+    let matched = log(&demo).0;
+    println!("after They match: {matched:?}");
+    assert!(matched[0].starts_with("GET health 200 "), "{matched:?}");
+    a.s.sync_sign_up(address.clone()).unwrap();
+    println!("after Sign Up: {:?}", log(&demo));
+}
+
+/// E16-S9 round 3 (R1, C2R2-F1), SYN-03.10, SYN-03.13: the box decision for
+/// each lasting failure. The first failure shows its box; the same again from
+/// the timer does not; the same again when the user asked does; after a run
+/// that ended well the same failure does; a different failure does.
+#[test]
+fn syn03_10_c2r2_f1_the_box_shows_for_a_new_failure_or_when_asked() {
+    let fails = [
+        (Status::Error, Message::CertChanged),
+        (Status::SignedOut, Message::SignedOut),
+        (Status::Error, Message::Gone),
+        (Status::Error, Message::NoWrite),
+        (Status::Error, Message::TooLarge),
+    ];
+    let report = |status: Status, messages: Vec<Message>| Report {
+        status: Some(status),
+        messages,
+    };
+    let good = report(Status::Synced(5), Vec::new());
+    for (n, (status, m)) in fails.iter().enumerate() {
+        let failed = report(*status, vec![m.clone()]);
+        let (other_status, other) = &fails[(n + 1) % fails.len()];
+        let different = report(*other_status, vec![other.clone()]);
+        assert!(alerts(None, &failed, false), "{m:?}: the first failure");
+        assert!(
+            !alerts(Some(&failed), &failed, false),
+            "{m:?}: the same again from the timer"
+        );
+        assert!(
+            alerts(Some(&failed), &failed, true),
+            "{m:?}: the same again, asked"
+        );
+        assert!(
+            alerts(Some(&good), &failed, false),
+            "{m:?}: after a run that ended well"
+        );
+        assert!(
+            alerts(Some(&different), &failed, false),
+            "{m:?}: a different failure"
+        );
+    }
+    assert!(
+        !alerts(None, &good, true),
+        "a run with no message shows no box"
+    );
+}
+
+/// E16-S9 round 3 (R1, C2R2-F1), SYN-03.10, SYN-01.2: a changed certificate
+/// through the demo server and the session's clock. The first run's state
+/// shows the box; two 60-second runs report again with no box and send
+/// nothing; Sync now shows the box again and still sends nothing.
+///
+/// Round 4 (Q3, C1R3-F4): the first failing run is the 60-second timer's, not
+/// Sync now, so its box comes from the new failure alone; once that run's
+/// handshake saw the change, the demo server's log gets no request and no
+/// connection.
+#[test]
+fn syn03_10_c2r2_f1_a_changed_certificate_shows_its_box_once_then_on_sync_now() {
+    let data = TempDir::new("c2r2-f1-cert");
+    let mut demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let pin = client::read_printed(demo.fingerprint()).unwrap();
+    let a = first(&address, pin, "c2r2-f1-cert");
+    put(&a, &address);
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced));
+    demo.start_again(true).unwrap();
+    let log = |demo: &larsal_sync::test_server::Demo| demo.seams().unwrap().requests();
+    let first_run = a.tick(61_000).remove(0);
+    assert_eq!(ids(&first_run), ["MSG-SYNC-CERT-CHANGED"]);
+    assert!(
+        first_run.alert,
+        "the first failure, from the timer, shows its box"
+    );
+    let sent = log(&demo);
+    assert!(sent.0.is_empty(), "the handshake saw the change: {sent:?}");
+    let mut run = first_run.run;
+    for _ in 0..2 {
+        let state = a.tick(61_000).remove(0);
+        assert!(state.run > run, "the 60-second run reported");
+        run = state.run;
+        assert_eq!(ids(&state), ["MSG-SYNC-CERT-CHANGED"]);
+        assert!(!state.alert, "the same failure from the timer: no box");
+    }
+    assert_eq!(log(&demo), sent, "no request and no connection at any tick");
+    a.s.sync_now(a.v).unwrap();
+    let again = a.tick(0).remove(0);
+    assert!(again.run > run);
+    assert!(again.alert, "Sync now is the user acting: the box again");
+    assert_eq!(
+        log(&demo),
+        sent,
+        "no request and no connection at Sync now either"
+    );
+}
+
+/// E16-S9 round 3 (R1, C2R2-F1), SYN-03.10, SYN-03.13: Signed out through the
+/// demo server's refused sessions. The first run shows the box; two 60-second
+/// runs report Signed out again with no box; Sync now shows it again. Served
+/// again, a run ends Synced; refused again, the next timer run's same failure
+/// shows its box again (a run that ended well came between).
+#[test]
+fn syn03_13_c2r2_f1_signed_out_shows_its_box_again_after_a_good_run() {
+    let data = TempDir::new("c2r2-f1-out");
+    let demo = larsal_sync::test_server::Demo::start(&data.join("server")).unwrap();
+    let address = format!("https://127.0.0.1:{}", demo.port());
+    let pin = client::read_printed(demo.fingerprint()).unwrap();
+    let a = first(&address, pin, "c2r2-f1-out");
+    put(&a, &address);
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced));
+    let seams = || demo.seams().unwrap();
+    seams().refuse_sessions(true);
+    a.s.sync_now(a.v).unwrap();
+    let out = a.tick(0).remove(0);
+    assert_eq!(
+        (out.status, ids(&out)),
+        (SyncStatus::SignedOut, vec!["MSG-SYNC-SIGNED-OUT"])
+    );
+    assert!(out.alert, "the first failure shows its box");
+    let mut run = out.run;
+    for _ in 0..2 {
+        let state = a.tick(61_000).remove(0);
+        assert!(state.run > run, "the 60-second run reported");
+        run = state.run;
+        assert_eq!(state.status, SyncStatus::SignedOut);
+        assert!(!state.alert, "the same failure from the timer: no box");
+    }
+    a.s.sync_now(a.v).unwrap();
+    let asked = a.tick(0).remove(0);
+    assert_eq!(asked.status, SyncStatus::SignedOut);
+    assert!(asked.alert, "Sync now: the box again");
+    seams().refuse_sessions(false);
+    a.s.sync_now(a.v).unwrap();
+    let good = a.tick(0).remove(0);
+    assert_eq!(good.status, SyncStatus::Synced);
+    assert!(!good.alert, "a run that ended well shows no box");
+    seams().refuse_sessions(true);
+    let again = a.tick(61_000).remove(0);
+    assert_eq!(again.status, SyncStatus::SignedOut);
+    assert!(
+        again.alert,
+        "the same failure after a good run is new: the box again"
+    );
+}
+
+/// E16-S9 round 4 (Q1, C1R3-F1), SYN-03.3, SYN-03.5 step 3: every completed
+/// write of the linked file records its bytes. With Mac B's newer version on
+/// the server, A's run merges and saves the merged bytes (the run's merge
+/// save) and its upload then fails three times (MSG-SYNC-BUSY): the link's
+/// saved hash is then the bytes on disk, in the state file, and the file at a
+/// new place is kept unlocked, locked, and after a relaunch (a new session over
+/// the same settings folder). The control, with no newer version (304, no
+/// merge save), leaves the user's save as it was, and its moved file is kept
+/// too. Checker 1's probe of round 3 as a test.
+#[test]
+fn syn03_3_c1r3_f1_the_merge_save_records_its_bytes_and_the_moved_file_is_kept() {
+    for merged in [false, true] {
+        let tag = if merged {
+            "c1r3-f1-merge"
+        } else {
+            "c1r3-f1-control"
+        };
+        let app = larsal_server();
+        let address = app.address();
+        let a = first(&address, app.pin, &format!("{tag}-a"));
+        put(&a, &address);
+        a.tick(0);
+        let _b = merged.then(|| {
+            let b = second(&app, &address, app.pin, &a, &format!("{tag}-b"));
+            b.tick(0);
+            let t = b.titles().last().unwrap().clone();
+            b.rename(&t, "Changed on B");
+            b.s.sync_now(b.v).unwrap();
+            b.tick(0);
+            assert_eq!(b.status(), Some(SyncStatus::Synced));
+            b
+        });
+        let path = a.dir.join("Personal.larsalvault");
+        let file = path.display().to_string();
+        let t = a.titles()[0].clone();
+        a.rename(&t, "Saved on A, then a run that could not upload");
+        let user_saved = std::fs::read(&path).unwrap();
+        let link = || a.s.sync_with(|i| i.state.links[0].clone());
+        assert_eq!(
+            link().saved_sha,
+            Some(larsal_sync::sync::hash(&user_saved)),
+            "{tag}: the user's save is recorded"
+        );
+        let mark = app.seams.requests().0.len();
+        app.seams.refuse_uploads(3);
+        a.s.sync_now(a.v).unwrap();
+        let states = a.tick(0);
+        assert_eq!(ids(&states[0]), ["MSG-SYNC-BUSY"], "{tag}");
+        let got: Vec<String> = app.seams.requests().0.split_off(mark);
+        let newer = got.iter().any(|r| r.starts_with("GET vault_get 200 "));
+        assert_eq!(newer, merged, "{tag}: {got:?}");
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(
+            on_disk != user_saved,
+            merged,
+            "{tag}: only the merge save wrote other bytes"
+        );
+        assert_eq!(
+            a.titles().contains(&"Changed on B".to_owned()),
+            merged,
+            "{tag}"
+        );
+        let h = larsal_sync::sync::hash(&on_disk);
+        assert_eq!(link().saved_sha, Some(h), "{tag}: the bytes on disk");
+        assert_ne!(link().local_sha, h, "{tag}: not the bytes last synced");
+        assert_eq!(settings_state(&a).links[0].saved_sha, Some(h), "{tag}");
+        let unlocked = a.dir.join("Unlocked.larsalvault");
+        std::fs::copy(&path, &unlocked).unwrap();
+        let unlocked = unlocked.display().to_string();
+        a.s.sync_keep_bookmark(file.clone(), unlocked.clone(), b"unlocked".to_vec())
+            .unwrap_or_else(|e| panic!("{tag}: unlocked: {e:?}"));
+        a.s.lock(a.v).unwrap();
+        let locked = a.dir.join("Locked.larsalvault");
+        std::fs::rename(&unlocked, &locked).unwrap();
+        let locked = locked.display().to_string();
+        a.s.sync_keep_bookmark(unlocked.clone(), locked.clone(), b"locked".to_vec())
+            .unwrap_or_else(|e| panic!("{tag}: locked: {e:?}"));
+        let s = Session::new();
+        s.settings()
+            .use_folder(a.dir.join("settings").display().to_string());
+        let renamed = a.dir.join("Renamed.larsalvault");
+        std::fs::rename(&locked, &renamed).unwrap();
+        let renamed = renamed.display().to_string();
+        s.sync_keep_bookmark(locked.clone(), renamed.clone(), b"followed".to_vec())
+            .unwrap_or_else(|e| panic!("{tag}: relaunch: {e:?}"));
+        assert_eq!(s.sync_bookmarks()[0].file, renamed, "{tag}");
+    }
+}
+
+/// The session's sync clock with one job at its first wait between a run's
+/// tries (C1R3-F3): the test's save made during a run.
+struct SaveAtWait {
+    clock: Arc<TestClock>,
+    job: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Clock for SaveAtWait {
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        self.clock.sleep_ms(ms);
+        let job = self.job.lock().unwrap().take();
+        if let Some(job) = job {
+            job();
+        }
+    }
+}
+
+/// E16-S9 round 4 (Q1, C1R3-F3), SYN-03.3: the run's write back keeps a saved
+/// hash recorded during the run. A save before the run gives it bytes to
+/// upload; a second save made between the run's read and its write back
+/// (while the run waits between two refused uploads) records its bytes; after
+/// the run, which ends with MSG-SYNC-BUSY, the link's saved hash is that
+/// second save's, the bytes on disk, in memory and in the state file.
+#[test]
+fn syn03_3_c1r3_f3_the_write_back_keeps_a_save_made_during_the_run() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "c1r3-f3");
+    put(&a, &address);
+    a.tick(0);
+    let path = a.dir.join("Personal.larsalvault");
+    let titles = a.titles();
+    a.rename(&titles[1], "Saved before the run");
+    let before = a.s.sync_with(|i| i.state.links[0].saved_sha);
+    assert_eq!(
+        before,
+        Some(larsal_sync::sync::hash(&std::fs::read(&path).unwrap()))
+    );
+    let (s, v, id) = (a.s.clone(), a.v, a.id_of(&titles[0]));
+    let saved = Arc::new(Mutex::new(None));
+    let (seen, file) = (saved.clone(), path.clone());
+    a.s.sync.set_clock(Arc::new(SaveAtWait {
+        clock: a.clock.clone(),
+        job: Mutex::new(Some(Box::new(move || {
+            s.begin_edit(v, id).unwrap();
+            s.set_text(v, EditText::Title, "Saved while the run waited".into())
+                .unwrap();
+            s.commit_edit(v).unwrap();
+            assert_eq!(s.save(v).unwrap().changes, 0);
+            *seen.lock().unwrap() = Some(larsal_sync::sync::hash(&std::fs::read(&file).unwrap()));
+        }))),
+    }));
+    app.seams.refuse_uploads(3);
+    a.s.sync_now(a.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-BUSY"]);
+    let saved = saved
+        .lock()
+        .unwrap()
+        .expect("the save ran while the run waited");
+    assert_ne!(Some(saved), before);
+    assert_eq!(
+        saved,
+        larsal_sync::sync::hash(&std::fs::read(&path).unwrap())
+    );
+    assert_eq!(
+        a.s.sync_with(|i| i.state.links[0].saved_sha),
+        Some(saved),
+        "the run's write back kept the save's hash"
+    );
+    assert_eq!(settings_state(&a).links[0].saved_sha, Some(saved));
 }

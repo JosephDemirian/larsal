@@ -27,6 +27,12 @@ net = ["larsal-platform/net"]
 # device key (`larsal-sync/sync`, larsal-platform `device-key`). Without it
 # larsal-ffi links nothing of larsal-sync and no keychain code.
 sync = ["net", "dep:larsal-sync", "larsal-sync/sync"]
+# E16-S9: the Swift tests' seams (LD-317 (2), (4)), in the debug core only
+# (scripts/build-core.sh): Larsal's demo server in process (sync_seam.rs), and
+# the test-seam device key with an in-memory part store (sync.rs `seam`), each
+# working only in a launch a test started (`instance::started_by_test`). Never
+# a release build.
+test-seams = ["sync", "larsal-sync/test-server"]
 
 [dependencies]
 larsal-autotype = { workspace = true }

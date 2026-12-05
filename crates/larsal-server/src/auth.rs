@@ -59,6 +59,14 @@ pub(crate) struct Auth {
     /// Test seam: when not 0, the clock reads this second.
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fixed: std::sync::atomic::AtomicU64,
+    /// Test seam (E16-S9): this server's request log lines (SYN-01.13), as
+    /// written, and the connections it accepted.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) seen: Mutex<(Vec<String>, u64)>,
+    /// Test seam (E16-S9 round 2, C1-04): every session route and every
+    /// sign-in answers 401.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) refused: std::sync::atomic::AtomicBool,
 }
 
 impl Auth {
@@ -76,6 +84,10 @@ impl Auth {
             windows: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-seams"))]
             fixed: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-seams"))]
+            seen: Mutex::new((Vec::new(), 0)),
+            #[cfg(any(test, feature = "test-seams"))]
+            refused: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

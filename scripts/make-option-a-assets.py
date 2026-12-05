@@ -65,6 +65,7 @@ command share-network power
 pause pause-circle
 file-arrow-up file-image files lock users
 plugs-connected
+cloud-check cloud-slash sign-out
 """.split()
 
 

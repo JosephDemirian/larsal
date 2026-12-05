@@ -44,6 +44,10 @@ pub(crate) struct Blobs {
     /// Test seam: where a commit stops as if the server had crashed.
     #[cfg(test)]
     pub(crate) crash: Mutex<Option<Crash>>,
+    /// Test seam (E16-S9): this many uploads answer 412 as if another Mac
+    /// had committed first (SYN-03.6).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) refuse: std::sync::atomic::AtomicU32,
 }
 
 /// Where a test makes a commit stop, as a crash would (SYN-02 T07, T08).
@@ -126,6 +130,8 @@ impl Blobs {
             unsigned: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             crash: Mutex::new(None),
+            #[cfg(any(test, feature = "test-seams"))]
+            refuse: std::sync::atomic::AtomicU32::new(0),
         };
         let others = opened.sweep()?;
         if others > 0 {

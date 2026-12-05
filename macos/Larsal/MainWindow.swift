@@ -34,6 +34,23 @@ struct MainWindow: View {
                 BrowserAskSheet(window: model, ask: ask)
             } else if let flow = model.files {
                 FileSheet(flow: flow)
+            } else if let sync = model.sync, let alert = sync.alert {
+                // E16-S9: a run's alert, once (SYN-03's messages and buttons).
+                ZStack(alignment: .top) {
+                    Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
+                    SyncAlertCard(message: alert) { sync.answer($0) }.padding(.top, 52)
+                }
+            } else if let sync = model.sync, let info = keySheet(sync) {
+                // C1-02: MSG-SYNC-OTHER-KEY's sheet (SYN-03.8).
+                ZStack(alignment: .top) {
+                    Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
+                    SyncKeySheet(vault: info, message: sync.keyMessage(info.id)) {
+                        sync.openCopy(info.id, password: $0)
+                    } cancel: {
+                        sync.cancelKey()
+                    }
+                    .padding(.top, 52)
+                }
             }
         }
         .font(.sans(14))
@@ -42,6 +59,12 @@ struct MainWindow: View {
         .frame(minWidth: 860, minHeight: 540)
         .background(Tok.ground)
         .background(WindowChromeView(main: true))
+    }
+
+    /// C1-02: the unlocked vault whose server copy's sheet shows.
+    private func keySheet(_ sync: SyncModel) -> VaultInfo? {
+        guard let vault = sync.keySheet else { return nil }
+        return model.session.vaults().first { $0.id == vault && !$0.locked }
     }
 
     /// M09-07 and other open errors, as the mockup's `.toast`.

@@ -1464,10 +1464,20 @@ impl Session {
                 matches!(self.sync_sheet_key(&path, None), Err(e) if e == crate::sync::PART_UNREAD)
             })
             .map(|k| k.0.duplicate());
+        // SYN-03.12 (C1R5-01, F-590): when the store reads again before the
+        // answer, a typed key file of a linked file is taken only when it is the
+        // part, as `unlock` takes it.
+        #[cfg(feature = "sync")]
+        let other = key.as_ref().filter(|_| restore.is_none()).and_then(|k| {
+            self.sync_sheet_key(&path, Some((k.0.duplicate(), k.1.clone())))
+                .err()
+        });
         // With the approval the open never asks again (CRY-02.14).
         let open = || self.run_open(&path, password, (key, hardware), Some(&report));
         #[cfg(feature = "sync")]
-        let attempt = if restore.is_some() {
+        let attempt = if let Some(message) = other {
+            Attempt::Failed(key_message(message))
+        } else if restore.is_some() {
             self.open_last_synced(&path, open)
         } else {
             open()

@@ -157,12 +157,16 @@ extension VaultSettingsModel {
 
     func confirmed(_ what: Confirm, yes: Bool = true) {
         sheet = nil
+        // Only the bin's question has a No that acts (MOD-12.18).
+        if what == .binOff { return apply(Self.change(recycleBin: false, deleteOldBin: yes)) }
+        guard yes else { return }
         switch what {
-        case .binOff: apply(Self.change(recycleBin: false, deleteOldBin: yes))
-        case .historyOff: if yes { apply(Self.change(historyItems: 0)) }
-        case .deleteHistory: if yes { done((try? core.deleteAllHistory()).map { _ in .done }) }
-        case .forgetSites: if yes { done((try? core.forgetSiteAccess()).map { _ in .done }) }
-        case .disconnect(let name): if yes { done((try? core.disconnect(name: name)).map { _ in .done }) }
+        case .binOff: break
+        case .historyOff: apply(Self.change(historyItems: 0))
+        case .deleteHistory: done((try? core.deleteAllHistory()).map { _ in .done })
+        case .forgetSites: done((try? core.forgetSiteAccess()).map { _ in .done })
+        case .disconnect(let name): done((try? core.disconnect(name: name)).map { _ in .done })
+        case .stopSync: stopSyncing()
         }
     }
 }

@@ -168,10 +168,12 @@ fn link(c: &Server<DeviceKey>, vault: VaultId, highest: u64, bytes: &[u8]) -> Li
         server: c.address().to_owned(),
         vault_id: vault,
         file: "demo.larsalvault".into(),
+        bookmark: Vec::new(),
         root: Uuid([1; 16]),
         highest,
         server_sha: sha,
         local_sha: sha,
+        saved_sha: None,
         seen: measures(),
     }
 }

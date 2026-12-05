@@ -283,6 +283,15 @@ impl<K: Signer> Server<K> {
         self.bearer = None;
     }
 
+    /// Tests only (`test-server`, E16-S9 round 2, C1-14): takes this
+    /// client's device and key out, so a test process keeps the test-seam key
+    /// of a session it closed (LD-317 (2)); the client signs in no more.
+    #[cfg(any(test, feature = "test-server"))]
+    pub fn take_device(&mut self) -> Option<(DeviceId, K)> {
+        self.bearer = None;
+        self.device.take()
+    }
+
     /// Tests only (`test-server`): sign the origin of the server behind the
     /// test proxy, `https://127.0.0.1:<port>` (SYN-04.4 binds a signature to
     /// the origin the client connected to).

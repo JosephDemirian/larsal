@@ -71,10 +71,10 @@ pub(crate) const PART_OTHER: (&str, &str) = (
 /// nothing is taken (fail closed). The way back (C1R3B-02, C1R4-01): an unlock
 /// with a typed factor and the saved key file of the file as it was last synced
 /// stores the part again; or an unlock where the part is kept.
-pub(crate) const PART_UNREAD: (&str, &str) = (
-    "MSG-SYNC-PART-UNREAD",
-    "This vault is on a server, and macOS did not give Larsal its key file kept for sync, so nothing was changed. To get it back, unlock the vault on a Mac that keeps that key file, or put back the vault file as it was last synced and unlock it with its password or hardware key and the key file you saved with Save as key file.",
-);
+/// Its words keep the current file before the one last synced goes back
+/// (C2R5-4, F-592): larsal-sync's, so the run's report says the same.
+pub(crate) const PART_UNREAD: (&str, &str) =
+    ("MSG-SYNC-PART-UNREAD", larsal_sync::sync::PART_UNREAD_TEXT);
 
 /// SYN-03.12: a vault with a key-file part kept for sync keeps a typed factor:
 /// a key change, or a copy's key in a sheet, with the part alone (C2bR3-1).
@@ -101,6 +101,71 @@ static PART_KEEP: std::sync::OnceLock<PartKeep> = std::sync::OnceLock::new();
 #[cfg(not(test))]
 type PartKeep = fn(&str, &SecretBytes) -> Result<(), KeyError>;
 
+/// E16-S9, LD-317 (2): the Swift tests' device store and key. A debug core
+/// built with `test-seams`, in a launch a test started, keeps key-file parts
+/// in this process's memory and signs in with the software test-seam key:
+/// never a keychain. A release build has none of it (scripts/build-core.sh).
+#[cfg(all(not(test), feature = "test-seams"))]
+mod seam {
+    use super::{BTreeMap, DeviceKey, KeyError, Mutex, PoisonError, SecretBytes};
+
+    static PARTS: Mutex<BTreeMap<String, SecretBytes>> = Mutex::new(BTreeMap::new());
+
+    /// C1-14: the test-seam device keys of the sessions this test process
+    /// closed, by their label: never written, gone when the process ends.
+    static KEYS: Mutex<BTreeMap<String, DeviceKey>> = Mutex::new(BTreeMap::new());
+
+    /// C1-14: a closing session's device key under `label`.
+    pub(super) fn keep_key(label: String, key: DeviceKey) {
+        KEYS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(label, key);
+    }
+
+    /// C1-14: the key a closed session kept under `label`, when its public
+    /// key is `public`; the next session over the same settings takes it.
+    pub(super) fn take_key(label: &str, public: &[u8; 65]) -> Result<DeviceKey, KeyError> {
+        let key = KEYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(label)
+            .ok_or(KeyError::Missing)?;
+        // CRY-04.11: a key is compared in constant time.
+        if larsal_crypto::secret::ct_eq(&key.public_key()?, public) {
+            Ok(key)
+        } else {
+            Err(KeyError::Missing)
+        }
+    }
+
+    /// True in a launch a test started (`instance::started_by_test`).
+    pub(super) fn on() -> bool {
+        crate::instance::started_by_test()
+    }
+
+    pub(super) fn read(label: &str) -> Result<SecretBytes, KeyError> {
+        let parts = PARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let part = parts.get(label).ok_or(KeyError::Missing)?;
+        Ok(SecretBytes::new(part.expose().to_vec()))
+    }
+
+    pub(super) fn keep(label: &str, part: &SecretBytes) -> Result<(), KeyError> {
+        let bytes = SecretBytes::new(part.expose().to_vec());
+        PARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(label.to_owned(), bytes);
+        Ok(())
+    }
+
+    pub(super) fn remove(label: &str) {
+        PARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(label);
+    }
+}
+
 /// Whether a link of `links` names `file` and last synced the bytes `sha` hashes.
 fn last_synced(links: &[Link], file: &str, sha: &[u8; 32]) -> bool {
     links
@@ -115,6 +180,14 @@ pub(crate) fn measures(v: &Vault) -> Measures {
         version: v.read_version.unwrap_or(FileVersion { major: 4, minor: 0 }),
         kdf: v.encryption.kdf,
     }
+}
+
+/// Whether this build syncs with a Larsal server (E16-S9, C1-01): false in a
+/// build with no network code (SN-05), and the app shows no part of sync then.
+#[uniffi::export]
+#[must_use]
+pub fn core_has_sync() -> bool {
+    cfg!(feature = "sync")
 }
 
 /// A link's status for the screens (SYN-03.13).
@@ -150,6 +223,8 @@ pub struct SyncMessage {
 pub struct SyncState {
     /// The open vault.
     pub vault: u64,
+    /// The server it is linked to (the Server row of Vault Settings › Sync).
+    pub server: String,
     /// SYN-03.13's status.
     pub status: SyncStatus,
     /// The time of the last run that ended well (ms since 1970).
@@ -161,6 +236,25 @@ pub struct SyncState {
     /// run that needs a password and after a run the user asked for: never for
     /// a 60-second tick (T18).
     pub ask_key: bool,
+    /// C1-03: the number of the run this state's report came from, from one
+    /// counter of the session that only moves up (0: no run yet). The app
+    /// shows each run's alert once by this number.
+    pub run: u64,
+    /// SYN-03.10, SYN-03.13 (E16-S9 round 3, R1): this run's message box
+    /// shows: the run has a message and the user asked for it, or its
+    /// messages differ from the run before. A timer's or a save's run that
+    /// ends the same way again shows its words in the status line only.
+    pub alert: bool,
+}
+
+/// A linked file as this Mac keeps it (SYN-03.3, LD-355): its path where it
+/// last resolved and the app's security-scoped bookmark of it (empty: none).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncBookmark {
+    /// The path.
+    pub file: String,
+    /// The bookmark's bytes, opaque to the core.
+    pub bookmark: Vec<u8>,
 }
 
 /// A vault on a server (`GET /v1/vaults`).
@@ -192,6 +286,10 @@ struct Open {
     asked: bool,
     /// [`SyncState::ask_key`].
     ask_key: bool,
+    /// [`SyncState::run`]: the number of `report`'s run (C1-03).
+    run: u64,
+    /// [`SyncState::alert`]: whether `report`'s run shows its box (R1).
+    alert: bool,
     /// SYN-03.2: the SHA-256 and the measures of the bytes this unlock opened;
     /// a download's link takes its root only when they are the downloaded ones.
     opened: Option<([u8; 32], Measures)>,
@@ -269,6 +367,16 @@ struct Inner {
     /// Servers whose certificate changed: no run until the user adds the
     /// server again (SYN-03.10).
     stopped: BTreeSet<String>,
+    /// SYN-03.3, LD-355: the app's runs need each link's bookmark resolved in
+    /// this launch ([`Session::sync_require_bookmarks`]); a path alone never
+    /// stands in for it.
+    need_bookmarks: bool,
+    /// The links' files this launch reached: a bookmark resolved, or the
+    /// user's own choice of a put or a download.
+    reached: BTreeSet<String>,
+    /// C1-03: the session's run counter; it only moves up, so a run's number is
+    /// never one an earlier run had, whatever unlock or vault it ran for.
+    runs_done: u64,
     /// Tests: the clock's time at the start of each run of a linked vault.
     #[cfg(test)]
     runs: Vec<(u64, u64)>,
@@ -295,6 +403,9 @@ impl Default for Syncs {
             vaults: BTreeMap::new(),
             transfers: Vec::new(),
             stopped: BTreeSet::new(),
+            need_bookmarks: false,
+            reached: BTreeSet::new(),
+            runs_done: 0,
             #[cfg(test)]
             runs: Vec::new(),
             #[cfg(test)]
@@ -302,6 +413,33 @@ impl Default for Syncs {
             #[cfg(test)]
             store_refuses: false,
         }))
+    }
+}
+
+/// E16-S9 round 2 (C1-14): in a process a test started, a session's close
+/// moves its clients' test-seam device keys into the seam's keeper, as a
+/// real Mac's keychain keeps its key over a restart (LD-317 (2)).
+#[cfg(all(not(test), feature = "test-seams"))]
+impl Drop for Syncs {
+    fn drop(&mut self) {
+        if !seam::on() {
+            return;
+        }
+        let i = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for (address, client) in std::mem::take(&mut i.servers) {
+            let label = i
+                .state
+                .server(&address)
+                .and_then(|s| s.account.as_ref())
+                .map(|a| a.label.clone());
+            let taken = client
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_device();
+            if let (Some(label), Some((_, key))) = (label, taken) {
+                seam::keep_key(label, key);
+            }
+        }
     }
 }
 
@@ -322,9 +460,17 @@ impl Syncs {
         let mut i = self.inner();
         let now = i.clock.now_ms();
         let prior = i.vaults.remove(&id);
-        // SYN-03 T63: a report belongs to its root, not to the slot.
-        let (mut schedule, report) = prior
-            .map(|o| (o.schedule, o.report.filter(|_| o.root == root)))
+        // SYN-03 T63: a report belongs to its root, not to the slot; so does
+        // its run's number (C1-03).
+        let (mut schedule, report, (run, alert)) = prior
+            .map(|o| {
+                let same = o.root == root;
+                (
+                    o.schedule,
+                    o.report.filter(|_| same),
+                    if same { (o.run, o.alert) } else { (0, false) },
+                )
+            })
             .unwrap_or_default();
         schedule.unlocked(now);
         i.vaults.insert(
@@ -338,6 +484,8 @@ impl Syncs {
                 synced_at: None,
                 asked: true,
                 ask_key: false,
+                run,
+                alert,
                 opened,
                 answered: None,
             },
@@ -386,9 +534,15 @@ impl Syncs {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn set_clock(&self, clock: Arc<dyn Clock>) {
         self.inner().clock = clock;
+    }
+
+    /// The time on this session's sync clock (the seams' clock, C1-02).
+    #[cfg(feature = "test-seams")]
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.inner().clock.now_ms()
     }
 }
 
@@ -460,6 +614,9 @@ impl Inner {
                 return;
             }
             link.seen.newest = link.seen.newest.max(current.seen.newest);
+            // R2, Q1: a save during the run and the run's own merge save
+            // recorded their bytes in the state; the run's copy did not.
+            link.saved_sha = current.saved_sha;
             if *current != link {
                 self.state.links[at] = link;
                 self.save();
@@ -530,6 +687,14 @@ fn refused(text: impl Into<String>) -> LarsalError {
     LarsalError::Refused(text.into())
 }
 
+/// C1-15: the SHA-256 of the vault file at `path`, read as a run reads it (a
+/// regular file within the format's limits); `None` when it does not read.
+fn file_sha(path: &str) -> Option<[u8; 32]> {
+    let f = larsal_platform::macos::open_regular(&storage::real_path(Path::new(path))).ok()?;
+    let bytes = larsal_format::detect::read_vault(f, &Limits::DEFAULT).ok()?;
+    Some(larsal_sync::sync::hash(&bytes))
+}
+
 fn message(m: &Message, name: &str, address: &str) -> SyncMessage {
     SyncMessage {
         id: m.id().to_owned(),
@@ -565,6 +730,10 @@ fn report_error(r: &Report, address: &str) -> LarsalError {
 /// keychain (LD-317 (2)).
 #[cfg(not(test))]
 fn make_key(label: &str) -> Result<DeviceKey, KeyError> {
+    #[cfg(feature = "test-seams")]
+    if seam::on() {
+        return DeviceKey::test_seam();
+    }
     DeviceKey::make(larsal_platform::device_key::Store::LoginKeychain, label)
 }
 
@@ -574,9 +743,15 @@ fn make_key(_label: &str) -> Result<DeviceKey, KeyError> {
 }
 
 /// LD-325 (5) (a): the key under `label` whose public key is `public`.
-/// Tests: none (a test keeps its clients for the whole test).
+/// Rust's tests: none (a test keeps its clients for the whole test). A test
+/// launch (C1-14): the key a session this process closed kept, never a
+/// keychain.
 #[cfg(not(test))]
 fn open_key(label: &str, public: &[u8; 65]) -> Result<DeviceKey, KeyError> {
+    #[cfg(feature = "test-seams")]
+    if seam::on() {
+        return seam::take_key(label, public);
+    }
     DeviceKey::open(
         larsal_platform::device_key::Store::LoginKeychain,
         label,
@@ -739,6 +914,10 @@ impl Session {
     /// until W-02). Tests: a map, never a keychain (LD-317 (2)).
     #[cfg(not(test))]
     fn part_put(&self, label: &str, part: &SecretBytes) -> Result<(), KeyError> {
+        #[cfg(feature = "test-seams")]
+        if seam::on() {
+            return seam::keep(label, part);
+        }
         larsal_platform::device_key::part_put(label, part)
     }
 
@@ -784,6 +963,10 @@ impl Session {
     fn part_remove(&self, label: &str) {
         // ponytail: a part that macOS would not remove stays in the keychain,
         // where nothing names it; a keychain clean-up can come with Stop syncing.
+        #[cfg(feature = "test-seams")]
+        if seam::on() {
+            return seam::remove(label);
+        }
         let _ = larsal_platform::device_key::part_remove(label);
     }
 
@@ -847,6 +1030,23 @@ impl Session {
     pub(crate) fn sync_last_synced(&self, path: &Path, sha: &[u8; 32]) -> bool {
         let file = path.to_string_lossy();
         self.sync_with(|i| last_synced(&i.state.links, &file, sha))
+    }
+
+    /// C1-15: the SHA-256 of the bytes the unlocked vault open at `file` last
+    /// opened or wrote (its saver's); `None` while no vault is unlocked there.
+    fn sync_unlock_proven(&self, file: &str) -> Option<[u8; 32]> {
+        let ids: Vec<u64> = self.sync_with(|i| {
+            i.vaults
+                .iter()
+                .filter(|(_, o)| o.path.to_string_lossy() == file)
+                .map(|(id, _)| *id)
+                .collect()
+        });
+        ids.into_iter().find_map(|id| {
+            let saver = self.with_edit_view(id, |_, s| s.saver.clone()).ok()??;
+            let proven = saver.lock().unwrap_or_else(PoisonError::into_inner).proven;
+            Some(proven)
+        })
     }
 
     /// SYN-03.5 step 2 (C1R4-01): whether `key` is the part the device store
@@ -1075,6 +1275,33 @@ impl Session {
         }
     }
 
+    /// SYN-03.3 (E16-S9 round 3's R2 as round 4 amends it, Q1, C1R3-F1):
+    /// Larsal completed a write to `file` of the vault `root`, bytes whose
+    /// SHA-256 is `sha`. A link that names that file and vault keeps the hash
+    /// as the bytes Larsal last wrote there, in the state's own atomic write,
+    /// before the write's caller returns, so the way back from File
+    /// unavailable takes this Mac's newest file while locked and after a
+    /// relaunch too. Called only by `write` (saving.rs), which every completed
+    /// write of a vault to its file passes through: the user's save and the
+    /// run's merge save (SYN-03.5 step 3). A write to another file (Save As to
+    /// a new place) matches no link and records nothing. The save lock is
+    /// held; the sync lock is a leaf (LD-267 (2)), as `build`'s
+    /// `sync_links_file` takes it.
+    pub(crate) fn sync_wrote(&self, file: &Path, root: Uuid, sha: [u8; 32]) {
+        let file = file.to_string_lossy();
+        self.sync_with(|i| {
+            let at = i
+                .state
+                .links
+                .iter()
+                .position(|l| l.file == file && l.root == root);
+            if let Some(n) = at {
+                i.state.links[n].saved_sha = Some(sha);
+                i.save();
+            }
+        });
+    }
+
     /// The client of `address`, signed up: made from the stored entry and
     /// the device key when this session has none yet.
     fn sync_client(&self, address: &str) -> Result<Arc<Mutex<Client>>, LarsalError> {
@@ -1117,7 +1344,16 @@ impl Session {
             let n = i.link_of(open).or_else(|| i.adopt(id, &records))?;
             Some(i.state.links[n].clone())
         });
+        // SYN-03.8: the password given is for this run only, on every return
+        // (E16-S9 round 3, R5: also when the run finds no link).
+        let wipe = || {
+            let _ = self.with_draft_state(id, |_, s| {
+                s.sync_given = None;
+                Ok(())
+            });
+        };
         let Some(mut link) = link else {
+            wipe();
             self.sync_with(|i| {
                 if let Some(o) = i.vaults.get_mut(&id) {
                     o.schedule.finished();
@@ -1128,15 +1364,25 @@ impl Session {
         };
         // C1R3B-01: vault-state names the part too, for a lost sync state.
         self.keep_part_label(link.root, &part_label(&link.server, link.vault_id));
-        let stopped = self.sync_with(|i| {
+        let (stopped, unreached) = self.sync_with(|i| {
             #[cfg(test)]
             {
                 let now = i.clock.now_ms();
                 i.runs.push((id, now));
             }
-            i.stopped.contains(&link.server)
+            (
+                i.stopped.contains(&link.server),
+                i.need_bookmarks && !i.reached.contains(&link.file),
+            )
         });
-        let report = if stopped {
+        let report = if unreached {
+            // SYN-03.3, LD-355: no bookmark resolved for this file in this
+            // launch, so no run reads or writes it by its path alone.
+            Report {
+                status: Some(Status::Error),
+                messages: vec![Message::FileUnavailable],
+            }
+        } else if stopped {
             Report {
                 status: Some(Status::Error),
                 messages: vec![Message::CertChanged],
@@ -1158,11 +1404,7 @@ impl Session {
                 },
             }
         };
-        // SYN-03.8: the password given is for this run only.
-        let _ = self.with_draft_state(id, |_, s| {
-            s.sync_given = None;
-            Ok(())
-        });
+        wipe();
         self.sync_with(|i| {
             if report.messages.contains(&Message::CertChanged) {
                 i.stopped.insert(link.server.clone());
@@ -1183,6 +1425,10 @@ impl Session {
                 o.ask_key = report.status == Some(Status::NeedsPassword)
                     && (asked || was != Some(Status::NeedsPassword));
                 if report.status.is_some() || !report.messages.is_empty() {
+                    o.alert = alerts(o.report.as_ref(), &report, asked);
+                    // C1-03: the report's run gets the next number of the session.
+                    i.runs_done = i.runs_done.saturating_add(1);
+                    o.run = i.runs_done;
                     let status = report
                         .status
                         .or_else(|| o.report.as_ref().and_then(|old| old.status))
@@ -1214,6 +1460,7 @@ impl Session {
         };
         Some(SyncState {
             vault: id,
+            server: address.to_owned(),
             status,
             synced_at: open.synced_at,
             messages: open
@@ -1223,8 +1470,25 @@ impl Session {
                 .map(|m| message(m, &name, address))
                 .collect(),
             ask_key: open.ask_key,
+            run: open.run,
+            alert: open.alert,
         })
     }
+}
+
+/// SYN-03.10, SYN-03.13 (E16-S9 round 3, R1): whether the run that reported
+/// `new` shows its message box. It does when it has a message and the user
+/// asked for the run (Sync now, an unlock, the key sheet's Open), or when its
+/// messages differ from those of `old`, the vault's report before it (none
+/// before, or a run that ended well, counts as different). A run of the
+/// 60-second timer or of a save that ends the same way again shows its words
+/// in the status line only: a lasting failure's box shows once per failure.
+fn alerts(old: Option<&Report>, new: &Report, asked: bool) -> bool {
+    !new.messages.is_empty()
+        && (asked
+            || old.is_none_or(|old| {
+                matches!(old.status, Some(Status::Synced(_))) || old.messages != new.messages
+            }))
 }
 
 #[uniffi::export]
@@ -1271,6 +1535,34 @@ impl Session {
             i.save();
         });
         Ok(())
+    }
+
+    /// E16-S9 round 2 (C1-11), SYN-01.2, SYN-04.2: Add a server's Cancel
+    /// after a failed sign-up. Removes the server at `address` that this Mac
+    /// added and has no account or link on: its pin and its client go, so
+    /// nothing is left half added.
+    ///
+    /// # Errors
+    /// `Refused` when no server is at `address`, or this Mac has an account
+    /// or a link there.
+    pub fn sync_remove_server(&self, address: String) -> Result<(), LarsalError> {
+        let (base, _) =
+            client::parse_address(&address).ok_or_else(|| failure(Fail::Address, &address))?;
+        self.sync_with(|i| {
+            let Some(n) = i.state.servers.iter().position(|s| s.address == base) else {
+                return Err(refused("Add this server first."));
+            };
+            if i.state.servers[n].account.is_some()
+                || i.state.links.iter().any(|l| l.server == base)
+            {
+                return Err(refused("This Mac has an account on this server."));
+            }
+            i.state.servers.remove(n);
+            i.servers.remove(&base);
+            i.stopped.remove(&base);
+            i.save();
+            Ok(())
+        })
     }
 
     /// SYN-04.2, LD-325 (5) (a): a new account on the server at `address`
@@ -1367,6 +1659,7 @@ impl Session {
         let sha = larsal_sync::sync::hash(&bytes);
         let records = self.retired_records(root);
         let link = Link {
+            bookmark: Vec::new(),
             server: base,
             vault_id,
             file,
@@ -1374,6 +1667,7 @@ impl Session {
             highest: version,
             server_sha: sha,
             local_sha: sha,
+            saved_sha: None,
             seen,
         };
         self.with_open(vault, |v, p, _| {
@@ -1393,22 +1687,32 @@ impl Session {
             }
             transfer.release(i);
             i.state.keep_retired(root, &records);
+            // LD-355: the user's own choice in this launch; the app keeps its
+            // bookmark next (`sync_keep_bookmark`).
+            i.reached.insert(link.file.clone());
             i.state.links.push(link);
             i.save();
             let now = i.clock.now_ms();
+            // C1-03: the first upload is a run of its own number.
+            i.runs_done = i.runs_done.saturating_add(1);
+            let run = i.runs_done;
             let open = i.vaults.get_mut(&vault).map(|o| {
                 o.report = Some(Report {
                     status: Some(Status::Synced(now)),
                     messages: Vec::new(),
                 });
                 o.synced_at = Some(now);
+                o.run = run;
             });
             Ok(SyncState {
                 vault,
+                server: address.clone(),
                 status: SyncStatus::Synced,
                 synced_at: open.map(|()| now),
                 messages: Vec::new(),
                 ask_key: false,
+                run,
+                alert: false,
             })
         })
     }
@@ -1564,6 +1868,7 @@ impl Session {
         let file = real.to_string_lossy().into_owned();
         let framed = larsal_format::integrity::exact_frame(&r.body, &Limits::DEFAULT);
         let link = Link {
+            bookmark: Vec::new(),
             server: base.clone(),
             vault_id: id,
             file: file.clone(),
@@ -1571,6 +1876,7 @@ impl Session {
             highest: version,
             server_sha: sha,
             local_sha: sha,
+            saved_sha: None,
             // Nothing seen yet: the first run's unlock gives the measures.
             seen: Measures {
                 newest: Time(0),
@@ -1594,6 +1900,8 @@ impl Session {
                 label: part_label(&base, id),
             });
             if framed {
+                // LD-355: the save panel's choice in this launch, as a put's.
+                i.reached.insert(link.file.clone());
                 i.state.links.push(link);
             }
             i.save();
@@ -1735,6 +2043,12 @@ impl Session {
     /// it once at launch, before the first unlock; the first
     /// [`Session::sync_tick`] does it too. Before it, a linked vault does not open.
     pub fn sync_start(&self) {
+        #[cfg(all(not(test), feature = "test-seams"))]
+        if seam::on() {
+            let _ = PART_READ.set(seam::read);
+            let _ = PART_KEEP.set(seam::keep);
+            return;
+        }
         #[cfg(not(test))]
         let _ = PART_READ.set(larsal_platform::device_key::part_get);
         #[cfg(not(test))]
@@ -1779,6 +2093,10 @@ impl Session {
         for id in due {
             self.sync_run(id);
         }
+        // C1-03: a test holds the tick here, its runs recorded, and reads the
+        // states as the app's 250 ms watch does before the tick gives them.
+        #[cfg(feature = "test-seams")]
+        crate::sync_seam::after_runs(self);
         self.sync_with(|i| {
             let ids: Vec<u64> = i.vaults.keys().copied().collect();
             ids.into_iter()
@@ -1804,6 +2122,208 @@ impl Session {
             let address = i.link_of(open).map(|n| i.state.links[n].server.clone());
             self.sync_view(vault, open, address.as_deref())
         })
+    }
+
+    /// The server the unlocked vault `vault` is linked to (Vault Settings ›
+    /// Sync); `nil` when it is not linked.
+    pub fn sync_server(&self, vault: u64) -> Option<String> {
+        self.sync_with(|i| {
+            let open = i.vaults.get(&vault)?;
+            i.link_of(open).map(|n| i.state.links[n].server.clone())
+        })
+    }
+
+    /// SYN-03.12, SYN-03.2: whether the open vault's file is linked or has a
+    /// key-file part kept for sync, locked or not: Vault Settings shows
+    /// "Kept for sync" and the unlock form "Key part kept for sync".
+    pub fn sync_kept(&self, vault: u64) -> bool {
+        let file = self.with_share(vault, |slot| slot.path.to_path_buf());
+        file.is_ok_and(|file| self.sync_has_part(&file)) || self.sync_linked(vault)
+    }
+
+    /// The servers this Mac added, by address (Settings › Sync).
+    pub fn sync_servers(&self) -> Vec<String> {
+        self.sync_with(|i| i.state.servers.iter().map(|s| s.address.clone()).collect())
+    }
+
+    /// SYN-03.3, LD-355: from now on a link runs only after this launch
+    /// resolved its bookmark (or the user chose its file in this launch, at a
+    /// put or a download). The app calls it once at launch; a path alone never
+    /// stands in for a bookmark.
+    pub fn sync_require_bookmarks(&self) {
+        self.sync_with(|i| i.need_bookmarks = true);
+    }
+
+    /// SYN-03.3, LD-355: every link's file and bookmark, for the app to resolve.
+    pub fn sync_bookmarks(&self) -> Vec<SyncBookmark> {
+        self.sync_with(|i| {
+            i.state
+                .links
+                .iter()
+                .map(|l| SyncBookmark {
+                    file: l.file.clone(),
+                    bookmark: l.bookmark.clone(),
+                })
+                .collect()
+        })
+    }
+
+    /// SYN-03.3, LD-355: the app resolved the bookmark of the link at `file` to
+    /// the path `now` (where the file is now, moved or renamed or not) and gives
+    /// `bookmark`: the same bytes, a fresh one for a stale bookmark, or the first
+    /// one after a put or a download. Kept in the state, and the file's part
+    /// pointer follows it; the link runs from `now` from here on.
+    ///
+    /// C1-15: the way back from `MSG-SYNC-FILE-UNAVAILABLE` is the user's
+    /// choice of the file again (the status line's Choose File...); the
+    /// launch's follow of a moved file gives a new place too. A place other
+    /// than `file` must hold this vault's own file: its SHA-256 equals the
+    /// bytes this unlock last opened or wrote (while the vault at `file` is
+    /// unlocked), the bytes the link last synced, or the bytes Larsal last
+    /// saved to it (E16-S9 round 3, R2). Another vault's file, an older or
+    /// changed copy and a file that does not read are refused, and the link
+    /// stays as it was. The check covers a new place only: at the link's own
+    /// path (`now` is `file`) nothing is compared here, and the run's check
+    /// of SYN-03.5 step 2 is the guard, so a file there that is not this
+    /// vault sends nothing (R3).
+    ///
+    /// # Errors
+    /// `Refused` when no link names `file`, `bookmark` is empty or too long,
+    /// another link names `now`, or the file at `now` is not this vault's.
+    pub fn sync_keep_bookmark(
+        &self,
+        file: String,
+        now: String,
+        bookmark: Vec<u8>,
+    ) -> Result<(), LarsalError> {
+        if bookmark.is_empty()
+            || bookmark.len() > larsal_sync::state::MAX_BOOKMARK
+            || now.is_empty()
+        {
+            return Err(refused(
+                "macOS gave no usable bookmark for this vault's file.",
+            ));
+        }
+        let moved = (now != file).then(|| (file_sha(&now), self.sync_unlock_proven(&file)));
+        self.sync_with(|i| {
+            let Some(n) = i.state.links.iter().position(|l| l.file == file) else {
+                return Err(refused("This file is not linked to a server."));
+            };
+            if now != file && i.state.links.iter().any(|l| l.file == now) {
+                return Err(refused("Another linked vault is at that place."));
+            }
+            if let Some((sha, proven)) = moved {
+                let Some(sha) = sha else {
+                    return Err(refused("Larsal cannot read that file."));
+                };
+                // R2 (C1R2-F1): the bytes this unlock opened or wrote, the
+                // bytes the link last synced, or the bytes Larsal last saved
+                // to it; each compare in constant time, every one made.
+                let link = &i.state.links[n];
+                let ours = [proven, Some(link.local_sha), link.saved_sha]
+                    .into_iter()
+                    .flatten()
+                    .fold(false, |hit, want| {
+                        hit | larsal_crypto::secret::ct_eq(&sha, &want)
+                    });
+                if !ours {
+                    return Err(refused(
+                        "That file is not this vault as Larsal last opened, saved or synced it. \
+                         Choose the vault's own file.",
+                    ));
+                }
+            }
+            if let Some(link) = i.state.links.get_mut(n) {
+                link.file.clone_from(&now);
+                link.bookmark = bookmark;
+            }
+            if now != file {
+                i.state.parts.retain(|p| p.file != now);
+                for p in i.state.parts.iter_mut().filter(|p| p.file == file) {
+                    p.file.clone_from(&now);
+                }
+                i.reached.remove(&file);
+            }
+            i.reached.insert(now);
+            i.save();
+            Ok(())
+        })
+    }
+
+    /// SYN-03.3, LD-355: macOS did not resolve the bookmark of the link at
+    /// `file` (the file is gone, or its access was revoked): it does not run in
+    /// this launch, and its open vault's status says so (`MSG-SYNC-FILE-UNAVAILABLE`).
+    pub fn sync_bookmark_unavailable(&self, file: String) {
+        self.sync_with(|i| i.reached.remove(&file));
+    }
+
+    /// SYN-03.15 (T25): Stop syncing. Removes this Mac's link of the open vault
+    /// `vault` and nothing else: the vault keeps its key, its key-file part
+    /// stays in the device store with its pointer, and the server copy stays.
+    ///
+    /// # Errors
+    /// `UnknownVault`, `Locked`; `Refused` when the vault is not linked.
+    pub fn sync_stop(&self, vault: u64) -> Result<(), LarsalError> {
+        let (path, root) =
+            self.with_open(vault, |v, path, _| Ok((path.to_path_buf(), v.root.uuid)))?;
+        let file = path.to_string_lossy().into_owned();
+        self.sync_with(|i| {
+            let before = i.state.links.len();
+            i.state
+                .links
+                .retain(|l| !(l.file == file && l.root == root));
+            if i.state.links.len() == before {
+                return Err(refused("This vault is not synced."));
+            }
+            i.reached.remove(&file);
+            i.save();
+            if let Some(o) = i.vaults.get_mut(&vault) {
+                o.report = None;
+                o.synced_at = None;
+                o.ask_key = false;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// E16-S9 (R3): what sync_seam.rs reaches of a session's sync, in a debug core
+/// built with `test-seams` only: a server's cached client and this Mac's account
+/// entry there, an open vault's link and the key-file part the device store holds
+/// for it.
+#[cfg(feature = "test-seams")]
+impl Session {
+    /// The cached client of `address`, made as a run makes it, and this Mac's
+    /// account entry on that server.
+    pub(crate) fn sync_seam_client(
+        &self,
+        address: &str,
+    ) -> Result<(Arc<Mutex<Client>>, Account), LarsalError> {
+        let client = self.sync_client(address)?;
+        let account = self
+            .sync_with(|i| i.state.server(address).and_then(|s| s.account.clone()))
+            .ok_or_else(|| refused("Sign up on this server first."))?;
+        Ok((client, account))
+    }
+
+    /// The server and the server vault of the open vault `vault`'s link, and the
+    /// key-file part the device store holds for it.
+    pub(crate) fn sync_seam_link(
+        &self,
+        vault: u64,
+    ) -> Result<(String, VaultId, SecretBytes), LarsalError> {
+        let (server, id) = self
+            .sync_with(|i| {
+                let open = i.vaults.get(&vault)?;
+                let n = i.link_of(open)?;
+                let l = &i.state.links[n];
+                Some((l.server.clone(), l.vault_id))
+            })
+            .ok_or_else(|| refused("This vault is not on a server."))?;
+        let part = self
+            .part_get(&part_label(&server, id))
+            .ok_or_else(|| refused("No key-file part is kept for this vault."))?;
+        Ok((server, id, part))
     }
 }
 

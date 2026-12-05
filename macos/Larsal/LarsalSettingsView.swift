@@ -22,7 +22,20 @@ struct LarsalSettingsView: View {
         .foregroundStyle(Tok.text)
         .frame(minWidth: 760, minHeight: 520)
         .background(Tok.ground)
+        .overlay {
+            // E16-S9: Add a server over the window (mockup `.scrim`).
+            if let add = model.addServer {
+                ZStack(alignment: .top) {
+                    Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
+                    AddServerCard(model: add) { model.addServer = nil }.padding(.top, 52)
+                }
+            }
+        }
         .onExitCommand {
+            guard model.addServer == nil else {
+                model.addServer = nil
+                return
+            }
             model.cancel()
             cancel()
         }
@@ -160,6 +173,7 @@ struct LarsalSettingsPageView: View {
             case .browser: LarsalSettingsBrowserPage(model: model)
             case .ssh: LarsalSettingsSshPage(model: model)
             case .share: LarsalSettingsSharePage(model: model)
+            case .sync: LarsalSettingsSyncPage(model: model)
             case .keys: LarsalSettingsShortcutsPage(model: model)
             }
         }

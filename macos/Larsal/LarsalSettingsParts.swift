@@ -3,11 +3,17 @@ import LarsalCore
 import ServiceManagement
 import SwiftUI
 
-/// The settings window's pages (mockup `SETTINGS`), in the mockup's order.
+/// The settings window's pages (mockup `SETTINGS`), in the mockup's order;
+/// Sync after Shared Groups (E16-S8's `SET8`).
 enum LarsalSettingsPage: String, CaseIterable, Identifiable {
-    case general, security, autoType, browser, ssh, share, keys
+    case general, security, autoType, browser, ssh, share, sync, keys
 
     var id: String { rawValue }
+
+    /// The pages the window lists: no Sync page in a core without sync (C1-01).
+    static func shown(sync: Bool = SyncModel.available) -> [Self] {
+        allCases.filter { sync || $0 != .sync }
+    }
 
     var title: String {
         switch self {
@@ -17,6 +23,7 @@ enum LarsalSettingsPage: String, CaseIterable, Identifiable {
         case .browser: "Browser Integration"
         case .ssh: "SSH Agent"
         case .share: "Shared Groups"
+        case .sync: "Sync"
         case .keys: "Shortcuts"
         }
     }
@@ -30,6 +37,7 @@ enum LarsalSettingsPage: String, CaseIterable, Identifiable {
         case .browser: ("teal", "globe-simple")
         case .ssh: ("graphite", "terminal-window")
         case .share: ("green", "share-network")
+        case .sync: ("cyan", "arrows-clockwise")
         case .keys: ("purple", "command")
         }
     }
@@ -99,6 +107,7 @@ extension LarsalSettingsPage {
             "Program approvals",
         ],
         .share: ["Allow import", "Allow export", "Hide sync success messages"],
+        .sync: ["Sync with your own server", "Server"],
         .keys: LarsalSettingsShortcuts.groups.flatMap { [$0.title] + $0.items.map(\.title) },
     ]
 

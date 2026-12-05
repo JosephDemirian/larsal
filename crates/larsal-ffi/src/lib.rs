@@ -37,6 +37,15 @@ pub mod ssh;
 pub mod start;
 #[cfg(feature = "sync")]
 pub mod sync;
+// E16-S9 (C1-01): the same exports in a build without sync or its seams.
+#[cfg(not(feature = "sync"))]
+#[path = "sync_off.rs"]
+pub mod sync;
+#[cfg(feature = "test-seams")]
+pub mod sync_seam;
+#[cfg(not(feature = "test-seams"))]
+#[path = "sync_seam_off.rs"]
+pub mod sync_seam;
 #[cfg(test)]
 mod test_dir;
 pub mod vault_settings;

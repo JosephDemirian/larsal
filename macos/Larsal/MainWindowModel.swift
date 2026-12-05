@@ -41,6 +41,7 @@ final class MainWindowModel {
     var files: FileFlow?  // Encrypt File and Decrypt File (FIL-02, FileFlow.swift)
     /// The View menu's settings (APP-08.8, ViewOptions.swift).
     let view = ViewOptions()
+    var sync: SyncModel?  // E16-S9: the app's sync (AppDelegate); tests give their own
     /// Brings the window forward when a lock or a quit asks (F-122); tests
     /// put recording rules here.
     @ObservationIgnored var rules = WindowRules.shared

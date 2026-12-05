@@ -25,6 +25,9 @@ final class UnlockModel {
     /// which comes with E6-S3; until then a vault always starts with the
     /// password form.
     var touchForm = false
+    /// SYN-03.2 (E16-S9): the unlock takes the key-file part from this Mac's
+    /// device store, so the key file row reads "Key part kept for sync".
+    let keptForSync: Bool
     /// UL-KEY: a path, shown in clear (APP-06.7).
     var keyFile = "" {
         didSet { if keyFile != oldValue { message = nil } }
@@ -62,6 +65,7 @@ final class UnlockModel {
         self.session = session
         self.vault = vault
         self.onChange = onChange
+        keptForSync = SyncModel.available && session.syncKept(vault: vault.id)
         message = try? session.takeMessage(vault: vault.id)
         if message == nil {
             Task { await checkHeader() }

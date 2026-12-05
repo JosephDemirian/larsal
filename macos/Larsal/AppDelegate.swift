@@ -32,6 +32,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // E16-S9: sync connects its device store and resolves the links'
+        // bookmarks once, before the first unlock (SYN-03.2, LD-355).
+        // C1-01 (SN-05): a core without sync has no sync model: no server
+        // part shows and no sync timer runs.
+        let sync = SyncModel(session: window.session)
+        if sync.hasSync {
+            sync.start()
+            window.sync = sync
+            sync.startTicking()
+            #if DEBUG
+                SyncProbe.startIfAsked(sync)
+            #endif
+        }
         // APP-09.1 steps 11 to 13; from here the instance channel answers.
         FileAccess.launch { launchFinished(events: WindowEvents(window: window)) }
         window.refresh()

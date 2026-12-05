@@ -106,6 +106,9 @@
 				ShareModel.swift,
 				ShareViews.swift,
 				SidebarView.swift,
+				SyncModel.swift,
+				SyncPages.swift,
+				SyncViews.swift,
 				SshKeyUse.swift,
 				Theme.swift,
 				UnlockKeys.swift,
@@ -415,6 +418,7 @@
 		A50000000000000000000B03 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Larsal.entitlements; /* E16-S9, LD-355: security-scoped bookmarks */
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -440,6 +444,7 @@
 			buildSettings = {
 				ARCHS = arm64; /* until the x86_64 slice, E14 */
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO; /* no get-task-allow in Release */
+				CODE_SIGN_ENTITLEMENTS = Larsal.entitlements; /* E16-S9, LD-355: security-scoped bookmarks */
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;

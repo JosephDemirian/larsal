@@ -168,6 +168,16 @@ pub(crate) async fn put(
         }
         (Precondition::Update(_), None) => false,
     };
+    #[cfg(any(test, feature = "test-seams"))]
+    let may = may
+        && blobs
+            .refuse
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_err();
     if !may {
         return precondition_failed();
     }

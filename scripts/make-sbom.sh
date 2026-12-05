@@ -31,7 +31,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/larsal-sbom.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 tree() { cargo tree --offline --locked -e normal --target aarch64-apple-darwin --prefix depth -f '{p}' "$@"; }
 tree -p larsal-cli >"$tmp/larsal.txt"
-tree -p larsal-ffi --features net >"$tmp/Larsal.app.txt"
+tree -p larsal-ffi --features net,sync >"$tmp/Larsal.app.txt"
 cargo metadata --offline --locked --all-features --format-version 1 --filter-platform aarch64-apple-darwin >"$tmp/meta.json"
 python3 -I - "$tmp" "$out" "$(rustc --print sysroot)" "$(rustc --version)" <<'PY'
 import datetime, json, os, re, shutil, sys

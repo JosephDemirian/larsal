@@ -30,6 +30,7 @@ struct VaultSettingsWindow: View {
                         case .history: SettingsHistory(model: model)
                         case .browser: SettingsBrowser(model: model)
                         case .shares: SettingsShares(model: model)
+                        case .sync: SettingsSync(model: model)
                         }
                     }
                     .padding(.horizontal, 24)
@@ -64,7 +65,7 @@ struct VaultSettingsWindow: View {
             .padding(.horizontal, 8)
             .padding(.bottom, 14)
             .accessibilityElement(children: .combine)
-            ForEach(VaultSettingsModel.Page.allCases) { page in
+            ForEach(VaultSettingsModel.Page.shown()) { page in
                 SidebarItem(
                     title: page.title, current: model.page == page,
                     lead: AnyView(Tile(color: Tok.tileColor(page.tile.color), glyph: page.tile.glyph))
@@ -180,8 +181,11 @@ private struct SettingsGeneral: View {
                                 SwatchChoice(name: name, isOn: model.swatch == name) { model.setColour(name) }
                             }
                         }
+                        // MOD-12.4, LD-427 (C1-05): not on a vault on a server.
+                        .disabled(!model.publicLooksApply)
                     })
                 RowBox(rows: [swatches])
+                SyncHelp(text: model.publicNotice)
             }
             SetGroup(title: "File") {
                 let view = model.view
@@ -238,25 +242,7 @@ struct CredentialRows: View {
                 ) {
                     Button("Change…", action: model.askPassword).buttonStyle(Btn(size: .small))
                 }),
-            AnyView(
-                SRow(title: "Key file", detail: view?.keyFile ?? "No key file") {
-                    HStack(spacing: 8) {
-                        Button("Change…") { model.keyMenu.toggle() }.buttonStyle(Btn(size: .small))
-                            .popover(isPresented: Bindable(model).keyMenu, arrowEdge: .bottom) {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    MenuItem(
-                                        lead: .glyph("file-plus"), title: "New Key File…",
-                                        action: model.askCreateKeyFile)
-                                    MenuItem(
-                                        lead: .glyph("folder-open"), title: "Choose Key File…",
-                                        action: model.pickKeyFile)
-                                }
-                                .padding(6)
-                                .frame(minWidth: 200)
-                            }
-                        RedButton(title: "Remove", action: model.removeKeyFile).disabled(view?.keyFile == nil)
-                    }
-                }),
+            model.keptForSync ? AnyView(KeptForSyncRow(model: model)) : keyFileRow(view),
             AnyView(
                 MarkRow(title: "Security key", detail: model.securityKeyText) {
                     BrandMark(brand: "yubico")
@@ -278,6 +264,30 @@ struct CredentialRows: View {
                 }),
         ])
     }
+
+    /// The key file row; a synced vault's part reads Kept for sync instead
+    /// (KeptForSyncRow, SYN-03.12).
+    private func keyFileRow(_ view: VaultSettingsView?) -> AnyView {
+        AnyView(
+            SRow(title: "Key file", detail: view?.keyFile ?? "No key file") {
+                HStack(spacing: 8) {
+                    Button("Change…") { model.keyMenu.toggle() }.buttonStyle(Btn(size: .small))
+                        .popover(isPresented: Bindable(model).keyMenu, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                MenuItem(
+                                    lead: .glyph("file-plus"), title: "New Key File…",
+                                    action: model.askCreateKeyFile)
+                                MenuItem(
+                                    lead: .glyph("folder-open"), title: "Choose Key File…",
+                                    action: model.pickKeyFile)
+                            }
+                            .padding(6)
+                            .frame(minWidth: 200)
+                        }
+                    RedButton(title: "Remove", action: model.removeKeyFile).disabled(view?.keyFile == nil)
+                }
+            })
+    }
 }
 
 private struct SettingsSecurity: View {
@@ -294,7 +304,10 @@ private struct SettingsSecurity: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            SetGroup(title: "Credentials") { CredentialRows(model: model) }
+            SetGroup(title: "Credentials") {
+                CredentialRows(model: model)
+                if model.keptForSync { SyncHelp(text: VaultSettingsModel.keptForSyncHelp) }
+            }
             SetGroup(title: "Encryption") {
                 VStack(alignment: .leading, spacing: 0) {
                     EncryptionRows(

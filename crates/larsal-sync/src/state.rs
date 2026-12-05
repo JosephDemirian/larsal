@@ -77,10 +77,13 @@ pub struct Link {
     pub server: String,
     /// The server vault.
     pub vault_id: VaultId,
-    /// The local file's path.
-    // ponytail: a path, not yet a security-scoped bookmark; the sandbox
-    // bookmark comes with the screens (E16-S9).
+    /// The local file's path: where [`Link::bookmark`] last resolved.
     pub file: String,
+    /// The local file as the app's security-scoped bookmark (SYN-03.3,
+    /// LD-355): made by macOS from the user's own choice, opaque here, and
+    /// empty when none was kept. Larsal's app runs a link only after this
+    /// launch resolved it; a path alone never stands in for it.
+    pub bookmark: Vec<u8>,
     /// The vault's root group id.
     pub root: Uuid,
     /// The highest version seen; only moves up.
@@ -90,6 +93,13 @@ pub struct Link {
     /// The SHA-256 of the local file after the last run that left the
     /// server and this Mac with the same content.
     pub local_sha: [u8; 32],
+    /// E16-S9 round 3 (R2, C1R2-F1): the SHA-256 of the bytes Larsal last
+    /// wrote to the linked file on this Mac, written at each completed write
+    /// of that file: the user's save and the run's merge save (round 4, Q1,
+    /// C1R3-F1); `None` in a state written before it (or before a write).
+    /// Choose File... and the launch's follow of a moved file take a new
+    /// place that holds them (SYN-03.3).
+    pub saved_sha: Option<[u8; 32]>,
     /// The last server version this Mac accepted or uploaded; its newest
     /// change time only moves up.
     pub seen: Measures,
@@ -285,6 +295,25 @@ fn unhex<const N: usize>(v: &Value) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The bytes of a bookmark: lower-case hex of 1 to [`MAX_BOOKMARK`] bytes.
+fn unhex_bytes(v: &Value) -> Option<Vec<u8>> {
+    let text = v.as_str()?;
+    if text.is_empty()
+        || text.len() % 2 != 0
+        || text.len() > MAX_BOOKMARK.checked_mul(2)?
+        || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
+/// The longest bookmark the state keeps: macOS makes them of about 1 KiB.
+pub const MAX_BOOKMARK: usize = 64 * 1024;
+
 fn id_of(v: &Value) -> Option<VaultId> {
     VaultId::parse(v.as_str()?)
 }
@@ -332,10 +361,16 @@ fn link_json(l: &Link) -> Value {
     m.insert("server".into(), l.server.clone().into());
     m.insert("vault_id".into(), l.vault_id.to_string().into());
     m.insert("file".into(), l.file.clone().into());
+    if !l.bookmark.is_empty() {
+        m.insert("bookmark".into(), hex(&l.bookmark).into());
+    }
     m.insert("root".into(), hex(&l.root.0).into());
     m.insert("highest".into(), l.highest.into());
     m.insert("server_sha".into(), hex(&l.server_sha).into());
     m.insert("local_sha".into(), hex(&l.local_sha).into());
+    if let Some(saved) = &l.saved_sha {
+        m.insert("saved_sha".into(), hex(saved).into());
+    }
     m.insert("newest".into(), l.seen.newest.0.into());
     m.insert(
         "version".into(),
@@ -350,10 +385,12 @@ fn link_of(v: &Value) -> Option<Link> {
         "server",
         "vault_id",
         "file",
+        "bookmark",
         "root",
         "highest",
         "server_sha",
         "local_sha",
+        "saved_sha",
         "newest",
         "version",
         "kdf",
@@ -368,10 +405,18 @@ fn link_of(v: &Value) -> Option<Link> {
         server: m.get("server")?.as_str()?.to_owned(),
         vault_id: id_of(m.get("vault_id")?)?,
         file: m.get("file")?.as_str()?.to_owned(),
+        bookmark: match m.get("bookmark") {
+            None => Vec::new(),
+            Some(b) => unhex_bytes(b)?,
+        },
         root: Uuid(unhex(m.get("root")?)?),
         highest: m.get("highest")?.as_u64().filter(|h| *h >= 1)?,
         server_sha: unhex(m.get("server_sha")?)?,
         local_sha: unhex(m.get("local_sha")?)?,
+        saved_sha: match m.get("saved_sha") {
+            None => None,
+            Some(s) => Some(unhex(s)?),
+        },
         seen: Measures {
             newest: Time(m.get("newest")?.as_i64()?),
             version,
@@ -427,10 +472,12 @@ mod tests {
                 server: "https://127.0.0.1:8443".into(),
                 vault_id: VaultId::from_bytes([3; 16]),
                 file: "/tmp/demo.larsalvault".into(),
+                bookmark: vec![0x62, 0x6f, 0x6f, 0x6b],
                 root: Uuid([5; 16]),
                 highest: 3,
                 server_sha: [6; 32],
                 local_sha: [9; 32],
+                saved_sha: None,
                 seen: Measures {
                     newest: Time(63_900_000_000),
                     version: FileVersion { major: 4, minor: 1 },
@@ -533,5 +580,80 @@ mod tests {
         assert!(!s.keep_retired(Uuid([5; 16]), std::slice::from_ref(&record)));
         assert!(s.keep_retired(Uuid([6; 16]), &[record]));
         assert_eq!(s.retired.len(), 2);
+    }
+
+    /// SYN-03.3, LD-355: a link keeps its file's bookmark as the app gave it;
+    /// a link E16-S7b wrote, with none, still reads with none; a bookmark
+    /// that is not lower-case hex of 1 to 64 KiB is a bad file, never read
+    /// as none.
+    #[test]
+    fn syn03_3_ld355_link_keeps_its_bookmark() {
+        let s = sample();
+        let good = json::to_string(&s.to_json());
+        assert!(good.contains(r#""bookmark":"626f6f6b""#), "{good}");
+        assert_eq!(
+            State::read(good.as_bytes()).unwrap().links[0].bookmark,
+            b"book"
+        );
+        let none = good.replacen(r#""bookmark":"626f6f6b","#, "", 1);
+        assert_ne!(none, good);
+        assert!(
+            State::read(none.as_bytes()).unwrap().links[0]
+                .bookmark
+                .is_empty()
+        );
+        let mut empty = s.clone();
+        empty.links[0].bookmark.clear();
+        assert!(!json::to_string(&empty.to_json()).contains("bookmark"));
+        let long = format!(r#""bookmark":"{}""#, "00".repeat(MAX_BOOKMARK + 1));
+        for to in [
+            r#""bookmark":"""#,
+            r#""bookmark":"626F6F6B""#,
+            r#""bookmark":"626""#,
+            &long,
+        ] {
+            let bad = good.replacen(r#""bookmark":"626f6f6b""#, to, 1);
+            assert_eq!(
+                State::read(bad.as_bytes()),
+                None,
+                "{}",
+                &to[..to.len().min(40)]
+            );
+        }
+        let most = good.replacen(
+            r#""bookmark":"626f6f6b""#,
+            &format!(r#""bookmark":"{}""#, "00".repeat(MAX_BOOKMARK)),
+            1,
+        );
+        assert_eq!(
+            State::read(most.as_bytes()).unwrap().links[0]
+                .bookmark
+                .len(),
+            MAX_BOOKMARK
+        );
+    }
+
+    /// E16-S9 round 3 (R2, C1R2-F1), SYN-03.3: a link keeps the SHA-256 of
+    /// the bytes Larsal last saved to its file; a state written before it
+    /// reads with none, and one that is not 32 bytes of lower-case hex is a
+    /// bad file, never read as none.
+    #[test]
+    fn syn03_3_c1r2_f1_a_link_keeps_the_hash_last_saved() {
+        let mut s = sample();
+        let old = json::to_string(&s.to_json());
+        assert!(!old.contains("saved_sha"), "{old}");
+        assert_eq!(
+            State::read(old.as_bytes()).unwrap().links[0].saved_sha,
+            None
+        );
+        s.links[0].saved_sha = Some([0x5e; 32]);
+        let good = json::to_string(&s.to_json());
+        let saved = format!(r#""saved_sha":"{}""#, "5e".repeat(32));
+        assert!(good.contains(&saved), "{good}");
+        assert_eq!(State::read(good.as_bytes()), Some(s));
+        for value in ["\"\"", "\"5E\"", "null"] {
+            let bad = good.replacen(&saved, &format!(r#""saved_sha":{value}"#), 1);
+            assert_eq!(State::read(bad.as_bytes()), None, "{value}");
+        }
     }
 }

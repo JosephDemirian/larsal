@@ -25,6 +25,8 @@ final class LarsalSettingsModel {
     private var forward: [LarsalSettingsPage] = []
     /// The nav's search field.
     var query = ""
+    /// E16-S9: the Add a server sheet over the window.
+    var addServer: AddServerModel?
     /// APP-01.12 and failed actions: the error shown on the page.
     var error: String?
     /// The SSH page's setup (frame `ssh-agent`, MI06-32): the socket of
@@ -323,15 +325,6 @@ final class LarsalSettingsModel {
         page = next
     }
 
-    /// The pages whose title or rows hold the search words.
-    var visiblePages: [LarsalSettingsPage] {
-        let words = query.trimmingCharacters(in: .whitespaces)
-        guard !words.isEmpty else { return LarsalSettingsPage.allCases }
-        return LarsalSettingsPage.allCases.filter { page in
-            ([page.title] + page.words).contains { $0.localizedCaseInsensitiveContains(words) }
-        }
-    }
-
     /// APP-01.31: the status row, asked off the main thread.
     func refreshSsh() {
         sshInfo = session.sshAgentInfo()
@@ -345,6 +338,17 @@ final class LarsalSettingsModel {
             sshCopied = true
         } catch {
             self.error = Self.message(error)
+        }
+    }
+}
+
+extension LarsalSettingsModel {
+    /// The pages whose title or rows hold the search words.
+    var visiblePages: [LarsalSettingsPage] {
+        let words = query.trimmingCharacters(in: .whitespaces)
+        guard !words.isEmpty else { return LarsalSettingsPage.shown() }
+        return LarsalSettingsPage.shown().filter { page in
+            ([page.title] + page.words).contains { $0.localizedCaseInsensitiveContains(words) }
         }
     }
 }

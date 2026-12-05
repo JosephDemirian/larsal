@@ -36,10 +36,12 @@ fn link() -> Link {
         server: String::new(),
         vault_id: VaultId::from_bytes([3; 16]),
         file: "/tmp/demo.larsalvault".into(),
+        bookmark: Vec::new(),
         root: Uuid([1; 16]),
         highest: 5,
         server_sha: hash(b"v5"),
         local_sha: hash(b"local"),
+        saved_sha: None,
         seen: m(1_000, 4, 65_536),
     }
 }

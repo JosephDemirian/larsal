@@ -265,6 +265,12 @@ pub enum Message {
     LocalFile,
     /// `MSG-SYNC-SAVE-FIRST`.
     SaveFirst,
+    /// `MSG-SYNC-PART-UNREAD`: the device store gave no key-file part
+    /// (C1R5-02).
+    PartUnread,
+    /// `MSG-SYNC-FILE-UNAVAILABLE`: macOS gave no file for the link's
+    /// bookmark (SYN-03.3, LD-355).
+    FileUnavailable,
     /// `MSG-SYNC-ERROR`.
     Error,
     /// `MSG-ACCOUNT-KEYS-CHANGED` (SYN-06.6).
@@ -305,6 +311,8 @@ impl Message {
             Self::TooLarge => "MSG-SYNC-TOO-LARGE",
             Self::LocalFile => "MSG-SYNC-LOCAL-FILE",
             Self::SaveFirst => "MSG-SYNC-SAVE-FIRST",
+            Self::PartUnread => "MSG-SYNC-PART-UNREAD",
+            Self::FileUnavailable => "MSG-SYNC-FILE-UNAVAILABLE",
             Self::Error => "MSG-SYNC-ERROR",
             Self::KeysChanged => "MSG-ACCOUNT-KEYS-CHANGED",
             Self::RestoreFailed => "MSG-ACCOUNT-RESTORE-FAILED",
@@ -364,6 +372,11 @@ impl Message {
                 "This vault's file is not in the exact form Larsal writes. Save the vault in Larsal, then sync again. Nothing was uploaded."
                     .into()
             }
+            Self::PartUnread => PART_UNREAD_TEXT.into(),
+            Self::FileUnavailable => format!(
+                "macOS no longer gives Larsal the file of \"{name}\", so it was not synced. Nothing was uploaded. \
+                 Choose the file again to sync it."
+            ),
             Self::Error => {
                 format!("Sync with \"{address}\" failed. Your copy on this Mac is unchanged.")
             }
@@ -388,6 +401,10 @@ impl Message {
         }
     }
 }
+
+/// `MSG-SYNC-PART-UNREAD`'s words (SYN-03.12, C2R5-4): the way back keeps
+/// the vault file as it is now before putting back the one last synced.
+pub const PART_UNREAD_TEXT: &str = "This vault is on a server, and macOS did not give Larsal its key file kept for sync, so nothing was changed. To get it back, unlock the vault on a Mac that keeps that key file, or keep a copy of the vault file as it is now, put back the vault file as it was last synced, and unlock it with its password or hardware key and the key file you saved with Save as key file.";
 
 /// What a run ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]

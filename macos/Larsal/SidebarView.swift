@@ -205,6 +205,14 @@ struct SidebarView: View {
             .frame(height: 20)
             .padding(.horizontal, 8)
             .padding(.top, 8)
+            // E16-S9 (SYN-03.13): the sync status line of a linked vault.
+            if let sync = window.sync, let state = sync.states[model.vault.id] {
+                let id = model.vault.id
+                let open: (() -> Void)? = state.status == .needsPassword ? { sync.openKey(id) } : nil
+                SyncStatusLine(
+                    line: SyncLine(state, refused: sync.refusals[id]), open: open, choose: { sync.chooseFile(id) },
+                    syncNow: { sync.syncNow(id) })
+            }
         }
     }
 

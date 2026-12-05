@@ -183,6 +183,129 @@ pub fn larsal_server_strict() -> LarsalServer {
     }
 }
 
+/// E16-S9: Larsal's server in process on 127.0.0.1 for the app's own tests
+/// (larsal-ffi's `test-seams`): its data folder, and so its first-start
+/// certificate, under the test's own folder `data`. Unlike
+/// [`larsal_server`] it stops: [`Demo::stop`] closes its port (offline) and
+/// [`Demo::start_again`] serves the same folder on the same port.
+pub struct Demo {
+    data: PathBuf,
+    port: u16,
+    fingerprint: String,
+    /// The running server's; they hold its store, and so its folder's lock.
+    seams: Option<larsal_server::TestSeams>,
+    running: Option<(tokio::sync::oneshot::Sender<()>, thread::JoinHandle<()>)>,
+}
+
+impl Demo {
+    /// Starts the server on 127.0.0.1 with a free port and the folder `data`.
+    ///
+    /// # Errors
+    /// The server does not start, in its own words.
+    pub fn start(data: &std::path::Path) -> Result<Self, String> {
+        Self::serve(data.to_path_buf(), 0)
+    }
+
+    fn serve(data: PathBuf, port: u16) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let root = data.clone();
+        let thread = thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(Err("no runtime".to_owned()));
+                return;
+            };
+            runtime.block_on(async move {
+                let config = larsal_server::http::Config::default();
+                let server = match larsal_server::Server::start(&root, port, config).await {
+                    Ok(server) => server,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let bound = server.address().map(|a| a.port()).unwrap_or(0);
+                let printed = server.certificate().fingerprint();
+                let _ = tx.send(Ok((bound, printed, server.test_seams())));
+                let serving = tokio::spawn(server.serve());
+                let _ = stopped.await;
+                serving.abort();
+            });
+            // The runtime ends here: every connection with it, and the port closes.
+        });
+        let (port, fingerprint, seams) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|e| e.to_string())??;
+        Ok(Self {
+            data,
+            port,
+            fingerprint,
+            seams: Some(seams),
+            running: Some((stop, thread)),
+        })
+    }
+
+    /// The server's port on 127.0.0.1.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The fingerprint the server printed at its start (SYN-01.2).
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// The running server's test seams; none while it is stopped.
+    #[must_use]
+    pub fn seams(&self) -> Option<&larsal_server::TestSeams> {
+        self.seams.as_ref()
+    }
+
+    /// Whether the server serves now.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Stops the server: its port closes and every connection ends.
+    pub fn stop(&mut self) {
+        if let Some((stop, thread)) = self.running.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+        self.seams = None;
+    }
+
+    /// Serves the same folder on the same port again; `fresh_certificate`
+    /// first deletes the certificate, so the server makes another one.
+    ///
+    /// # Errors
+    /// The server does not start, in its own words.
+    pub fn start_again(&mut self, fresh_certificate: bool) -> Result<(), String> {
+        self.stop();
+        if fresh_certificate {
+            for file in ["cert.der", "key.der"] {
+                std::fs::remove_file(self.data.join("tls").join(file))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let next = Self::serve(self.data.clone(), self.port)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+impl Drop for Demo {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     crate::sync::hash(bytes)
 }
@@ -801,4 +924,49 @@ fn read_request(s: &mut impl Read) -> io::Result<Request> {
         body,
         raw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{self, Fail};
+
+    /// E16-S9 (SYN-01.2, SYN-01.13, the demo server of the app's tests): a
+    /// fingerprint read is one connection and no request in the server's own
+    /// log; the health check is its first line. Stopped, the port is offline;
+    /// started again it is the same server at the same place; with a fresh
+    /// certificate there, the old pin is refused before any request.
+    #[test]
+    fn e16s9_demo_logs_its_requests_stops_and_starts_again() {
+        let data = scratch("demo");
+        let mut demo = Demo::start(&data.0).unwrap();
+        let address = format!("https://127.0.0.1:{}", demo.port());
+        let pin = client::fingerprint(&address).unwrap();
+        assert_eq!(client::printed(&pin), demo.fingerprint());
+        assert_eq!(demo.seams().unwrap().requests(), (Vec::new(), 1));
+        let c =
+            client::Server::<larsal_platform::device_key::DeviceKey>::new(&address, pin).unwrap();
+        assert!(c.health().unwrap());
+        let (lines, _) = demo.seams().unwrap().requests();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("GET health 200 "), "{lines:?}");
+        let port = demo.port();
+        demo.stop();
+        assert!(!demo.running());
+        assert_eq!(client::fingerprint(&address), Err(Fail::Offline));
+        demo.start_again(false).unwrap();
+        assert_eq!(
+            (demo.port(), client::fingerprint(&address).unwrap()),
+            (port, pin)
+        );
+        assert!(c.health().unwrap());
+        demo.start_again(true).unwrap();
+        assert_eq!(demo.port(), port);
+        assert_ne!(client::fingerprint(&address).unwrap(), pin);
+        assert_eq!(c.health(), Err(Fail::CertChanged));
+        assert!(
+            demo.seams().unwrap().requests().0.is_empty(),
+            "no request reached it"
+        );
+    }
 }
