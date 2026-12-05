@@ -90,5 +90,20 @@
   "id": "larsal-nsird",
   "who": "Larsal only, by signing identifier: the atomic create of F-131's window listing file, ScreenProtection.swift:134",
   "line": "(allow (with report) file-write-create file-write-data file-write-unlink (require-all (regex #\"^{T}/TemporaryItems/NSIRD_Larsal_[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]($|/)\") (signing-identifier \"app.larsal.desktop.debug\")))"
+ },
+ {
+  "id": "xctest-securityserver",
+  "who": "xctest only, by signing identifier: the software test-seam device key (SecKeyCreateRandomKey with no keychain attributes, LD-317 (2)) of the E16-S9 sync tests; the CDSA software key path asks this service. No keychain item is read or written.",
+  "line": "(allow (with report) mach-lookup (require-all (global-name \"com.apple.SecurityServer\") (signing-identifier \"com.apple.xctest\")))"
+ },
+ {
+  "id": "xctest-loopback-in",
+  "who": "xctest only, by signing identifier: the E16-S9 sync tests' in-process demo server (larsal-sync test-server over larsal-server) binds and accepts on 127.0.0.1 at a port the system picks",
+  "line": "(allow (with report) network-bind network-inbound (require-all (local ip \"localhost:*\") (signing-identifier \"com.apple.xctest\")))"
+ },
+ {
+  "id": "xctest-loopback-out",
+  "who": "xctest only, by signing identifier: the E16-S9 sync tests' client connects to its own demo server on 127.0.0.1; nothing beyond loopback",
+  "line": "(allow (with report) network-outbound (require-all (remote ip \"localhost:*\") (signing-identifier \"com.apple.xctest\")))"
  }
 ]
