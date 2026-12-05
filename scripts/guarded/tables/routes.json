@@ -119,7 +119,7 @@
   "scripts/check-names.sh": "364b0f7a6d33a4ace77ef2ae5fed8d41391fc886756cba88621ed677ed486fc3",
   "scripts/check-vendor.sh": "95c1c76535edd21f1143647dab05a6a84e33ebde3d64e4783ad36419b7493c08",
   "scripts/check-server-blind.sh": "9bb6ac2ed80d291a041b49290be608784a2a1a20cbb0b3557a1e6bb1e3bebe8c",
-  "scripts/build-core.sh": "a8eb81002b67032966a22f740722d9a7b52c900e5d96cff08a50e0fe1f9d36f4",
+  "scripts/build-core.sh": "7dba754e041a431156a5e525c789ad1d9a9712fa4abe00bab66e9e0b99acb905",
   "scripts/install-swiftlint.sh": "9a924771f7e4e1cd8c2e01b6e46386c37e00724946e4bdb628c420a977b83d8e",
   "scripts/check-sync-link.sh": "6fb822815899cc3248b0576d9a21ef10297aa8e0b3271380fe2d6ab5c5521b35",
   "scripts/check-ffi-surface.sh": "963e4f2a78988103a75feed871484e7edeee4fcd540bc6a0e98a17494dd9433f"
