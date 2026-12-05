@@ -797,8 +797,7 @@ fn t08_weak_ed25519_half_is_refused() {
 /// module of larsal-crypto names ml_dsa or a composite half. E25-S3 adds one
 /// test-only function (CRY-05 T29's KEM shared secret, under its cfg line),
 /// makes T10's decapsulation count crate-wide in test builds only, and shares
-/// the decode that starts `seal`'s receiving key check crate-wide (the
-/// account keys' checks).
+/// `seal`'s receiving key check crate-wide (the account keys' checks).
 #[test]
 fn t09_no_standalone_half_in_the_api() {
     let source = include_str!("../pq.rs");
