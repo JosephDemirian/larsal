@@ -274,7 +274,7 @@ The Mac app in Swift, built from [design/mockup.html](../design/mockup.html). A 
 | `LarsalCore/Package.swift` | Local package: the generated `LarsalFFI.xcframework` as a `binaryTarget` plus the generated Swift (built in Swift 5 mode); both made by `scripts/build-core.sh` in `target/larsal-core/`, reached through the link `LarsalCore/Generated` |
 | `LarsalTests/` | Unit tests (Swift Testing) |
 | `LarsalUITests/` | UI tests (XCTest UI testing) for Mac QA, G8 |
-| `Larsal.entitlements` | Release: `keychain-access-groups` only, for quick unlock. Debug builds add `get-task-allow` |
+| `Larsal.entitlements` | `com.apple.security.files.bookmarks.app-scope` (E16-S9, LD-355): SYN-03.3's app-scoped security bookmarks for the files of synced vaults; the app is not sandboxed. Release adds `keychain-access-groups` for quick unlock (E14-S3); debug builds add `get-task-allow`. Each key sits on its own lines, so each story that adds one (E7-S6, E7-S7e, E16-S9) joins the others |
 
 Must: no secret is kept beyond Show: the view model drops the Show value on Hide, on entry change and on lock. Vault text is shown as plain `String` text, never through `LocalizedStringKey` or Markdown. Every call into Rust goes through `larsal-ffi`. The look matches the mockup.
 
@@ -439,7 +439,7 @@ Two separate sharing features (P24). E11's shared groups (INT-08, LD-262 (6)) ar
 Additions to existing crates (new files, no existing row changed):
 - `larsal-crypto`: signatures (ECDSA P-256 verify, Ed25519 sign and verify) in `sign.rs`; `hpke.rs` (HPKE base mode with CRY-04.5's classical suite, single-shot seal and open; from E25-S3 in test builds only, CRY-04.15: P8's wraps are `wrap_record.rs`'s hybrid records); `wrap.rs` (AES-256-GCM key wrap, and the two-secret key: Argon2id over the account password combined with the account secret through HKDF, P6).
 - `larsal-platform`: `device_key.rs` (the P-256 sign-in key in the Secure Enclave through `security-framework`, this device only; a software P-256 key in the data protection keychain where there is no Secure Enclave. Before W-02 gives the entitlement, neither store works (TN3137): cargo tests use a software key behind a test seam, and the app keeps a software key in the login keychain; the this-device-only checks stay open until W-02); `net.rs` gains PUT, request headers (If-Match, If-None-Match, the session token) and a pinned-certificate path for the demo server (SN-03 review).
-- `larsal-ffi`: feature `sync` (needs `net`), additive; without it no sync code is linked, so the no-network build (SN-05) remains.
+- `larsal-ffi`: feature `sync` (needs `net`), additive; without it no sync code is linked and `sync_off.rs` and `sync_seam_off.rs` keep the exported surface the same (G1: scripts/check-ffi-surface.sh), so the no-network build (SN-05) remains.
 - `scripts/check.sh`: a "server blind" line that fails when `cargo tree -p larsal-server` holds `larsal-format`, `larsal-core`, `larsal-platform`, `larsal-ffi` or `larsal-sync` (P16).
 
 ### How data flows
