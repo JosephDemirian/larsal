@@ -1231,7 +1231,14 @@ fn int10_16_a_no_secret_in_arguments_or_environment() {
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for f in std::fs::read_dir(src).unwrap() {
-        let code = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        let path = f.unwrap().path();
+        // larsal-sign (src/sign.rs, E24-S3c) is another program with its own
+        // rule, read the same way in git_sign.rs
+        // e24_s21_larsal_sign_reads_only_home_tz_and_the_debug_switches.
+        if path.ends_with("sign.rs") {
+            continue;
+        }
+        let code = std::fs::read_to_string(path).unwrap();
         for (i, _) in code.match_indices("env::var") {
             let call = &code[i..code[i..].find(')').map_or(code.len(), |e| i + e)];
             assert!(

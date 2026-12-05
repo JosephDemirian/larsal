@@ -5,6 +5,9 @@
 //! reused: MI06-01 to MI06-04, MI06-19, MI06-21, MI06-22, MI06-26, MI06-28,
 //! MI06-33 and MI06-34 ([`RETIRED`]). MI06-20, MI06-25 and MI06-32 take the
 //! own agent's words and MI06-38 and MI06-39 are new (proposed-cards.md).
+//! E24-S3b's question (INT-06.E24.19) took the words of MI06-29, MI06-30,
+//! MI06-31 and MI06-37, which are retired too (E24-S3c, finding F-952): the
+//! question's words come from `server::Question`.
 //!
 //! Guarantees: placeholders are filled in one pass, so text inside a value
 //! (an entry title, a path) is never expanded again; no message holds a
@@ -13,7 +16,7 @@
 use crate::Error;
 
 /// Every message of the card in use, by ID, rising.
-pub const MESSAGES: [(&str, &str); 28] = [
+pub const MESSAGES: [(&str, &str); 24] = [
     (
         "MI06-05",
         "This key is already loaded from another open vault, ‹vault name›. Lock that vault or remove the key there first.",
@@ -71,12 +74,6 @@ pub const MESSAGES: [(&str, &str); 28] = [
         "Removed when the vault locks / , removed after ‹n› min",
     ),
     ("MI06-27", "Shown after the key is unlocked"),
-    ("MI06-29", "Allow ‹program› to use “‹entry title›”?"),
-    (
-        "MI06-30",
-        "‹program› wants to sign in to ‹host› with this key.",
-    ),
-    ("MI06-31", "‹program› wants to sign with this key."),
     // The frame `ssh-agent` (E24 proposals): socket, setup line, Copy Setup Line.
     (
         "MI06-32",
@@ -87,11 +84,6 @@ pub const MESSAGES: [(&str, &str); 28] = [
         "MI06-36",
         "Choose the private key: an attachment or a file.",
     ),
-    // LD-175 (R06-2): the question's text for a forwarded connection.
-    (
-        "MI06-37",
-        "‹program› wants to sign in to ‹host› through a forwarded connection.",
-    ),
     // INT-06.E24.29's fixed message for a key type with no reviewed backend.
     ("MI06-38", "Key type needs a reviewed signing backend"),
     // The frame `ssh-agent`'s note (LD-385: earlier copies are disclosed).
@@ -101,11 +93,12 @@ pub const MESSAGES: [(&str, &str); 28] = [
     ),
 ];
 
-/// The system agent's messages E24-S3a retired (LD-385, LD-390). Their IDs
-/// are never reused.
-pub const RETIRED: [&str; 11] = [
+/// The system agent's messages E24-S3a retired (LD-385, LD-390), and the
+/// old question's E24-S3b replaced (INT-06.E24.19; F-952). Their IDs are
+/// never reused.
+pub const RETIRED: [&str; 15] = [
     "MI06-01", "MI06-02", "MI06-03", "MI06-04", "MI06-19", "MI06-21", "MI06-22", "MI06-26",
-    "MI06-28", "MI06-33", "MI06-34",
+    "MI06-28", "MI06-29", "MI06-30", "MI06-31", "MI06-33", "MI06-34", "MI06-37",
 ];
 
 /// The card's text for `id`, placeholders unfilled; `None` for an unknown or

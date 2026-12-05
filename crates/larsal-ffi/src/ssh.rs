@@ -53,6 +53,12 @@ pub enum SshQuestionKind {
     Unknown,
     /// ssh-unknown: Larsal did not sign; Deny only.
     Unverified,
+    /// git-approval (E24-S3c): a git signature relayed by Larsal's
+    /// larsal-sign, whose caller is unknown: Deny, Verify and Allow Once.
+    Git,
+    /// git-error (E24-S3c, INT-06.E24.29): a git signature was not made; a
+    /// notice, Close only.
+    GitError,
 }
 
 /// A question of Larsal's agent (INT-06.E24.19, frames `ssh-approval`,
@@ -76,16 +82,106 @@ pub struct SshQuestion {
     pub note: String,
     /// The verified program's name (a hint).
     pub program: String,
-    /// The verified code: signing identifier, team, code hash.
+    /// The code line: signing identifier, signer class, code hash; it says
+    /// "Verified code" only when [`Self::verified`] (E24-S3c ruling R2).
     pub code: String,
+    /// Apple's or a Developer ID's code, by a code requirement check:
+    /// only then may the window say "verified".
+    pub verified: bool,
     /// The executable path (a hint); empty when unknown.
     pub path: String,
-    /// Git: the signed message's digest, labelled.
+    /// Git: `SHA-512 payload digest: <lowercase hex>` (E24-S3c).
     pub digest: Option<String>,
     /// Allow Until Lock is offered.
     pub until_lock: bool,
     /// Milliseconds left until the request's deadline when it showed.
     pub expires_in_ms: u64,
+}
+
+/// Frame git-setup (E24-S3c, INT-06.E24.23): the repository-local git
+/// signing recipe for one key of Larsal's agent, to review and copy.
+/// Public data only; Larsal writes no git setting.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SshGitRecipe {
+    /// The key's public line (`type base64 comment`): Copy Public Key.
+    pub public_key: String,
+    /// `gpg.format`, `gpg.ssh.program`, `user.signingkey` and
+    /// `commit.gpgsign`, in git config file syntax.
+    pub recipe: String,
+    /// `tag.gpgsign`, apart: signing tags is a choice of its own.
+    pub tag: String,
+    /// An allowed-signers line: an explicit principal, `namespaces="git"`.
+    pub allowed_signers: String,
+}
+
+/// What Copy takes from a [`SshGitRecipe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshGitCopy {
+    /// Copy Recipe.
+    Recipe,
+    /// Copy Public Key.
+    PublicKey,
+}
+
+/// A git config value as git reads it back (git-config(1), "Syntax"): one
+/// that holds a space, `#`, `;`, a double quote, a backslash, a tab or a
+/// line feed, or starts or ends with white space, is double-quoted, with
+/// `\` and `"` escaped and tab and line feed as `\t` and `\n`.
+#[must_use]
+pub fn git_config_value(value: &str) -> String {
+    let plain = !value.is_empty()
+        && !value.starts_with(char::is_whitespace)
+        && !value.ends_with(char::is_whitespace)
+        && !value.contains([' ', '#', ';', '"', '\\', '\t', '\n']);
+    if plain {
+        return value.to_owned();
+    }
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The recipe for the key `blob` (comment `comment`) with `program` as
+/// `gpg.ssh.program`: `user.signingkey` is the key's own public line
+/// (`key::`), so no key file is needed.
+#[must_use]
+pub fn git_recipe(program: &str, blob: &[u8], comment: &str) -> SshGitRecipe {
+    let kind = blob
+        .get(4..)
+        .zip(blob.get(..4))
+        .and_then(|(rest, len)| {
+            let len = usize::try_from(u32::from_be_bytes(len.try_into().ok()?)).ok()?;
+            std::str::from_utf8(rest.get(..len)?).ok()
+        })
+        .unwrap_or_default();
+    let key = format!(
+        "{kind} {}",
+        larsal_crypto::base64::encode(larsal_crypto::base64::Form::Padded, blob)
+    );
+    let public_key = if comment.is_empty() {
+        key.clone()
+    } else {
+        format!("{key} {comment}")
+    };
+    SshGitRecipe {
+        recipe: format!(
+            "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = {}\n[user]\n\tsigningkey = {}\n[commit]\n\tgpgsign = true\n",
+            git_config_value(program),
+            git_config_value(&format!("key::{key}"))
+        ),
+        tag: "[tag]\n\tgpgsign = true\n".to_owned(),
+        allowed_signers: format!("you@example.com namespaces=\"git\" {key}"),
+        public_key,
+    }
 }
 
 /// The window's answer (INT-06.E24.10, INT-06.E24.11).
@@ -245,6 +341,8 @@ fn shown(question: &Question) -> SshQuestion {
             Kind::Forwarded => SshQuestionKind::Forwarded,
             Kind::Unknown => SshQuestionKind::Unknown,
             Kind::Unverified => SshQuestionKind::Unverified,
+            Kind::Git => SshQuestionKind::Git,
+            Kind::GitError => SshQuestionKind::GitError,
         },
         heading: question.heading(),
         text: question.text(),
@@ -253,6 +351,7 @@ fn shown(question: &Question) -> SshQuestion {
         note: question.note(),
         program: question.program.clone(),
         code: question.code.clone(),
+        verified: question.verified,
         path: question.path.clone(),
         digest: question.digest.clone(),
         until_lock: question.until_lock,
@@ -328,6 +427,13 @@ fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
+}
+
+/// E24-S3c (lead ruling (2)): the larsal-sign beside the running Larsal in
+/// `Contents/MacOS`. Larsal's agent reads its code once, at start; a missing
+/// or unsigned file makes no peer the git relay.
+fn relay() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("larsal-sign"))
 }
 
 /// The key's name and file for a failure's message (INT-06.5): the
@@ -472,6 +578,7 @@ impl Session {
         self.ssh.state().options = Some(Options {
             socket,
             question_time,
+            relay: None,
         });
     }
 
@@ -561,6 +668,20 @@ impl Session {
             let _ = w.join();
         }
     }
+
+    /// [`Session::ssh_password_typed`] with the text already in a wiped
+    /// string: the debug seam's password line goes here (C2-F3).
+    pub(crate) fn password_typed(&self, id: u64, text: SecretString) {
+        let open = self
+            .ssh
+            .ask
+            .now()
+            .as_ref()
+            .is_some_and(|(q, a, _)| q.id == id && a.is_none());
+        if open {
+            *self.ssh.ask.typed() = Some((id, text));
+        }
+    }
 }
 
 #[uniffi::export]
@@ -574,16 +695,26 @@ impl Session {
         let mut s = self.ssh.state();
         let was = std::mem::replace(&mut s.on, enabled);
         if enabled && s.agent.is_none() {
-            let options = s
+            let mut options = s
                 .options
                 .clone()
                 .unwrap_or_else(|| Options::for_home(&home()));
+            options.relay = relay();
             let ask: Arc<dyn Asker> = self.ssh.ask.clone();
             self.ssh.keyring.set_current(self.revision_check());
             match OwnAgent::start(options, Arc::clone(&self.ssh.keyring), ask) {
                 Ok(agent) => {
                     s.agent = Some(agent);
                     s.agent_error = None;
+                    // E24-S3c: a test launch that asks for it tells and answers
+                    // the questions on its standard input and output (debug
+                    // builds only).
+                    #[cfg(debug_assertions)]
+                    if crate::ssh_seam::on()
+                        && let Some(me) = self.me.upgrade()
+                    {
+                        crate::ssh_seam::start(me);
+                    }
                 }
                 Err(e) => s.agent_error = Some(e.to_string()),
             }
@@ -684,19 +815,12 @@ impl Session {
     /// typed for that question only (wiped when it ends), and an allow with
     /// no `password` uses it. Swift keeps no copy (ruling (3) of E24-S3b).
     pub fn ssh_password_typed(&self, id: u64, text: String) {
-        let open = self
-            .ssh
-            .ask
-            .now()
-            .as_ref()
-            .is_some_and(|(q, a, _)| q.id == id && a.is_none());
-        if open {
-            *self.ssh.ask.typed() = Some((id, SecretString::new(text)));
-        }
+        self.password_typed(id, SecretString::new(text));
     }
 
     /// The ssh-unknown notice (INT-06.E24.29: "Program identity could not be
-    /// checked"), until [`Session::close_ssh_notice`].
+    /// checked") or E24-S3c's git-error ("Signature could not be made"),
+    /// until [`Session::close_ssh_notice`].
     #[must_use]
     pub fn ssh_notice(&self) -> Option<SshQuestion> {
         self.ssh.ask.notice().clone()
@@ -789,6 +913,38 @@ impl Session {
         let line = self.ssh_agent_info().setup_line;
         self.copy_value("Setup line".to_owned(), &line)
     }
+
+    /// Frame git-setup (E24-S3c, INT-06.E24.23): the git signing recipe for
+    /// each key in Larsal's agent now, with this Larsal's larsal-sign as
+    /// `gpg.ssh.program`. Public data only; Larsal writes no git setting.
+    #[must_use]
+    pub fn ssh_git_recipes(&self) -> Vec<SshGitRecipe> {
+        let program = relay()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.ssh
+            .keyring
+            .own_list()
+            .into_iter()
+            .map(|(blob, comment)| git_recipe(&program, &blob, &comment))
+            .collect()
+    }
+
+    /// Copy Recipe and Copy Public Key (frame git-setup): public text,
+    /// copied under Copy's APP-03 rules.
+    ///
+    /// # Errors
+    /// `NotAvailable` when the clipboard could not be written.
+    pub fn copy_ssh_git(
+        &self,
+        recipe: SshGitRecipe,
+        what: SshGitCopy,
+    ) -> Result<Copied, LarsalError> {
+        match what {
+            SshGitCopy::Recipe => self.copy_value("Recipe".to_owned(), &recipe.recipe),
+            SshGitCopy::PublicKey => self.copy_value("Public key".to_owned(), &recipe.public_key),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -806,6 +962,7 @@ mod tests {
             fingerprint: String::new(),
             program: "ssh".into(),
             code: String::new(),
+            verified: false,
             path: String::new(),
             purpose: "Unknown purpose".into(),
             destination: "Unknown".into(),
@@ -950,5 +1107,272 @@ mod tests {
         assert_eq!(end.join().unwrap(), Ok(true));
         probe.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two demo vaults copied into a fresh folder and unlocked, Family
+    /// (`demo-pass-9`) first, then Personal (`demo-pass-7`), with Larsal's
+    /// agent on: the session and each vault's keyring session.
+    fn two_vaults(dir: &crate::test_dir::TempDir) -> (Arc<Session>, u64, u64) {
+        let session = Session::new();
+        session.set_ssh_options(dir.join("agent.sock"), Duration::from_secs(60));
+        session.set_ssh_agent(true);
+        for (name, pass) in [("family", "demo-pass-9"), ("personal", "demo-pass-7")] {
+            let path = dir.join(format!("{name}.larsalvault"));
+            let demo = format!(
+                "{}/../../testdata/option-a-{name}.larsalvault",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::copy(demo, &path).unwrap();
+            let v = session.open(path.to_string_lossy().into_owned()).unwrap();
+            session.unlock(v, Some(pass.into()), None).unwrap();
+        }
+        let s = session.ssh.state();
+        let who: Vec<u64> = s.open.iter().map(|o| o.session.id).collect();
+        drop(s);
+        assert_eq!(who.len(), 2, "both vaults open for Larsal's agent");
+        (session, who[0], who[1])
+    }
+
+    /// `ask` for question `id` about a key of keyring session `who`, on its
+    /// own thread, once the window shows it.
+    fn shown_for(session: &Session, id: u64, who: u64) -> mpsc::Receiver<Decision> {
+        let mut q = question(id);
+        q.session = who;
+        let (tx, rx) = mpsc::channel();
+        let ask = Arc::clone(&session.ssh.ask);
+        std::thread::spawn(move || {
+            let _ = tx.send(ask.ask(&q));
+        });
+        let t0 = std::time::Instant::now();
+        while session.ssh_question().is_none_or(|q| q.id != id) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "no question");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rx
+    }
+
+    /// E24-S3b ruling R4 (a) (finding C2R3-F3, mutant MP2): the fresh check
+    /// asks for the password of the vault that holds the key. The right
+    /// password of another open vault answers Deny; the key's own vault's
+    /// password allows.
+    #[test]
+    fn r4_a_another_open_vaults_password_answers_deny() {
+        let dir = crate::test_dir::TempDir::new("ssh-r4a");
+        let (session, _family, personal) = two_vaults(&dir);
+        let answer = shown_for(&session, 7_001, personal);
+        assert!(!session.answer_ssh_question(
+            7_001,
+            SshChoice::AllowOnce,
+            Some("demo-pass-9".into())
+        ));
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::Deny)
+        );
+        let answer = shown_for(&session, 7_002, personal);
+        assert!(session.answer_ssh_question(
+            7_002,
+            SshChoice::AllowOnce,
+            Some("demo-pass-7".into())
+        ));
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::AllowOnce)
+        );
+        session.stop_ssh_agent();
+    }
+
+    /// E24-S3b ruling R4 (b) (finding C2R3-F3, mutant MP6): a password typed
+    /// for one question is never used for another. The field still holds
+    /// the right password typed for question 7 003 when 7 004, about a key
+    /// of the same vault, is answered without one: Deny. Its own typed
+    /// password allows.
+    #[test]
+    fn r4_b_a_password_typed_for_one_question_is_not_used_by_the_next() {
+        let dir = crate::test_dir::TempDir::new("ssh-r4b");
+        let (session, _family, personal) = two_vaults(&dir);
+        let answer = shown_for(&session, 7_004, personal);
+        *session.ssh.ask.typed() = Some((7_003, SecretString::new("demo-pass-7".into())));
+        assert!(!session.answer_ssh_question(7_004, SshChoice::AllowOnce, None));
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::Deny)
+        );
+        let answer = shown_for(&session, 7_005, personal);
+        session.ssh_password_typed(7_005, "demo-pass-7".into());
+        assert!(session.answer_ssh_question(7_005, SshChoice::AllowOnce, None));
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::AllowOnce)
+        );
+        session.stop_ssh_agent();
+    }
+
+    /// E24-S3c's debug seam (proposed LD row): `allow <id>` with the
+    /// vault's password on the next line allows; a wrong password or none
+    /// answers Deny; `deny <id>` denies; anything else is told back as
+    /// unknown. A git-approval question is told with its payload digest and
+    /// full fingerprint, the git-error notice by its frame.
+    #[test]
+    fn e24_s3c_the_seam_allows_only_with_the_typed_password() {
+        let dir = crate::test_dir::TempDir::new("ssh-seam");
+        let (session, _family, personal) = two_vaults(&dir);
+        let said = Mutex::new(Vec::new());
+        let run = |input: &str| {
+            crate::ssh_seam::serve(&session, input.as_bytes(), &|l| {
+                said.lock().unwrap().push(l.to_owned());
+            });
+        };
+        let wait = Duration::from_secs(30);
+        let answer = shown_for(&session, 7_101, personal);
+        run("allow 7101\nwrong\n");
+        assert_eq!(
+            answer.recv_timeout(wait),
+            Ok(Decision::Deny),
+            "a wrong password"
+        );
+        let answer = shown_for(&session, 7_102, personal);
+        run("allow 7102\n");
+        assert_eq!(answer.recv_timeout(wait), Ok(Decision::Deny), "no password");
+        let answer = shown_for(&session, 7_103, personal);
+        run("allow 7103\ndemo-pass-7\n");
+        assert_eq!(answer.recv_timeout(wait), Ok(Decision::AllowOnce));
+        let answer = shown_for(&session, 7_104, personal);
+        run("hello\ndeny 7104\n");
+        assert_eq!(answer.recv_timeout(wait), Ok(Decision::Deny));
+        assert_eq!(
+            *said.lock().unwrap(),
+            [
+                "answered 7101 false",
+                "answered 7102 false",
+                "answered 7103 true",
+                "unknown",
+                "answered 7104 false",
+            ]
+        );
+        let mut q = question(9);
+        q.kind = Kind::Git;
+        q.fingerprint = "SHA256:demo".into();
+        q.digest = Some(format!("SHA-512 payload digest: {}", "ab".repeat(64)));
+        assert_eq!(
+            crate::ssh_seam::told(&shown(&q)),
+            format!("question 9 git {} SHA256:demo", "ab".repeat(64))
+        );
+        q.kind = Kind::GitError;
+        assert_eq!(crate::ssh_seam::told(&shown(&q)), "notice 9 git-error");
+        session.stop_ssh_agent();
+    }
+
+    /// C2-F2 (Checker 2's probe P8; mutant: the seam's `unknown {input}`):
+    /// no reply line of the seam holds a password's bytes. An allow line
+    /// with a trailing space or a bad id takes its password line and wipes
+    /// it unused; a deny line takes none, so the password line after it is
+    /// an unknown line, told back as `unknown` alone.
+    #[test]
+    fn c2_f2_the_seam_never_tells_a_password_back() {
+        let dir = crate::test_dir::TempDir::new("ssh-c2f2");
+        let (session, _family, personal) = two_vaults(&dir);
+        let said = Mutex::new(Vec::new());
+        let run = |input: &str| {
+            crate::ssh_seam::serve(&session, input.as_bytes(), &|l| {
+                said.lock().unwrap().push(l.to_owned());
+            });
+        };
+        let answer = shown_for(&session, 7_101, personal);
+        run("allow 7101 \ndemo-pass-7\n");
+        run("allow x7102\ndemo-pass-7\n");
+        run("deny 7103\ndemo-pass-7\n");
+        run("deny 7101\n");
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::Deny)
+        );
+        let said = said.lock().unwrap().clone();
+        assert!(said.iter().all(|l| !l.contains("demo-pass")), "{said:?}");
+        assert_eq!(
+            said,
+            [
+                "unknown",
+                "unknown",
+                "answered 7103 false",
+                "unknown",
+                "answered 7101 false"
+            ]
+        );
+        session.stop_ssh_agent();
+    }
+
+    /// C2-F3: the seam reads its input one byte at a time (cli.rs's
+    /// `read_password_line`), so no line waits in a reader's buffer: every
+    /// read it makes asks for one byte. The wipe of each line itself is
+    /// `SecretBytes`'s and `SecretString`'s and cannot be seen from here.
+    #[test]
+    fn c2_f3_the_seam_reads_one_byte_at_a_time() {
+        struct OneByOne<'a> {
+            rest: &'a [u8],
+            widest: usize,
+        }
+        impl std::io::Read for OneByOne<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.widest = self.widest.max(buf.len());
+                self.rest.read(buf)
+            }
+        }
+        let dir = crate::test_dir::TempDir::new("ssh-c2f3");
+        let (session, _family, personal) = two_vaults(&dir);
+        let answer = shown_for(&session, 7_201, personal);
+        let mut input = OneByOne {
+            rest: b"hello\nallow 7201\ndemo-pass-7\n",
+            widest: 0,
+        };
+        let said = Mutex::new(Vec::new());
+        crate::ssh_seam::serve(&session, &mut input, &|l| {
+            said.lock().unwrap().push(l.to_owned());
+        });
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(30)),
+            Ok(Decision::AllowOnce)
+        );
+        assert_eq!(*said.lock().unwrap(), ["unknown", "answered 7201 true"]);
+        assert_eq!((input.widest, input.rest.len()), (1, 0));
+        session.stop_ssh_agent();
+    }
+
+    /// The child of c2_f5_agent_lines_without_a_test_launch_start_no_seam:
+    /// says whether the seam would start in this process.
+    #[test]
+    fn c2_f5_child_says_whether_the_seam_is_on() {
+        println!("seam on: {}", crate::ssh_seam::on());
+    }
+
+    /// C2-F5 (Checker 2's mutant M15): `LARSAL_TEST_AGENT_LINES=1` in a
+    /// launch not started by a test (no `LARSAL_TEST_INSTANCE_DIR`) starts
+    /// no seam; with the instance folder set it does. Run in a copy of this
+    /// test program with those two variables only changed.
+    #[test]
+    fn c2_f5_agent_lines_without_a_test_launch_start_no_seam() {
+        let dir = crate::test_dir::TempDir::new("ssh-c2f5");
+        let run = |by_test: bool| {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args([
+                "--exact",
+                "ssh::tests::c2_f5_child_says_whether_the_seam_is_on",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(crate::ssh_seam::LINES_VARIABLE, "1")
+            .env_remove(crate::instance::TEST_DIR_VARIABLE)
+            .stdin(std::process::Stdio::null());
+            if by_test {
+                c.env(crate::instance::TEST_DIR_VARIABLE, dir.join("instance"));
+            }
+            let out = c.output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let without = run(false);
+        assert!(without.contains("seam on: false"), "{without}");
+        let with = run(true);
+        assert!(with.contains("seam on: true"), "{with}");
     }
 }

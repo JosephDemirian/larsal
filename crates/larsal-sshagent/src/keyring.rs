@@ -600,11 +600,12 @@ impl Keyring {
         }
     }
 
-    /// The public blobs and comments Larsal's agent holds now.
+    /// The public blobs and comments Larsal's agent holds now (the agent's
+    /// list; E24-S3c's git recipe, frame git-setup: public data only).
     /// INT-06.E24.16: a key whose entry changed since it loaded is dropped
     /// first (checked with no lock held), so a list never shows a stale
     /// revision.
-    pub(crate) fn own_list(&self) -> Vec<(Vec<u8>, String)> {
+    pub fn own_list(&self) -> Vec<(Vec<u8>, String)> {
         let check = self
             .current
             .lock()

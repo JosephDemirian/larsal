@@ -109,6 +109,7 @@
 				SyncModel.swift,
 				SyncPages.swift,
 				SyncViews.swift,
+				SshGitViews.swift,
 				SshKeyUse.swift,
 				Theme.swift,
 				UnlockKeys.swift,
@@ -202,6 +203,7 @@
 				A50000000000000000000901 /* Resources */,
 				A50000000000000000000903 /* License and Notices */,
 				A50000000000000000000904 /* larsal-bridge */,
+				A50000000000000000000905 /* larsal-sign */,
 			);
 			buildRules = (
 			);
@@ -345,6 +347,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "# E7-S6: the browsers' host program (INT-01.4) next to Larsal's main\n# program, from scripts/build-core.sh, signed as Larsal is with its own\n# identifier, which INT-01.7's peer check names.\nset -e\ncp \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --identifier app.larsal.desktop.bridge --options runtime \"$SCRIPT_OUTPUT_FILE_0\"\n";
+		};
+		A50000000000000000000905 /* larsal-sign */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/LarsalCore/Generated/larsal-sign",
+			);
+			name = "larsal-sign";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/larsal-sign",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# E24-S3c: git's SSH signing program (INT-06.E24.21) next to Larsal's main\n# program, from scripts/build-core.sh, signed as Larsal is with its own\n# identifier; Larsal's agent reads its code to know its git relay.\nset -e\ncp \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --identifier app.larsal.desktop.sign --options runtime \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

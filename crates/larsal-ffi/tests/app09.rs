@@ -468,3 +468,308 @@ fn app09_20_a_start_reopens_the_previous_vaults_then_the_file_argument() {
         ["k.larsalvault", "b.larsalvault", "a.larsalvault"]
     );
 }
+
+// E24-S3c (lead ruling (2), (5), (7)): git signs through the larsal-sign
+// inside this debug Larsal.app, answered through the debug-only SSH
+// question seam (`ssh_seam.rs`). Demo data only: a key ssh-keygen makes
+// here, a vault made here, a throwaway repository and HOME under TMPDIR.
+
+const GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+const SIGN_PASS: &str = "demo-sign-pass";
+
+/// The demo vault in `dir`: one entry whose key the agent offers.
+fn sign_vault(dir: &std::path::Path, key: Vec<u8>) -> String {
+    use larsal_crypto::kdf::Host;
+    use larsal_crypto::secret::{SecretBytes, SecretString};
+    use larsal_format::keys::Credentials;
+    use larsal_format::limits::Limits;
+    use larsal_format::{Saved, save};
+    use larsal_model::entry::Field;
+    use larsal_model::{Argon2Kind, Attachment, Encryption, Entry, Group, Kdf, Time, Uuid, Vault};
+    use larsal_sshagent::{SETTINGS_NAME, Settings, Source};
+    use std::sync::Arc;
+    let now = Time::from_unix(1_700_000_000).unwrap();
+    let settings = Settings {
+        allow: true,
+        add_at_open: true,
+        source: Source::Attachment,
+        attachment_name: "id_key".into(),
+        ..Settings::default()
+    };
+    let mut e = Entry::new(Uuid([7; 16]), now);
+    e.set_field(
+        "Title".to_owned(),
+        Field {
+            value: SecretString::new("Git demo key".to_owned()),
+            protected: false,
+        },
+    );
+    let att = |name: &str, bytes: Vec<u8>| Attachment {
+        name: name.into(),
+        data: Arc::new(SecretBytes::new(bytes)),
+    };
+    e.attachments = vec![
+        att("id_key", key),
+        att(
+            std::str::from_utf8(&SETTINGS_NAME).unwrap(),
+            settings.write().unwrap(),
+        ),
+    ];
+    let mut root = Group::new(Uuid([1; 16]), "Demo".to_owned(), now);
+    root.entries = vec![e];
+    let mut vault = Vault::new(root, now);
+    vault.encryption = Encryption {
+        kdf: Kdf::Argon2 {
+            kind: Argon2Kind::Id,
+            iterations: 2,
+            memory_kib: 1024,
+            lanes: 1,
+        },
+        ..Encryption::default()
+    };
+    let password = SecretString::new(SIGN_PASS.to_owned());
+    let credentials = Credentials {
+        password: Some(&password),
+        key_file: None,
+        hardware_key: None,
+    };
+    let mut host = Host {
+        physical_memory: 8 << 30,
+        logical_processors: 4,
+        argon2_record: None,
+        aes_record: None,
+    };
+    let Ok(Saved::File(saved)) = save(
+        &vault,
+        &credentials,
+        None,
+        &mut host,
+        &Limits::DEFAULT,
+        None,
+    ) else {
+        panic!("save the demo vault");
+    };
+    let path = dir.join("git-demo.larsalvault");
+    std::fs::write(&path, &saved.bytes).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// A tool by full path, with only `home`'s variables.
+fn tool_in(program: &str, home: &std::path::Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("TMPDIR", home.join("t"))
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null());
+    command
+}
+
+fn ok(command: &mut Command) -> String {
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{command:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The app's standard output, line by line (the seam's lines; F06's
+/// prompt shares the first line).
+struct Lines(std::sync::mpsc::Receiver<String>);
+
+impl Lines {
+    fn new(out: std::process::ChildStdout) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(rx)
+    }
+    /// The words from `start` on, on the next line that holds it.
+    fn next(&self, start: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.0.recv_timeout(left).expect("no seam line in time");
+            if let Some(at) = line.find(start) {
+                return line[at..].split(' ').map(str::to_owned).collect();
+            }
+        }
+    }
+}
+
+/// True once Larsal's agent at `sock` lists one key.
+fn offers_one_key(sock: &std::path::Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return false;
+    };
+    let mut head = [0u8; 9];
+    stream.write_all(&[0, 0, 0, 1, 11]).is_ok()
+        && stream.read_exact(&mut head).is_ok()
+        && head[4] == 12
+        && head[5..9] == [0, 0, 0, 1]
+}
+
+fn lower_hex(text: &str) -> bool {
+    text.len() == 128
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// E24-S3c (lead ruling (2), (5), (7)): `git commit -S` with
+/// `gpg.ssh.program` set to the debug Larsal.app's own
+/// `Contents/MacOS/larsal-sign` asks git-approval with the key's full
+/// fingerprint and the payload's SHA-512 in lowercase hex; Allow Once with
+/// the vault password signs, and git verify-commit passes. A direct
+/// larsal-sign run shows the digest of the very file; a wrong password and
+/// Deny sign nothing and leave no `.sig`.
+#[test]
+fn e24_s3c_git_signs_through_the_bundles_larsal_sign() {
+    let _one = one_at_a_time();
+    let dir = Dir::new("sign");
+    // A short HOME of its own: the agent socket's path stays under 104
+    // bytes, and git and larsal-sign read nothing of the owner's.
+    let home = std::env::temp_dir().join(format!("s{:x}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    for sub in ["t", "xdg", "repo"] {
+        std::fs::create_dir_all(home.join(sub)).unwrap();
+    }
+    let sock = home.join("Library/Application Support/Larsal/agent.sock");
+    assert!(sock.as_os_str().len() < 104, "{}", sock.display());
+    ok(tool_in("/usr/bin/ssh-keygen", &home)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "git-demo", "-f"])
+        .arg(home.join("k")));
+    let public = std::fs::read_to_string(home.join("k.pub")).unwrap();
+    let listed = ok(tool_in("/usr/bin/ssh-keygen", &home)
+        .arg("-lf")
+        .arg(home.join("k.pub")));
+    let fingerprint = listed.split(' ').nth(1).unwrap().to_owned();
+    let vault = sign_vault(&dir.0, std::fs::read(home.join("k")).unwrap());
+    std::fs::remove_file(home.join("k")).unwrap();
+    std::fs::create_dir_all(dir.0.join("settings")).unwrap();
+    std::fs::write(
+        dir.0.join("settings/settings_debug.json"),
+        br#"{"ssh.enabled": true}"#,
+    )
+    .unwrap();
+    let mut child = app(&dir)
+        .env("HOME", &home)
+        .env("LARSAL_TEST_AGENT_LINES", "1")
+        .args(["--password-stdin", &vault])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(format!("{SIGN_PASS}\n").as_bytes())
+        .unwrap();
+    let lines = Lines::new(child.stdout.take().unwrap());
+    let _primary = Primary::answering(&dir, child);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !offers_one_key(&sock) {
+        assert!(Instant::now() < deadline, "the key was never offered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let sign = std::path::Path::new(APP).with_file_name("larsal-sign");
+    let program = sign.to_str().unwrap();
+    let repo = home.join("repo");
+    let git = |args: &[&str]| {
+        let mut c = tool_in(GIT, &home);
+        c.current_dir(&repo).args(args);
+        c
+    };
+    ok(&mut git(&["init", "-q"]));
+    std::fs::write(
+        home.join("allowed"),
+        format!("you@example.com namespaces=\"git\" {public}"),
+    )
+    .unwrap();
+    let key_file = home.join("k.pub");
+    let allowed = home.join("allowed");
+    for (key, value) in [
+        ("user.name", "Demo"),
+        ("user.email", "you@example.com"),
+        ("gpg.format", "ssh"),
+        ("gpg.ssh.program", program),
+        ("user.signingkey", key_file.to_str().unwrap()),
+        ("gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()),
+    ] {
+        ok(&mut git(&["config", key, value]));
+    }
+    // A signed commit, allowed once with the vault password.
+    let commit = git(&["commit", "-q", "-S", "--allow-empty", "-m", "demo"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let asked = lines.next("question ");
+    assert_eq!(asked[2], "git", "{asked:?}");
+    assert!(lower_hex(&asked[3]), "{asked:?}");
+    assert_eq!(asked[4], fingerprint, "the key's full fingerprint");
+    input
+        .write_all(format!("allow {}\n{SIGN_PASS}\n", asked[1]).as_bytes())
+        .unwrap();
+    assert_eq!(lines.next("answered "), ["answered", &asked[1], "true"]);
+    let made = commit.wait_with_output().unwrap();
+    assert!(made.status.success(), "git signed: {made:?}");
+    let checked = git(&["verify-commit", "HEAD"]).output().unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(
+        String::from_utf8_lossy(&checked.stderr)
+            .contains("Good \"git\" signature for you@example.com"),
+        "{checked:?}"
+    );
+    // larsal-sign run directly: the digest shown is the file's own SHA-512.
+    let payload = home.join("t/payload");
+    std::fs::write(&payload, b"tree 0\n\nE24-S3c\0demo\r\n").unwrap();
+    let summed = ok(tool_in("/usr/bin/shasum", &home)
+        .args(["-a", "512"])
+        .arg(&payload));
+    let file_hex = summed.split(' ').next().unwrap().to_owned();
+    for (answer, signed) in [("wrong", false), ("deny", false), ("right", true)] {
+        let run = tool_in(program, &home)
+            .args(["-Y", "sign", "-n", "git", "-f"])
+            .arg(&key_file)
+            .arg(&payload)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let asked = lines.next("question ");
+        assert_eq!(
+            (asked[3].as_str(), asked[4].as_str()),
+            (file_hex.as_str(), fingerprint.as_str())
+        );
+        let reply = match answer {
+            "wrong" => format!("allow {}\ndemo-wrong-pass\n", asked[1]),
+            "deny" => format!("deny {}\n", asked[1]),
+            _ => format!("allow {}\n{SIGN_PASS}\n", asked[1]),
+        };
+        input.write_all(reply.as_bytes()).unwrap();
+        let out = run.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), signed, "{answer}: {out:?}");
+        assert!(out.stdout.is_empty(), "file mode writes nothing to stdout");
+        assert_eq!(home.join("t/payload.sig").exists(), signed, "{answer}");
+    }
+    let verified = tool_in("/usr/bin/ssh-keygen", &home)
+        .args(["-Y", "verify", "-n", "git", "-I", "you@example.com", "-f"])
+        .arg(&allowed)
+        .arg("-s")
+        .arg(home.join("t/payload.sig"))
+        .stdin(std::fs::File::open(&payload).unwrap())
+        .output()
+        .unwrap();
+    assert!(verified.status.success(), "{verified:?}");
+    drop(input);
+    let _ = std::fs::remove_dir_all(&home);
+}

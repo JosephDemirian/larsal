@@ -22,9 +22,10 @@ quick-xml = { workspace = true }
 proptest = { workspace = true }
 # E24-S3b ruling (10), Checker 2 of E24-S3a: C2-F1's probe allocator
 # (tests/agent_wipe.rs) and C2-F2's seam that breaks the OS random source
-# (tests/random_down.rs). Test builds only.
+# (tests/random_down.rs). Test builds only. E24-S3c ruling R6: `test-touch`, the
+# other process's calls on a connection, for the peer tests only.
 larsal-crypto = { workspace = true, features = ["test-random"] }
-larsal-platform = { workspace = true, features = ["test-memory"] }
+larsal-platform = { workspace = true, features = ["test-memory", "test-touch"] }
 
 [lints]
 workspace = true

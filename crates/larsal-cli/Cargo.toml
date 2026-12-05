@@ -9,6 +9,12 @@ license-file.workspace = true
 name = "larsal"
 path = "src/main.rs"
 
+# E24-S3c (INT-06.E24.21, LD-391): git's SSH signing program, bundled in
+# Larsal.app as larsal-bridge is (scripts/build-core.sh).
+[[bin]]
+name = "larsal-sign"
+path = "src/sign.rs"
+
 [lints]
 workspace = true
 
@@ -48,3 +54,6 @@ larsal-ffi = { path = "../larsal-ffi" }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSString"] }
 objc2-app-kit = { workspace = true, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+# E24-S3c: larsal-sign's tests run it against an in-process demo agent
+# with a scripted question (case E24-S21). Tests only, never the tool.
+larsal-sshagent = { workspace = true }

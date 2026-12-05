@@ -200,6 +200,9 @@ struct LarsalSettingsBrowserPage: View {
 struct LarsalSettingsSshPage: View {
     let model: LarsalSettingsModel
 
+    /// The git signing row's detail (E24-S3c, frame git-setup).
+    static let gitDetail = "Review a recipe for one repository. Larsal changes no git setting."
+
     /// MI06-39, in the card's words.
     static let disclosure =
         "No system-agent keys are forwarded. Existing copies elsewhere must be removed or revoked separately."
@@ -238,6 +241,12 @@ struct LarsalSettingsSshPage: View {
             }
             LarsalSettingsRow("Program approvals") {
                 Button("Review Program Approvals…") { model.reviewApprovals() }
+                    .buttonStyle(Btn(size: .small))
+            }
+        }
+        LarsalSettingsGroup("Git signing") {
+            LarsalSettingsRow("Sign git commits with Larsal", Self.gitDetail) {
+                Button("Git Signing Recipe…") { model.reviewGitRecipe() }
                     .buttonStyle(Btn(size: .small))
             }
         }

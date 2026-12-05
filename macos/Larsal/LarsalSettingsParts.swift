@@ -104,7 +104,7 @@ extension LarsalSettingsPage {
         ],
         .ssh: [
             "Agent", "Work with SSH keys", "Socket", "Setup for selected hosts", "Copy Setup Line",
-            "Program approvals",
+            "Program approvals", "Git signing", "Sign git commits with Larsal",
         ],
         .share: ["Allow import", "Allow export", "Hide sync success messages"],
         .sync: ["Sync with your own server", "Server"],

@@ -6,7 +6,7 @@
 # wherever the tree is, on the same toolchain (BUILDINFO). One run at a time.
 #
 #   scripts/repro-build.sh            larsal tool, core library and Larsal.app
-#   scripts/repro-build.sh --rust     larsal tool, core library and larsal-bridge only
+#   scripts/repro-build.sh --rust     larsal tool, core library, larsal-bridge and larsal-sign only
 #   scripts/repro-build.sh --no-net   the core with no network code (SN-05, F-093);
 #                                     combines with --rust
 #
@@ -89,7 +89,7 @@ cargo build --release --offline --locked -p larsal-ffi ${core_features[@]+"${cor
 cargo build --release --offline --locked -p larsal-bridge
 out=$target/repro
 rm -rf "$out" && mkdir -p "$out"
-cp "$target/release/larsal" "$target/release/liblarsal_ffi.a" "$target/release/larsal-bridge" LICENSE "$out/"
+cp "$target/release/larsal" "$target/release/liblarsal_ffi.a" "$target/release/larsal-bridge" "$target/release/larsal-sign" LICENSE "$out/"
 
 if [ -n "$app" ]; then
   scripts/build-core.sh --release ${core_args[@]+"${core_args[@]}"}
@@ -138,5 +138,5 @@ cd "$out"
   echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"; } >BUILDINFO
 find . -type f ! -name SHA256SUMS ! -name xcodebuild.log -print0 | LC_ALL=C sort -z |
   xargs -0 shasum -a 256 >SHA256SUMS
-grep -E ' \./(larsal|liblarsal_ffi\.a|larsal-bridge|Larsal\.app/Contents/MacOS/(Larsal|larsal-bridge))$' SHA256SUMS
+grep -E ' \./(larsal|liblarsal_ffi\.a|larsal-bridge|larsal-sign|Larsal\.app/Contents/MacOS/(Larsal|larsal-bridge|larsal-sign))$' SHA256SUMS
 echo "repro-build: $(wc -l <SHA256SUMS | tr -d ' ') files hashed in $out/SHA256SUMS"

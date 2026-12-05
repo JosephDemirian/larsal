@@ -38,6 +38,10 @@ device-key = ["dep:security-framework", "dep:larsal-crypto"]
 # E7-S6): the Security framework, linked by hand as for `net` (no crate).
 # larsal-browser turns it on for the peer program check of signed builds.
 code-sign = []
+# Tests only (E24-S3c ruling R6): `macos::Touch` and `touch`, the calls another
+# process that holds a connection makes, for larsal-sshagent's peer tests.
+# Never in product builds.
+test-touch = ["code-sign"]
 # Tests only (LD-317 (2)): `DeviceKey::test_seam`, an in-memory software key
 # that no keychain ever holds, for the sign-in tests of other crates.
 test-device-key = ["device-key"]

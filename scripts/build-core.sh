@@ -8,6 +8,8 @@
 #   5. the third-party notices for Larsal.app (scripts/make-sbom.sh, E14-S2);
 #   6. larsal-bridge, the browsers' host program (E7-S6, INT-01.4), which the
 #      Xcode project copies into Larsal.app/Contents/MacOS.
+#   7. larsal-sign, git's SSH signing program (E24-S3c, INT-06.E24.21), which
+#      the Xcode project copies into Larsal.app/Contents/MacOS too.
 # Everything it makes is in target/larsal-core/ and is never kept in the source
 # tree. The x86_64 slice and lipo wait for E14.
 #
@@ -57,6 +59,8 @@ cargo build --offline --locked -p uniffi-bindgen
 # Its own run too: built with larsal-ffi, cargo would unify larsal-platform's
 # features (AppKit, the zeroing allocator) into the relay, which links libc only.
 cargo build --offline --locked ${cargo_flags[@]+"${cargo_flags[@]}"} -p larsal-bridge
+# E24-S3c: git's SSH signing program, in its own run as well.
+cargo build --offline --locked ${cargo_flags[@]+"${cargo_flags[@]}"} -p larsal-cli --bin larsal-sign
 
 rm -rf "$out"
 mkdir -p "$out/Swift" "$out/include"
@@ -67,7 +71,8 @@ xcodebuild -create-xcframework -library "$lib" -headers "$out/include" \
   -output "$out/LarsalFFI.xcframework" >/dev/null
 ln -sfn "$(cd "$out" && pwd -P)" macos/LarsalCore/Generated
 cp "${CARGO_TARGET_DIR:-target}/$profile/larsal-bridge" "$out/larsal-bridge"
+cp "${CARGO_TARGET_DIR:-target}/$profile/larsal-sign" "$out/larsal-sign"
 # E14-S2: the third-party notices and bill of materials for Larsal.app; the
 # Xcode project copies them, with LICENSE, into the bundle's Resources.
 scripts/make-sbom.sh "$out/notices"
-echo "build-core ($profile): $out/LarsalFFI.xcframework, $out/Swift/LarsalCore.swift and $out/larsal-bridge"
+echo "build-core ($profile): $out/LarsalFFI.xcframework, $out/Swift/LarsalCore.swift, $out/larsal-bridge and $out/larsal-sign"

@@ -31,7 +31,7 @@ use crate::keyring::{Answer, Keyring, OwnKey, Ticket};
 use crate::purpose::{Binding, Bound, Purpose, Scope, add_binding, purpose_of};
 use crate::{MAX_REPLY, MAX_SOCKET_PATH, TIMEOUT};
 use larsal_crypto::secret::SecretBytes;
-use larsal_platform::macos::PeerIdentity;
+use larsal_platform::macos::{FileCode, PeerIdentity, Signer};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read};
@@ -110,13 +110,21 @@ pub enum Kind {
     Forwarded,
     /// An unknown purpose: Deny, Allow Once.
     Unknown,
+    /// git-approval (E24-S3c, lead ruling (6)): a git signature asked for
+    /// through the larsal-sign of the running Larsal.app, whose caller is
+    /// unknown: Deny, Verify and Allow Once; never remembered.
+    Git,
+    /// git-error (E24-S3c, INT-06.E24.29): a git signature request ended
+    /// without a signature, not by the user's Deny. Only shown
+    /// ([`Asker::notice`]), never asked.
+    GitError,
     /// ssh-unknown: the program's identity could not be checked; Larsal did
     /// not sign. Only shown ([`Asker::notice`]), never asked.
     Unverified,
 }
 
 /// What the question shows (INT-06.E24.19). Public data only: no private
-/// key material, no signed data except the Git message digest.
+/// key material, no signed data except the git payload digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     /// Unique per question and rising, across Larsal's agents too, for
@@ -137,15 +145,22 @@ pub struct Question {
     /// The verified program's name, from its executable path or signing
     /// identifier: a hint only.
     pub program: String,
-    /// The verified code: signing identifier, team and code directory hash.
+    /// The code line: signing identifier, signer class and code directory
+    /// hash (E24-S3c ruling R2), labelled "Verified code" only for Apple's
+    /// or a Developer ID's code.
     pub code: String,
+    /// The signer class is Apple's or a Developer ID's (ruling R2): only
+    /// then does the question say "verified".
+    pub verified: bool,
     /// The executable path, a hint only; empty when unknown.
     pub path: String,
     /// The purpose as shown.
     pub purpose: String,
     /// The destination as shown, or Unknown.
     pub destination: String,
-    /// Git: the signed message's digest, labelled with its hash.
+    /// Git: the payload digest line, `SHA-512 payload digest: <hex>` (or
+    /// SHA-256): the hash field H(message) of the SSHSIG signed data, in
+    /// lowercase hex (E24-S3c lead ruling (6)).
     pub digest: Option<String>,
     /// A binding on this connection is for forwarding: the program is the
     /// local relay.
@@ -166,7 +181,19 @@ impl Question {
             Kind::Approval => format!("Allow this program to use {}?", self.title),
             Kind::Once | Kind::Unknown => format!("Allow one use of {}?", self.title),
             Kind::Forwarded => "Allow this forwarded request?".to_owned(),
+            Kind::Git => format!("Allow git signing with {}?", self.title),
+            Kind::GitError => "Signature could not be made".to_owned(),
             Kind::Unverified => "Program identity could not be checked".to_owned(),
+        }
+    }
+
+    /// "verified local program" for Apple's or a Developer ID's code; for
+    /// any other code the word "verified" is never shown (ruling R2).
+    fn local(&self) -> &'static str {
+        if self.verified {
+            "verified local program"
+        } else {
+            "local program"
         }
     }
 
@@ -174,13 +201,15 @@ impl Question {
     #[must_use]
     pub fn text(&self) -> String {
         match self.kind {
-            Kind::Approval => format!("{} · verified local program instance", self.program),
+            Kind::Approval => format!("{} · {} instance", self.program, self.local()),
             Kind::Once => "Ask before each use is on.".to_owned(),
             Kind::Forwarded => format!(
                 "{} is the local relay. The remote program is unknown.",
                 self.program
             ),
-            Kind::Unknown => format!("{} · verified local program", self.program),
+            Kind::Unknown => format!("{} · {}", self.program, self.local()),
+            Kind::Git => "Local relay · direct caller unknown".to_owned(),
+            Kind::GitError => "No new signature file was written.".to_owned(),
             Kind::Unverified => "Larsal did not sign.".to_owned(),
         }
     }
@@ -194,7 +223,7 @@ impl Question {
                 format!("Destination: {}", self.destination),
             ],
             Kind::Once => vec![
-                format!("{} · verified local program", self.program),
+                format!("{} · {}", self.program, self.local()),
                 format!(
                     "{} · destination {}",
                     self.purpose,
@@ -211,7 +240,18 @@ impl Question {
                 format!("Purpose: {}", self.purpose),
                 format!("Destination: {}", self.destination),
             ],
-            Kind::Unverified => Vec::new(),
+            // Frame git-approval's four labelled parts. git's words name no
+            // repository, so none is claimed (INT-06.E24.24).
+            Kind::Git => vec![
+                format!(
+                    "Requester / code hint: {} · Larsal bundle relay; direct caller unknown",
+                    self.program
+                ),
+                "Namespace / repository: git · Unknown repository".to_owned(),
+                format!("Selected key: {}", self.fingerprint),
+                self.digest.clone().unwrap_or_default(),
+            ],
+            Kind::GitError | Kind::Unverified => Vec::new(),
         }
     }
 
@@ -223,6 +263,8 @@ impl Question {
             Kind::Once => "Confirm your identity for this request. This key never remembers program approval.",
             Kind::Forwarded => "Local program approval does not authorize this remote request. This decision allows one exact authentication request.",
             Kind::Unknown => "Larsal cannot tell what this signature is for, so it is allowed once at most and never remembered.",
+            Kind::Git => "Once only: the direct caller is unknown. Signing does not mean you reviewed the commit or prove a hosting account identity.",
+            Kind::GitError => "The request was denied, expired, changed or the vault locked. Existing files are unchanged. Start a new signing request.",
             Kind::Unverified => "A process name or path alone cannot prove which program is asking. Close the request and start again.",
         }
         .to_owned()
@@ -243,6 +285,12 @@ pub struct Options {
     pub socket: PathBuf,
     /// [`QUESTION_TIME`]; shorter in tests.
     pub question_time: Duration,
+    /// E24-S3c (lead ruling (2)): the larsal-sign of the running Larsal.app.
+    /// Its code is read from the file through the Security framework when
+    /// the agent starts; a peer that runs exactly that code is Larsal's git
+    /// relay, whose own caller is unknown (frame git-approval). `None`: no
+    /// peer is the relay.
+    pub relay: Option<PathBuf>,
 }
 
 impl Options {
@@ -254,6 +302,7 @@ impl Options {
         Self {
             socket: home.join("Library/Application Support/Larsal/agent.sock"),
             question_time: QUESTION_TIME,
+            relay: None,
         }
     }
 }
@@ -282,6 +331,8 @@ struct Shared {
     keyring: Arc<Keyring>,
     asker: Arc<dyn Asker>,
     question_time: Duration,
+    /// The relay's code ([`Options::relay`]), read once at start.
+    relay: Option<FileCode>,
     stop: AtomicBool,
     clients: Mutex<HashMap<u64, UnixStream>>,
     /// The bounded queue (INT-06.E24.19); the front one is shown.
@@ -448,6 +499,10 @@ impl OwnAgent {
             keyring,
             asker,
             question_time: options.question_time,
+            relay: options
+                .relay
+                .as_deref()
+                .and_then(larsal_platform::macos::file_code),
             stop: AtomicBool::new(false),
             clients: Mutex::new(HashMap::new()),
             queue: Mutex::new((0, VecDeque::new())),
@@ -666,7 +721,13 @@ fn serve(shared: &Shared, mut stream: UnixStream, id: u64) {
             Reply::Signature(out) => match release(shared, &conn, &stream, &out) {
                 Released::Sent => continue,
                 Released::Lost => return,
-                Released::Refused => vec![FAILURE],
+                Released::Refused => {
+                    // E24-S3c: frame git-error for a git signature kept in Larsal.
+                    if matches!(out.consent.purpose, Some(Purpose::Git { .. })) && !gone(&stream) {
+                        shared.asker.notice(&git_error(&out.own));
+                    }
+                    vec![FAILURE]
+                }
                 Released::Overlap => return overlap(shared, &conn, &mut stream),
             },
         };
@@ -718,9 +779,14 @@ enum Released {
 /// program instance the request was approved for, running the same valid
 /// code (another process's call on the connection, an exec, a quit or a
 /// changed file refuses it and ends that instance's grants); and the request
-/// is still the approved one. Then [`Keyring::release`] sends it under the
-/// state lock while the ticket stands, unless a byte is waiting at that last
-/// check (ruling R3-3: [`Released::Overlap`]).
+/// is still the approved one: the compare with [`view`] covers its digest,
+/// length, connection and peer only, because [`view`] copies the revision,
+/// session, purpose, flags, blob and deadline from the approved consent;
+/// [`Keyring::current`] here and the ticket's `stands` in
+/// [`Keyring::release`] check those (E24-S3b round 3, ruling R5). Then
+/// [`Keyring::release`] sends it under the state lock while the ticket
+/// stands, unless a byte is waiting at that last check (ruling R3-3:
+/// [`Released::Overlap`]).
 fn release(shared: &Shared, conn: &Conn, stream: &UnixStream, out: &Release) -> Released {
     let again = larsal_platform::macos::peer_identity(stream);
     #[cfg(test)]
@@ -739,6 +805,8 @@ fn release(shared: &Shared, conn: &Conn, stream: &UnixStream, out: &Release) -> 
         shared.keyring.end_instance(&out.peer.instance());
         return Released::Refused;
     }
+    // Digest, length, connection and peer (ruling R5); `current` above and
+    // `stands` in `Keyring::release` check the rest.
     if now != out.consent {
         return Released::Refused;
     }
@@ -992,8 +1060,17 @@ fn sign(
         purpose: Some(purpose.clone()),
         deadline: Some(deadline),
     };
-    // INT-06.E24.10 to INT-06.E24.13: what may be remembered.
-    let scope = purpose.scope().filter(|_| !own.asks && !forwarded);
+    // E24-S3c (lead rulings (2), (6)): the larsal-sign of the running
+    // Larsal.app relays for a caller it cannot name, so nothing it asks for
+    // is remembered or signed under a grant; its git request gets frame
+    // git-approval.
+    let relay = shared.relay.as_ref().is_some_and(|code| peer.runs(code));
+    let relayed = relay && matches!(purpose, Purpose::Git { .. });
+    // INT-06.E24.10 to INT-06.E24.13, INT-06.E24.24: what may be
+    // remembered.
+    let scope = purpose
+        .scope()
+        .filter(|_| !own.asks && !forwarded && !relay);
     let now = approved.clone();
     #[cfg(test)]
     let now = {
@@ -1004,28 +1081,48 @@ fn sign(
     if now != approved {
         return failure();
     }
+    // INT-06.E24.29 (frame git-error): a git request asked or granted that
+    // ends without a signature, not by the user's Deny, is told in the
+    // app; a client that left needs no telling.
+    let git_failure = || {
+        if matches!(purpose, Purpose::Git { .. }) && !gone(stream) {
+            shared.asker.notice(&git_error(&own));
+        }
+        failure()
+    };
     let under = scope.and_then(|s| shared.keyring.grant_for(&peer.instance(), &own, blob, s));
     if let Some(grant) = under {
         ticket.grant = Some(grant);
     } else {
-        let q = question(&own, peer, &purpose, forwarded, scope.is_some(), deadline);
+        let q = question(
+            &own,
+            peer,
+            &purpose,
+            forwarded,
+            relayed,
+            scope.is_some(),
+            deadline,
+        );
         match (ask(shared, stream, &q, &ticket, peer), scope) {
-            (Decision::AllowOnce, _) => {}
-            (Decision::AllowUntilLock, Some(s)) => {
+            (Some(Decision::AllowOnce), _) => {}
+            (Some(Decision::AllowUntilLock), Some(s)) => {
                 let Some(grant) = shared
                     .keyring
                     .add_grant(&ticket, peer, &program_of(peer), s)
                 else {
-                    return failure();
+                    return git_failure();
                 };
                 ticket.grant = Some(grant);
             }
+            // No answer from the user: the deadline, a lock or revoke, a
+            // stop, a full queue.
+            (None, _) => return git_failure(),
             // Deny, and Allow Until Lock where it is not offered.
             _ => return failure(),
         }
         // After the dialog: the entry and the program again.
         if !shared.keyring.current(&own) {
-            return failure();
+            return git_failure();
         }
     }
     // The connection's audit token read again: still this very instance,
@@ -1035,7 +1132,7 @@ fn sign(
     let again = shared.peer_at(Point::Sign, again);
     if !again.as_ref().is_some_and(|a| peer.same(a)) {
         shared.keyring.end_instance(&peer.instance());
-        return failure();
+        return git_failure();
     }
     let now = view(data, &approved, conn.id, again.as_ref());
     #[cfg(test)]
@@ -1045,18 +1142,18 @@ fn sign(
         now
     };
     if now != approved {
-        return failure();
+        return git_failure();
     }
     // The only strong reference outside Larsal's agent, for the signature only.
     let Some(key) = shared.keyring.take_for_signing(&ticket) else {
-        return failure();
+        return git_failure();
     };
     #[cfg(test)]
     shared.at(Point::Taken, &mut now.clone());
     let signed = key.sign(data, flags);
     drop(key);
     let Ok(signature) = signed else {
-        return failure();
+        return git_failure();
     };
     let mut reply = vec![SIGN_RESPONSE];
     put_string(&mut reply, &signature);
@@ -1086,18 +1183,40 @@ fn program_of(peer: &PeerIdentity) -> String {
         .unwrap_or_else(|| peer.identifier.clone())
 }
 
-/// The verified code as the question shows it.
-fn code_of(peer: &PeerIdentity) -> String {
+fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut hash = String::new();
-    for b in peer.cdhash.iter().take(10) {
-        let _ = write!(hash, "{b:02x}");
+    let mut out = String::new();
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
     }
-    let team = peer
-        .team
-        .as_deref()
-        .map_or_else(|| "no team".to_owned(), |t| format!("team {t}"));
-    format!("{} · {team} · code {hash}", peer.identifier)
+    out
+}
+
+/// The code line as the question shows it (E24-S3c ruling R2): the signing
+/// identifier, the signer class that a code requirement check of the
+/// running code gave (never the identifier) and the first 20 hex digits of
+/// the code directory hash. "Verified code" only for Apple's or a
+/// Developer ID's code.
+fn code_of(peer: &PeerIdentity) -> String {
+    let hash = hex(peer.cdhash.get(..10).unwrap_or(&peer.cdhash));
+    let (label, class) = match &peer.signer {
+        Signer::Apple => ("Verified code", "Apple system program".to_owned()),
+        Signer::DeveloperId(team) => ("Verified code", format!("Developer ID: {team}")),
+        Signer::Unknown => (
+            "Code",
+            "Not signed by a known developer (ad hoc)".to_owned(),
+        ),
+    };
+    format!("{label}: {} · {class} · code {hash}", peer.identifier)
+}
+
+/// The git-error notice (frame git-error, INT-06.E24.29).
+fn git_error(own: &OwnKey) -> Question {
+    Question {
+        kind: Kind::GitError,
+        purpose: "Git signature (SSHSIG, namespace git)".to_owned(),
+        ..unverified(own, Duration::ZERO)
+    }
 }
 
 fn question(
@@ -1105,6 +1224,7 @@ fn question(
     peer: &PeerIdentity,
     purpose: &Purpose,
     forwarded: bool,
+    relayed: bool,
     until_lock: bool,
     deadline: Instant,
 ) -> Question {
@@ -1119,18 +1239,19 @@ fn question(
             "Host key checked · hostname unknown".to_owned(),
             None,
         ),
+        // Lead ruling (6): the payload digest, H(message) of the signed
+        // data, in lowercase hex; never a hash of the whole SSHSIG data.
         Purpose::Git { hash, digest } => (
             "Git signature (SSHSIG, namespace git)".to_owned(),
             "None: a signature over data".to_owned(),
-            Some(format!(
-                "{hash} {}",
-                larsal_crypto::base64::encode(larsal_crypto::base64::Form::Padded, digest)
-            )),
+            Some(format!("{hash} payload digest: {}", hex(digest))),
         ),
         Purpose::Unknown => ("Unknown purpose".to_owned(), "Unknown".to_owned(), None),
     };
     let kind = if forwarded {
         Kind::Forwarded
+    } else if relayed {
+        Kind::Git
     } else if own.asks {
         Kind::Once
     } else if until_lock {
@@ -1147,13 +1268,14 @@ fn question(
         fingerprint: own.fingerprint.clone(),
         program: program_of(peer),
         code: code_of(peer),
+        verified: peer.signer != Signer::Unknown,
         path: peer.path.clone().unwrap_or_default(),
         purpose: purpose_text,
         destination,
         digest,
         forwarded,
         asks_first: own.asks,
-        until_lock: until_lock && !forwarded && !own.asks,
+        until_lock: until_lock && !forwarded && !own.asks && !relayed,
         expires_in: deadline.saturating_duration_since(Instant::now()),
     }
 }
@@ -1169,6 +1291,7 @@ fn unverified(own: &OwnKey, time: Duration) -> Question {
         fingerprint: own.fingerprint.clone(),
         program: String::new(),
         code: String::new(),
+        verified: false,
         path: String::new(),
         purpose: "Unknown purpose".to_owned(),
         destination: "Unknown".to_owned(),
@@ -1192,20 +1315,22 @@ fn gone(stream: &UnixStream) -> bool {
 /// Deny at once (INT-06.E24.19). The deadline counts from receipt and
 /// queuing never extends it; a client that hangs up, a lock, a key change or
 /// a stop while it waits is Deny. Holds no strong reference to the key.
+/// `None` when the request ended without the user's answer (E24-S3c: the
+/// git-error notice tells those apart from the user's Deny).
 fn ask(
     shared: &Shared,
     stream: &UnixStream,
     question: &Question,
     ticket: &Ticket,
     peer: &PeerIdentity,
-) -> Decision {
+) -> Option<Decision> {
     let who = (peer.pid, peer.pid_version);
     let number = {
         let mut q = shared.queue();
         if q.1.len() >= MAX_PENDING
             || q.1.iter().filter(|w| w.peer == who).count() >= MAX_PENDING_PER_PEER
         {
-            return Decision::Deny;
+            return None;
         }
         let n = q.0;
         q.0 = n.wrapping_add(1);
@@ -1215,7 +1340,7 @@ fn ask(
         });
         n
     };
-    let mut decision = Decision::Deny;
+    let mut decision = None;
     let mut q = shared.queue();
     loop {
         if shared.stop.load(Ordering::SeqCst) || Instant::now() >= ticket.deadline {
@@ -1249,19 +1374,20 @@ fn ask(
 
 /// Shows the question only while the ticket stands, checked and registered
 /// in one step, so a lock always ends a question it shows; waits for the
-/// answer until the request's deadline, the client's hang-up or a stop.
+/// answer until the request's deadline, the client's hang-up or a stop;
+/// `None` when it ended without the user's answer.
 fn put_question(
     shared: &Shared,
     stream: &UnixStream,
     question: &Question,
     ticket: &Ticket,
-) -> Decision {
+) -> Option<Decision> {
     let (tx, rx) = mpsc::channel();
     if !shared
         .keyring
         .open_question(question.id, ticket, tx.clone())
     {
-        return Decision::Deny;
+        return None;
     }
     let asker = Arc::clone(&shared.asker);
     let mut shown = question.clone();
@@ -1295,10 +1421,10 @@ fn put_question(
     }
     shared.keyring.close_question(question.id);
     match answer {
-        Some(Answer::User(d)) if Instant::now() < ticket.deadline => d,
+        Some(Answer::User(d)) if Instant::now() < ticket.deadline => Some(d),
         _ => {
             shared.asker.cancel(question.id);
-            Decision::Deny
+            None
         }
     }
 }
@@ -1560,6 +1686,23 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
         let options = Options {
             socket: dir.join("Larsal/agent.sock"),
             question_time: time,
+            relay: None,
+        };
+        OwnAgent::start(options, Arc::clone(keyring), asker).unwrap()
+    }
+
+    /// [`start_with`] with this test program as the git relay: its own
+    /// requests are relayed ones (E24-S3c).
+    fn start_relay(
+        dir: &Tmp,
+        keyring: &Arc<Keyring>,
+        asker: Arc<dyn Asker>,
+        time: Duration,
+    ) -> OwnAgent {
+        let options = Options {
+            socket: dir.join("Larsal/agent.sock"),
+            question_time: time,
+            relay: Some(std::env::current_exe().unwrap()),
         };
         OwnAgent::start(options, Arc::clone(keyring), asker).unwrap()
     }
@@ -1919,10 +2062,10 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
         );
         let q = asker.asked().pop().unwrap();
         assert_eq!((q.kind, q.until_lock), (Kind::Approval, true));
-        assert!(
-            q.digest
-                .as_deref()
-                .is_some_and(|d| d.starts_with("SHA-512 ")),
+        // E24-S3c lead ruling (6): H(message) in lowercase hex, here 64 ones.
+        assert_eq!(
+            q.digest.as_deref(),
+            Some(&*format!("SHA-512 payload digest: {}", "01".repeat(64))),
             "{q:?}"
         );
         asker.set(Some(Decision::Deny));
@@ -2404,11 +2547,10 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
     /// E24-S09 and E24-S14 (INT-06.E24.09, lead rulings (A) and R3-1): macOS
     /// names the last process that entered a call on a connection, so each
     /// request reads the program again. A request that names another
-    /// instance than the one
-    /// verified at accept, other code, or none is refused with no question
-    /// and no grant used, and ends the grants of the instance verified at
-    /// accept; only the unreadable one gets the notice. A list is refused
-    /// too. The same instance again is asked anew.
+    /// instance than the one verified at accept, other code, or none is
+    /// refused with no question and no grant used, and ends the grants of
+    /// the instance verified at accept; only the unreadable one gets the
+    /// notice. A list is refused too. The same instance again is asked anew.
     #[test]
     fn e24_s09_each_request_reads_the_program_again_and_another_is_refused() {
         let _serial = serial();
@@ -3203,6 +3345,314 @@ AAAEA6VmJ6Phcz9/N9jqRz+S6mE68katEIixUD97Ki4ub20txpFkuN0dwVr8zb2h8W8XAe
             *own.lock().unwrap() = None;
             keyring.revoke_all();
             others.lock().unwrap().clear();
+        }
+        agent.stop();
+    }
+
+    /// E24-S23 (INT-06.E24.23, INT-06.E24.24, lead ruling (6)): a git
+    /// request relayed by the larsal-sign of the running Larsal.app gets
+    /// frame git-approval. It is asked each time, never offers Allow Until
+    /// Lock, makes no grant and signs under none, also under a grant this
+    /// very instance holds from before; Allow Until Lock, never offered,
+    /// signs nothing. Its words claim no direct caller and no repository,
+    /// and show the full key fingerprint and the payload digest.
+    #[test]
+    fn e24_s23_a_relayed_git_request_is_once_only_and_never_remembered() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        // A grant this test program earned while it was not the relay.
+        let asker = Says::new(Some(Decision::AllowUntilLock));
+        let agent = start(&dir, &keyring, asker.clone());
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(9)).join().unwrap()[0],
+            SIGN_RESPONSE
+        );
+        agent.stop();
+        assert_eq!(keyring.grants().len(), 1, "control: granted");
+        let asker = Says::new(Some(Decision::AllowOnce));
+        let agent = start_relay(&dir, &keyring, asker.clone(), Duration::from_secs(20));
+        for n in 1..4 {
+            assert_eq!(
+                sign_data_on(agent.socket(), &k1, &git(n)).join().unwrap()[0],
+                SIGN_RESPONSE
+            );
+        }
+        let asked = asker.asked();
+        assert_eq!(asked.len(), 3, "each relayed request is asked");
+        assert_eq!(keyring.grants().len(), 1, "no new grant");
+        let q = &asked[0];
+        assert_eq!((q.kind, q.until_lock), (Kind::Git, false));
+        assert_eq!(q.heading(), format!("Allow git signing with {}?", q.title));
+        assert_eq!(q.text(), "Local relay · direct caller unknown");
+        assert!(q.fingerprint.starts_with("SHA256:") && q.fingerprint.len() == 50);
+        assert_eq!(
+            q.panel(),
+            [
+                format!(
+                    "Requester / code hint: {} · Larsal bundle relay; direct caller unknown",
+                    q.program
+                ),
+                "Namespace / repository: git · Unknown repository".to_owned(),
+                format!("Selected key: {}", q.fingerprint),
+                format!("SHA-512 payload digest: {}", "01".repeat(64)),
+            ]
+        );
+        assert_eq!(
+            q.note(),
+            "Once only: the direct caller is unknown. Signing does not mean you reviewed the commit or prove a hosting account identity."
+        );
+        asker.set(Some(Decision::AllowUntilLock));
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(4)).join().unwrap(),
+            [FAILURE],
+            "Allow Until Lock is not offered, so it signs nothing"
+        );
+        assert_eq!(keyring.grants().len(), 1);
+        // Another purpose from the relay is once only too.
+        asker.set(Some(Decision::AllowOnce));
+        assert_eq!(
+            sign_on(agent.socket(), &k1).join().unwrap()[0],
+            SIGN_RESPONSE
+        );
+        let q = asker.asked().pop().unwrap();
+        assert_eq!((q.kind, q.until_lock), (Kind::Unknown, false));
+        assert_eq!(asker.asked().len(), 5);
+        assert!(asker.notices.lock().unwrap().is_empty(), "nothing to tell");
+        agent.stop();
+    }
+
+    /// E24-S23 (INT-06.E24.29, frame git-error): a git request that ends
+    /// without a signature is told in the app (the deadline, a lock), but
+    /// not the user's own Deny.
+    #[test]
+    fn e24_s23_git_error_is_told_unless_the_user_denied() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let asker = Says::new(Some(Decision::Deny));
+        let agent = start_relay(&dir, &keyring, asker.clone(), Duration::from_millis(300));
+        let notices = || asker.notices.lock().unwrap().clone();
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(1)).join().unwrap(),
+            [FAILURE]
+        );
+        assert!(notices().is_empty(), "the user's own Deny");
+        asker.set(None);
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(2)).join().unwrap(),
+            [FAILURE]
+        );
+        until("the deadline's notice", || notices().len() == 1);
+        let n = &notices()[0];
+        assert_eq!(n.kind, Kind::GitError);
+        assert_eq!(n.heading(), "Signature could not be made");
+        assert_eq!(n.text(), "No new signature file was written.");
+        assert_eq!(
+            n.note(),
+            "The request was denied, expired, changed or the vault locked. Existing files are unchanged. Start a new signing request."
+        );
+        agent.stop();
+        let agent = start_relay(&dir, &keyring, asker.clone(), Duration::from_secs(20));
+        let request = sign_data_on(agent.socket(), &k1, &git(3));
+        until("asked", || asker.asked().len() == 3);
+        keyring.lock(1);
+        assert_eq!(request.join().unwrap(), [FAILURE]);
+        until("the lock's notice", || notices().len() == 2);
+        assert_eq!(notices()[1].kind, Kind::GitError);
+        agent.stop();
+    }
+
+    /// C1-F2 (Checker 1's mutant K35): a git request whose entry changed
+    /// while its question showed (the key's revision is no longer current
+    /// after the answer) is refused, and frame git-error is told once.
+    #[test]
+    fn c1_f2_a_changed_entry_after_the_question_tells_git_error() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let changed = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&changed);
+        keyring.set_current(Arc::new(move |_, _, _| !c.load(Ordering::SeqCst)));
+        let asker = Says::new(Some(Decision::AllowOnce));
+        let agent = start(&dir, &keyring, asker.clone());
+        let c = Arc::clone(&changed);
+        agent.hold_at(move |at, _| {
+            if at == Point::Approval {
+                c.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(1)).join().unwrap(),
+            [FAILURE]
+        );
+        assert_eq!(asker.asked().len(), 1, "asked, then the entry changed");
+        let notices = || asker.notices.lock().unwrap().clone();
+        until("the notice", || !notices().is_empty());
+        let kinds: Vec<Kind> = notices().iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, [Kind::GitError]);
+        agent.stop();
+    }
+
+    /// C1-F2 (Checker 1's mutant K33): a git request whose signed data
+    /// differs, after the answer, from what the question showed is refused,
+    /// and frame git-error is told once.
+    #[test]
+    fn c1_f2_a_changed_digest_after_the_question_tells_git_error() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let asker = Says::new(Some(Decision::AllowOnce));
+        let agent = start(&dir, &keyring, asker.clone());
+        agent.hold_at(move |at, consent| {
+            if at == Point::Sign
+                && let Some(b) = consent.digest.first_mut()
+            {
+                *b ^= 1;
+            }
+        });
+        assert_eq!(
+            sign_data_on(agent.socket(), &k1, &git(1)).join().unwrap(),
+            [FAILURE]
+        );
+        assert_eq!(asker.asked().len(), 1, "asked, then the digest changed");
+        let notices = || asker.notices.lock().unwrap().clone();
+        until("the notice", || !notices().is_empty());
+        let kinds: Vec<Kind> = notices().iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, [Kind::GitError]);
+        agent.stop();
+    }
+
+    /// E24-S3c ruling R2: the question says "verified" only for Apple's or
+    /// a Developer ID's code as the code requirement check found it. This
+    /// test program is ad hoc, so its own question never says it; the same
+    /// request read as Apple's or a Developer ID's code does.
+    #[test]
+    fn r2_verified_is_said_only_for_apple_or_developer_id_code() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let asker = Says::new(Some(Decision::AllowOnce));
+        let agent = start(&dir, &keyring, asker.clone());
+        let signer: Arc<Mutex<Signer>> = Arc::new(Mutex::new(Signer::Unknown));
+        let s = Arc::clone(&signer);
+        agent.peer_hold_at(move |at, peer| {
+            if at == Point::Read
+                && let Some(p) = peer
+            {
+                p.signer = s.lock().unwrap().clone();
+            }
+        });
+        let cases = [
+            (
+                Signer::Unknown,
+                false,
+                "Code: ",
+                "Not signed by a known developer (ad hoc)",
+            ),
+            (
+                Signer::Apple,
+                true,
+                "Verified code: ",
+                "Apple system program",
+            ),
+            (
+                Signer::DeveloperId("ABCDE12345".to_owned()),
+                true,
+                "Verified code: ",
+                "Developer ID: ABCDE12345",
+            ),
+        ];
+        for (class, verified, label, words) in cases {
+            *signer.lock().unwrap() = class.clone();
+            assert_eq!(
+                sign_on(agent.socket(), &k1).join().unwrap()[0],
+                SIGN_RESPONSE
+            );
+            let q = asker.asked().pop().unwrap();
+            assert_eq!(q.verified, verified, "{class:?}");
+            assert!(q.code.starts_with(label), "{class:?}: {}", q.code);
+            assert!(
+                q.code.contains(&format!(" · {words} · code ")),
+                "{}",
+                q.code
+            );
+            let local = if verified {
+                "verified local program"
+            } else {
+                "local program"
+            };
+            assert_eq!(q.text(), format!("{} · {local}", q.program));
+            assert_eq!(
+                q.text().contains("verified") || q.code.contains("Verified"),
+                verified,
+                "{class:?}"
+            );
+        }
+        agent.stop();
+    }
+
+    /// E24-S3b ruling R3 (E24-S3c): an Allow Once waiting to complete holds
+    /// no grant, so the keyring's epoch alone voids it. Revoke All, a sleep
+    /// and a user switch (each the keyring's `revoke_all`, as the app's
+    /// `ssh_event` calls it) and the Revoke of another key's grant, met at
+    /// the sign and at the release, each sign nothing.
+    #[test]
+    fn r3_an_allow_once_waiting_to_complete_signs_nothing_after_an_end() {
+        let _serial = serial();
+        let dir = tmp("wait");
+        let keyring = Arc::new(Keyring::new());
+        let k1 = load(&keyring, K1, 1, false);
+        let k3 = load(&keyring, K3, 2, false);
+        let asker = Says::new(None);
+        let agent = start(&dir, &keyring, asker.clone());
+        let gate = Arc::new(Barrier::new(2));
+        let at_point: Arc<Mutex<Option<Point>>> = Arc::new(Mutex::new(None));
+        let (g, a) = (Arc::clone(&gate), Arc::clone(&at_point));
+        agent.hold_at(move |at, _| {
+            if *a.lock().unwrap() == Some(at) {
+                g.wait();
+                g.wait();
+            }
+        });
+        type End = fn(&Keyring);
+        let ends: [(&str, End); 4] = [
+            ("Revoke All", Keyring::revoke_all),
+            ("sleep", Keyring::revoke_all),
+            ("user switch", Keyring::revoke_all),
+            ("Revoke of another grant", |k| {
+                let id = k.grants()[0].id;
+                assert!(k.revoke(id));
+            }),
+        ];
+        for point in [Point::Sign, Point::Signed] {
+            for (name, end) in ends {
+                asker.set(Some(Decision::AllowUntilLock));
+                assert_eq!(
+                    sign_data_on(agent.socket(), &k3, &git(1)).join().unwrap()[0],
+                    SIGN_RESPONSE
+                );
+                assert_eq!(keyring.grants().len(), 1, "{name}: another key's grant");
+                asker.set(Some(Decision::AllowOnce));
+                *at_point.lock().unwrap() = Some(point);
+                let request = sign_data_on(agent.socket(), &k1, &git(2));
+                gate.wait();
+                end(&keyring);
+                gate.wait();
+                assert_eq!(request.join().unwrap(), [FAILURE], "{name} at {point:?}");
+                *at_point.lock().unwrap() = None;
+                assert_eq!(
+                    sign_data_on(agent.socket(), &k1, &git(3)).join().unwrap()[0],
+                    SIGN_RESPONSE,
+                    "{name}: control, a new Allow Once"
+                );
+                keyring.revoke_all();
+            }
         }
         agent.stop();
     }

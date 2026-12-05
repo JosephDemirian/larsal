@@ -36,6 +36,10 @@ final class LarsalSettingsModel {
     private(set) var sshCopied = false
     /// The program approvals sheet's rows while it shows (E24-S3b).
     var approvals: [SshGrant]?
+    /// The git signing recipe sheet's keys while it shows (E24-S3c, frame git-setup).
+    var gitRecipes: [SshGitRecipe]?
+    /// What the git recipe sheet copied last ("Recipe", "Public key").
+    var gitCopied: String?
     /// Accessibility access for Auto-Type (INT-05.35): checked again when
     /// the Auto-Type page shows and when Larsal becomes active.
     var accessibility: Bool
@@ -324,23 +328,6 @@ final class LarsalSettingsModel {
         back.append(page)
         page = next
     }
-
-    /// The SSH page's setup, from Larsal's own agent (MI06-32). Larsal
-    /// never asks another agent (LD-385).
-    func refreshSsh() {
-        sshInfo = session.sshAgentInfo()
-        sshCopied = false
-    }
-
-    /// Copy Setup Line (MI06-32): Rust's copy of the public setup line.
-    func copySetupLine() {
-        do {
-            _ = try session.copySshSetupLine()
-            sshCopied = true
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
 }
 
 extension LarsalSettingsModel {
@@ -360,8 +347,27 @@ enum LarsalBrowsers {
     static var shared: Browsers?
 }
 
-// Program approvals (E24-S3b, frame `ssh-revocation`).
+// The SSH page (MI06-32) and its program approvals (E24-S3b, frame
+// `ssh-revocation`). Kept out of the class body for SwiftLint's
+// type_body_length (E24-S3c).
 extension LarsalSettingsModel {
+    /// The SSH page's setup, from Larsal's own agent (MI06-32). Larsal
+    /// never asks another agent (LD-385).
+    func refreshSsh() {
+        sshInfo = session.sshAgentInfo()
+        sshCopied = false
+    }
+
+    /// Copy Setup Line (MI06-32): Rust's copy of the public setup line.
+    func copySetupLine() {
+        do {
+            _ = try session.copySshSetupLine()
+            sshCopied = true
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
     /// Review Program Approvals…: the approvals in Rust's memory while the
     /// sheet shows, public data only.
     func reviewApprovals() { approvals = session.sshGrants() }

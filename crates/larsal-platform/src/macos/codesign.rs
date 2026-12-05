@@ -143,6 +143,12 @@ unsafe extern "C" {
         encoding: u32,
     ) -> u8;
     fn CFURLCopyFileSystemPath(url: *const c_void, style: CfIndex) -> *const c_void;
+    fn CFURLCreateFromFileSystemRepresentation(
+        alloc: *const c_void,
+        buffer: *const u8,
+        len: CfIndex,
+        is_directory: u8,
+    ) -> *const c_void;
 }
 
 /// `audit_token_t`, passed by value to libbsm.
@@ -188,6 +194,16 @@ unsafe extern "C" {
         requirement: *const c_void,
         flags: u32,
         text: *mut *const c_void,
+    ) -> i32;
+    fn SecStaticCodeCreateWithPath(
+        path: *const c_void,
+        flags: u32,
+        code: *mut *const c_void,
+    ) -> i32;
+    fn SecStaticCodeCheckValidity(
+        code: *const c_void,
+        flags: u32,
+        requirement: *const c_void,
     ) -> i32;
 }
 
@@ -288,9 +304,11 @@ pub fn peer_hung_up(stream: &UnixStream) -> bool {
     peer_waiting(stream) == Waiting::HungUp
 }
 
-/// One call a test makes, as another process that holds a copy of a
+/// Tests only (larsal-platform's `test-touch` feature, E24-S3c ruling R6:
+/// never in a product build). One call a test makes, as another process that holds a copy of a
 /// connection's client end, to show what the kernel records of it (E24-S3b
 /// round 3; the module notes). Larsal's product code never makes these.
+#[cfg(any(test, feature = "test-touch"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Touch {
     /// `recv` of one byte with `MSG_PEEK | MSG_DONTWAIT`: nothing is taken.
@@ -304,6 +322,7 @@ pub enum Touch {
 /// Makes `call` once on `stream`, waiting at most `wait` for input (`Peek`
 /// never waits). True when input (or the end of the stream) is there. For
 /// tests (see [`Touch`]).
+#[cfg(any(test, feature = "test-touch"))]
 #[must_use]
 pub fn touch(stream: &UnixStream, call: Touch, wait: std::time::Duration) -> bool {
     let fd = stream.as_raw_fd();
@@ -418,6 +437,122 @@ pub struct PeerIdentity {
     pub requirement: Option<String>,
     /// The main executable's path, for display only: never part of a match.
     pub path: Option<String>,
+    /// Who signed the code, from a code requirement check of the running
+    /// code itself, never from its identifier (E24-S3c ruling R2).
+    pub signer: Signer,
+}
+
+/// Who signed a program's code (E24-S3c ruling R2, finding C2R3-F1): read by
+/// `SecCodeCheckValidity` of the running code against a requirement, so a
+/// program cannot claim a class by its signing identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signer {
+    /// `anchor apple` holds: Apple's own code (`/usr/bin/ssh-keygen`).
+    Apple,
+    /// Apple's Developer ID requirement holds for this team.
+    DeveloperId(String),
+    /// Neither: ad hoc code, or a certificate Larsal does not name.
+    Unknown,
+}
+
+/// Apple's Developer ID requirement for `team` (Apple's code signing
+/// requirement language, `csreq(1)`): the leaf has the Developer ID
+/// application extension, its issuer the Developer ID CA's, and its
+/// subject's OU is the team. `None` for a team that is not 10 letters and
+/// digits, so no text from a signature reaches the requirement unchecked.
+fn developer_id(team: &str) -> Option<String> {
+    (team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| {
+        format!(
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+             and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+             and certificate leaf[subject.OU] = \"{team}\""
+        )
+    })
+}
+
+/// The class of validated `code` with signing team `team`.
+fn signer_of(code: &Cf, team: Option<&str>) -> Signer {
+    let meets = |text: &str| {
+        parse_requirement(text).is_some_and(|r| {
+            // SAFETY: both are live objects Larsal owns; flags 0 is
+            // kSecCSDefaultFlags.
+            unsafe { SecCodeCheckValidity(code.ptr(), 0, r.ptr()) == 0 }
+        })
+    };
+    if meets("anchor apple") {
+        return Signer::Apple;
+    }
+    match team.and_then(|t| developer_id(t).map(|r| (t, r))) {
+        Some((t, r)) if meets(&r) => Signer::DeveloperId(t.to_owned()),
+        _ => Signer::Unknown,
+    }
+}
+
+/// A program file's code as macOS checked it on disk (E24-S3c, lead ruling
+/// (2)): the code directory hash, signing identifier and team that a
+/// running copy of it shows ([`file_code`], [`PeerIdentity::runs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileCode {
+    /// `kSecCodeInfoUnique`: its code directory hash.
+    pub cdhash: Vec<u8>,
+    /// The signing identifier.
+    pub identifier: String,
+    /// The team; `None` for ad hoc and platform code.
+    pub team: Option<String>,
+}
+
+/// The code of the program file at `path`, after macOS's static check of
+/// its signature (`SecStaticCodeCreateWithPath`, `SecStaticCodeCheckValidity`,
+/// then `SecCodeCopySigningInformation`). `None` when the file is missing,
+/// unsigned, invalid or unreadable.
+#[must_use]
+pub fn file_code(path: &std::path::Path) -> Option<FileCode> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let len = CfIndex::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is valid for `len` bytes, which the call copies.
+    let url = Cf::new(unsafe {
+        CFURLCreateFromFileSystemRepresentation(ptr::null(), bytes.as_ptr(), len, 0)
+    })?;
+    let mut code = ptr::null();
+    // SAFETY: `url` is live; `code` is valid for one write and Larsal owns
+    // what is written there.
+    let status = unsafe { SecStaticCodeCreateWithPath(url.ptr(), 0, &mut code) };
+    let code = Cf::new(code);
+    if status != 0 {
+        return None;
+    }
+    let code = code?;
+    // SAFETY: `code` is live; flags 0 is kSecCSDefaultFlags and a null
+    // requirement adds none.
+    if unsafe { SecStaticCodeCheckValidity(code.ptr(), 0, ptr::null()) } != 0 {
+        return None;
+    }
+    let mut info = ptr::null();
+    // SAFETY: `code` is live and checked; `info` is valid for one write and
+    // Larsal owns what is written there.
+    let status =
+        unsafe { SecCodeCopySigningInformation(code.ptr(), SIGNING_AND_REQUIREMENT, &mut info) };
+    let info = Cf::new(info);
+    if status != 0 {
+        return None;
+    }
+    let info = info?;
+    // SAFETY: the keys are the Security framework's constant strings.
+    let (unique, identifier, team) = unsafe {
+        (
+            kSecCodeInfoUnique,
+            kSecCodeInfoIdentifier,
+            kSecCodeInfoTeamIdentifier,
+        )
+    };
+    let cdhash = data_of(value(&info, unique)?)?;
+    let identifier = string_of(value(&info, identifier)?)?;
+    (!cdhash.is_empty() && !identifier.is_empty()).then(|| FileCode {
+        cdhash,
+        identifier,
+        team: value(&info, team).and_then(string_of),
+    })
 }
 
 impl core::fmt::Debug for PeerIdentity {
@@ -487,6 +622,14 @@ impl PeerIdentity {
     pub fn still_running(&self) -> bool {
         read_identity(&self.token).is_some_and(|now| self.same(&now))
     }
+
+    /// This verified running code is `file`'s: the same code directory
+    /// hash, signing identifier and team (E24-S3c lead ruling (2), the relay
+    /// label).
+    #[must_use]
+    pub fn runs(&self, file: &FileCode) -> bool {
+        self.cdhash == file.cdhash && self.identifier == file.identifier && self.team == file.team
+    }
 }
 
 /// The verified program instance at the other end of `stream`, or `None`
@@ -534,6 +677,7 @@ fn read_identity(token: &[u32; TOKEN]) -> Option<PeerIdentity> {
     let team = value(&info, team).and_then(string_of);
     let requirement = value(&info, requirement).and_then(requirement_text);
     let path = value(&info, main).and_then(path_of);
+    let signer = signer_of(&code, team.as_deref());
     let (uid, pid, pid_version) = owner(token);
     Some(PeerIdentity {
         token: *token,
@@ -545,6 +689,7 @@ fn read_identity(token: &[u32; TOKEN]) -> Option<PeerIdentity> {
         team,
         requirement,
         path,
+        signer,
     })
 }
 
@@ -693,6 +838,7 @@ mod tests {
         }
         let mut moved = again;
         moved.path = Some("/elsewhere/prog".to_owned());
+        moved.signer = Signer::Apple;
         assert!(id.same(&moved), "a path is a hint only");
         assert!(id.still_running());
         let mut other = id.clone();
@@ -759,6 +905,34 @@ mod tests {
         assert_eq!(&got, b"x", "the peeked byte was not taken");
         drop(b);
         assert_eq!(peer_waiting(&a), Waiting::HungUp);
+    }
+
+    /// E24-S24 (lead ruling (2)) and ruling R2: this test program, read as
+    /// its own socket peer, runs the code of its own file and not that of
+    /// `/usr/bin/ssh-keygen`; its signer class is Unknown (linker-signed ad
+    /// hoc), whatever its identifier says; a missing file has no code; a
+    /// team that is not 10 letters and digits makes no requirement.
+    #[test]
+    fn e24_s24_a_peer_runs_its_own_file_code_and_its_class_is_checked() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let id = peer_identity(&a).expect("this process's identity");
+        let own = file_code(&std::env::current_exe().unwrap()).expect("own file code");
+        assert!(id.runs(&own));
+        assert_eq!(id.signer, Signer::Unknown);
+        let keygen = file_code(std::path::Path::new("/usr/bin/ssh-keygen")).expect("ssh-keygen");
+        assert_eq!(keygen.identifier, "com.apple.ssh-keygen");
+        assert_eq!(keygen.team, None);
+        assert!(!id.runs(&keygen));
+        let mut other = own.clone();
+        other.cdhash[0] ^= 1;
+        assert!(!id.runs(&other), "another code directory hash");
+        assert_eq!(
+            file_code(std::path::Path::new("/nonexistent/larsal-sign")),
+            None
+        );
+        assert!(developer_id("ABCDE12345").is_some());
+        assert_eq!(developer_id("ABCDE\" or 1"), None);
+        assert_eq!(developer_id("ABC"), None);
     }
 
     /// INT-01.7: an ad hoc build (no team) never meets a team requirement,

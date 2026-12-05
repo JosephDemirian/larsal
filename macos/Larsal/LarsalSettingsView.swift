@@ -26,6 +26,9 @@ struct LarsalSettingsView: View {
             if let grants = model.approvals {
                 SshApprovalsSheet(model: model, grants: grants)
             }
+            if let recipes = model.gitRecipes {
+                SshGitSetupSheet(model: model, recipes: recipes)
+            }
         }
         .overlay {
             // E16-S9: Add a server over the window (mockup `.scrim`).
@@ -39,6 +42,10 @@ struct LarsalSettingsView: View {
         .onExitCommand {
             guard model.addServer == nil else {
                 model.addServer = nil
+                return
+            }
+            guard model.gitRecipes == nil else {
+                model.closeGitRecipe()
                 return
             }
             guard model.approvals == nil else {

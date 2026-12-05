@@ -143,6 +143,7 @@ fn app(question_time: Duration) -> Larsal {
     let options = Options {
         socket: dir.join("Larsal/agent.sock"),
         question_time,
+        relay: None,
     };
     let sock = options.socket.clone();
     let agent = OwnAgent::start(options, Arc::clone(&keyring), asker.clone()).unwrap();
@@ -931,6 +932,7 @@ fn t52_socket_modes_and_what_is_in_the_way() {
     let opts = |socket: PathBuf| Options {
         socket,
         question_time: Duration::from_secs(1),
+        relay: None,
     };
     let keyring = Arc::new(Keyring::new());
     let started = OwnAgent::start(
@@ -977,6 +979,7 @@ fn start_at(socket: PathBuf) -> std::io::Result<OwnAgent> {
     let options = Options {
         socket,
         question_time: Duration::from_secs(1),
+        relay: None,
     };
     OwnAgent::start(
         options,
@@ -2440,9 +2443,9 @@ fn e24_s09_s10_two_programs_with_one_name_and_a_restart_are_asked_apart() {
         "the code hint tells them apart"
     );
     assert!(
-        asked[1]
-            .code
-            .starts_with("app.larsal.test.other · no team · code "),
+        asked[1].code.starts_with(
+            "Code: app.larsal.test.other · Not signed by a known developer (ad hoc) · code "
+        ),
         "{}",
         asked[1].code
     );
@@ -2507,7 +2510,7 @@ fn e24_s09_a_binary_replaced_on_disk_ends_the_grant() {
     assert_eq!(replies(start_program(&p, "twice", &app, &k1)), [14, 14]);
     let asked = app.asker.ordinary();
     assert_eq!(asked.len(), 2, "the new code is asked anew");
-    assert!(asked[1].code.starts_with("app.larsal.test.replaced"));
+    assert!(asked[1].code.starts_with("Code: app.larsal.test.replaced "));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2833,6 +2836,7 @@ fn gated(flags: &Path) -> (Dir, OwnAgent, PathBuf, Arc<Keyring>, Arc<Gate>) {
     let options = Options {
         socket: dir.join("Larsal/agent.sock"),
         question_time: QUESTION_TIME,
+        relay: None,
     };
     let sock = options.socket.clone();
     let agent = OwnAgent::start(options, Arc::clone(&keyring), gate.clone()).unwrap();
@@ -3500,6 +3504,7 @@ fn e24_s07_s18_child_serves_every_key_with_a_decoy_as_ssh_auth_sock() {
     let options = Options {
         socket: sock.clone(),
         question_time: QUESTION_TIME,
+        relay: None,
     };
     let agent = OwnAgent::start(options, Arc::clone(&keyring), asker.clone()).unwrap();
     // K1 asks first; one ordinary key of each other kind New SSH Key makes.
@@ -3768,4 +3773,51 @@ fn e24_s17_at_key_12_each_type_and_size_signs_in_and_checks_independently() {
         eprintln!("E24-S17 {name} ({kind}): signed in with {algorithms:?}; checked by {checked}");
     }
     assert_eq!(decoy.connections(), 0, "ssh never used the decoy");
+}
+
+/// E24-S3c ruling R2: the signer class comes from a code requirement check
+/// (`anchor apple`, a Developer ID), never from the signing identifier. A
+/// look-alike, this test binary signed ad hoc as `com.apple.ssh-keygen`, is
+/// "Not signed by a known developer (ad hoc)" and never called verified;
+/// `/usr/bin/ssh-keygen` itself is an "Apple system program", verified.
+/// The path is a hint line of its own, never part of the code line.
+#[test]
+fn r2_a_look_alike_signed_ad_hoc_as_com_apple_ssh_keygen_is_not_verified() {
+    let (app, k1, root) = identity_app("r2");
+    *app.asker.ordinary_answer.lock().unwrap() = Decision::AllowOnce;
+    let fake = program_copy(&root.join("f"), "ssh-keygen", Some("com.apple.ssh-keygen"));
+    let _ = replies(start_program(&fake, "twice", &app, &k1));
+    let _ = keygen_sign(&app, "k1");
+    let asked = app.asker.ordinary();
+    assert_eq!(asked.len(), 3, "the look-alike twice, ssh-keygen once");
+    let (fake_q, real_q) = (&asked[0], &asked[2]);
+    assert_eq!(&*fake_q.program, "ssh-keygen");
+    assert!(
+        fake_q.code.starts_with(
+            "Code: com.apple.ssh-keygen · Not signed by a known developer (ad hoc) · code "
+        ),
+        "{}",
+        fake_q.code
+    );
+    assert!(!fake_q.verified);
+    assert!(!fake_q.text().contains("verified"), "{}", fake_q.text());
+    assert!(
+        !fake_q.code.contains(&*fake_q.path),
+        "the path is a hint line"
+    );
+    assert_eq!(&*real_q.program, "ssh-keygen");
+    assert!(real_q.verified, "{}", real_q.code);
+    assert!(
+        real_q.code.starts_with("Verified code: com.apple.")
+            && real_q.code.contains(" · Apple system program · code "),
+        "{}",
+        real_q.code
+    );
+    assert!(
+        real_q.text().contains("verified local program"),
+        "{}",
+        real_q.text()
+    );
+    assert_ne!(fake_q.code, real_q.code);
+    let _ = fs::remove_dir_all(&root);
 }

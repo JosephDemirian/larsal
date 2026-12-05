@@ -34,8 +34,8 @@ struct SshAsk: Equatable {
         case .approval:
             [.init(choice: .deny, title: "Deny"), .init(choice: .allowOnce, title: "Allow Once")]
                 + (question.untilLock ? [.init(choice: .allowUntilLock, title: "Allow Until Lock")] : [])
-        case .unverified: [.init(choice: .deny, title: "Deny")]
-        case .once, .forwarded, .unknown:
+        case .unverified, .gitError: [.init(choice: .deny, title: "Deny")]
+        case .once, .forwarded, .unknown, .git:
             [.init(choice: .deny, title: "Deny"), .init(choice: .allowOnce, title: "Verify and Allow Once")]
         }
     }
@@ -133,7 +133,7 @@ extension MainWindowModel {
 }
 
 /// `e24Note`: a `.help` line 14 below what is above it.
-private struct SshPromptNote: View {
+struct SshPromptNote: View {
     let text: String
     var top: CGFloat = 14
 
@@ -144,7 +144,7 @@ private struct SshPromptNote: View {
 }
 
 /// `e24Panel`: `.panel` with `padding: 14px 16px`.
-private struct SshPromptPanel<Content: View>: View {
+struct SshPromptPanel<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -173,10 +173,19 @@ struct SshKeyUseDialog: View {
         ) {
             DialogBody {
                 panel(question)
-                SshPromptNote(text: question.fingerprint)
-                SshPromptNote(text: "Verified code: \(question.code)")
-                if let digest = question.digest {
-                    SshPromptNote(text: "Git message digest · \(digest)")
+                // C1-F6: git-approval's panel shows the fingerprint as "Selected key".
+                if question.kind != .git {
+                    SshPromptNote(text: question.fingerprint)
+                }
+                // E24-S3c ruling R2: Rust's code line says "Verified code" only
+                // for Apple's or a Developer ID's code; the path is a hint.
+                SshPromptNote(text: question.code)
+                if !question.path.isEmpty {
+                    SshPromptNote(text: "Path (a hint only): \(question.path)")
+                }
+                // git-approval shows its payload digest in the panel.
+                if let digest = question.digest, question.kind != .git {
+                    SshPromptNote(text: digest)
                 }
                 SshPromptNote(text: question.note)
                 if ask.verifying != nil {
@@ -217,21 +226,27 @@ struct SshKeyUseDialog: View {
     static func glyph(_ kind: SshQuestionKind) -> String {
         switch kind {
         case .forwarded: "arrows-left-right"
-        case .unverified: "warning-circle"
-        case .approval, .once, .unknown: "shield-check"
+        case .unverified, .gitError: "warning-circle"
+        case .approval, .once, .unknown, .git: "shield-check"
         }
+    }
+
+    /// git-approval's key and digest values are in the mono face, as the frame sets them.
+    static func mono(_ label: String?) -> Bool {
+        label == "Selected key" || label?.hasSuffix("payload digest") == true
     }
 
     /// `ssh-approval`: labelled Purpose and Destination; the others: their
     /// lines as Rust words them.
     @ViewBuilder private func panel(_ question: SshQuestion) -> some View {
         SshPromptPanel {
-            if question.kind == .approval || question.kind == .unknown {
+            if [.approval, .unknown, .git].contains(question.kind) {
                 ForEach(Array(question.panel.enumerated()), id: \.offset) { index, line in
                     let parts = line.split(separator: ":", maxSplits: 1).map(String.init)
                     Text(verbatim: parts.first ?? line).font(.sans(14, .semibold))
                         .padding(.top, index > 0 ? 10 : 0)
                     Text(verbatim: (parts.count > 1 ? parts[1] : "").trimmingCharacters(in: .whitespaces))
+                        .font(Self.mono(parts.first) ? .mono(13) : .sans(14))
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 4)
                 }
@@ -289,34 +304,6 @@ struct SshKeys: NSViewRepresentable {
             guard let window, let model, event.windowNumber == window.windowNumber else { return false }
             return model.sshKey(event)
         }
-    }
-}
-
-/// Frame `e24-s1-ssh-unknown` (INT-06.E24.09, INT-06.E24.29): Larsal did not
-/// sign, because macOS could not verify the program asking.
-struct SshNoticeDialog: View {
-    let window: MainWindowModel
-    let notice: SshQuestion
-
-    var body: some View {
-        DialogCard(tint: "teal", glyph: "warning-circle", title: notice.heading, text: notice.text, width: 600) {
-            DialogBody { SshPromptNote(text: notice.note, top: 0) }
-        } foot: {
-            SheetButton(title: "Deny", cancel: true) { window.closeSshNotice() }
-        }
-    }
-}
-
-struct SshNoticeSheet: View {
-    let window: MainWindowModel
-    let notice: SshQuestion
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
-            SshNoticeDialog(window: window, notice: notice).padding(.top, 52)
-        }
-        .onExitCommand { window.closeSshNotice() }
     }
 }
 

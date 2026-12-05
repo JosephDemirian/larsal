@@ -13,9 +13,14 @@ struct SshKeyUseTests {
     init() { ParityDemo.setUp() }
 
     static let fingerprint = "SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc"
-    /// The system ssh is platform code: no team, in Rust's words for one
-    /// (`code_of`; lead ruling (F)).
-    static let code = "com.apple.ssh · no team · code 0a1b2c3d4e5f60718293"
+    /// The system ssh is Apple's code, by the code requirement check, in
+    /// Rust's words for it (`code_of`; E24-S3c ruling R2).
+    static let code = "Verified code: com.apple.ssh · Apple system program · code 0a1b2c3d4e5f60718293"
+    /// The git-approval frame's relay in a Developer ID build.
+    static let relayCode =
+        "Verified code: app.larsal.desktop.sign · Developer ID: ABCDE12345 · code 1a2b3c4d5e6f70819203"
+    /// A SHA-512 payload digest, lowercase hex.
+    static let digest = "SHA-512 payload digest: " + String(repeating: "0f", count: 64)
 
     /// A frame's words, as Rust words them (`Question::heading`, `text`,
     /// `panel`, `note`).
@@ -65,23 +70,30 @@ struct SshKeyUseTests {
                 panel: [],
                 note: "A process name or path alone cannot prove which program is asking. "
                     + "Close the request and start again.")
+        case .git: gitWords
+        case .gitError: gitErrorWords
         }
     }
 
     /// The frames' questions.
     static func question(_ kind: SshQuestionKind, id: UInt64 = 7) -> SshQuestion {
         let words = Self.words(kind)
+        let git = kind == .git
         return SshQuestion(
             id: id, kind: kind, heading: words.heading, text: words.text, panel: words.panel,
-            fingerprint: fingerprint, note: words.note, program: "ssh", code: code, path: "/usr/bin/ssh",
-            digest: nil, untilLock: kind == .approval, expiresInMs: 60_000)
+            fingerprint: fingerprint, note: words.note, program: git ? "larsal-sign" : "ssh",
+            code: git ? relayCode : code, verified: true,
+            path: git ? "/Applications/Larsal.app/Contents/MacOS/larsal-sign" : "/usr/bin/ssh",
+            digest: git ? digest : nil, untilLock: kind == .approval, expiresInMs: 60_000)
     }
 
     static let start = Date(timeIntervalSince1970: 1_793_093_400)
 
     /// Renders `view` offscreen (never ordered front, AGENTS.md rule 10) in
-    /// light and dark as `name`.
-    func shoot(_ view: some View, _ name: String) async throws {
+    /// light and dark as `name`; the words its accessibility tree speaks.
+    @discardableResult
+    func shoot(_ view: some View, _ name: String) async throws -> String {
+        var said = ""
         let root = view.fixedSize().font(.sans(14)).foregroundStyle(Tok.text)
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
@@ -104,9 +116,12 @@ struct SshKeyUseTests {
             try tree.write(to: out.deletingPathExtension().appendingPathExtension("ax.json"))
             let spoken = String(bytes: tree, encoding: .utf8) ?? ""
             #expect(!spoken.contains("BEGIN OPENSSH"), "no private material")
+            // JSONSerialization writes / as \/.
+            said = spoken.replacingOccurrences(of: "\\/", with: "/")
         }
         #expect(host.frame.size.width == 600)
         offscreen.contentView = nil
+        return said
     }
 
     @Test("Option A e24-s1-ssh-approval, -ssh-once, -ssh-forwarded, -ssh-unknown, -ssh-revocation, offscreen")
@@ -137,6 +152,8 @@ struct SshKeyUseTests {
         #expect(titles(.forwarded) == ["Deny", "Verify and Allow Once"])
         #expect(titles(.unknown) == ["Deny", "Verify and Allow Once"])
         #expect(titles(.unverified) == ["Deny"])
+        #expect(titles(.git) == ["Deny", "Verify and Allow Once"], "git-approval: once only")
+        #expect(titles(.gitError) == ["Deny"])
         var plain = Self.question(.approval)
         plain.untilLock = false
         #expect(SshAsk(question: plain, shown: Self.start).choices.map(\.title) == ["Deny", "Allow Once"])
@@ -153,7 +170,7 @@ struct SshKeyUseTests {
         window.sshAsk = SshAsk(question: question, shown: shown)
         await screen.settle()
         #expect(screen.node(question.heading) != nil)
-        for line in [question.text, Self.fingerprint, question.note, "Verified code: \(Self.code)"] {
+        for line in [question.text, Self.fingerprint, question.note, Self.code, "Path (a hint only): /usr/bin/ssh"] {
             #expect(screen.strings().contains(line), "\(line)")
         }
         try await screen.press("Deny")

@@ -248,6 +248,7 @@ fn e24_s15_c2_f1_no_private_copy_after_lock_remove_lifetime_or_turn_off() {
     let options = Options {
         socket: dir.join("L/agent.sock"),
         question_time: Duration::from_secs(5),
+        relay: None,
     };
     let sock = options.socket.clone();
     let agent = OwnAgent::start(options, Arc::clone(&keyring), Arc::new(Yes)).unwrap();

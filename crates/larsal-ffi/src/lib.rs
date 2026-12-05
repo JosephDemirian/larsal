@@ -34,6 +34,8 @@ pub mod share_edit;
 #[cfg(test)]
 mod share_holes;
 pub mod ssh;
+#[cfg(debug_assertions)]
+mod ssh_seam;
 pub mod start;
 #[cfg(feature = "sync")]
 pub mod sync;
