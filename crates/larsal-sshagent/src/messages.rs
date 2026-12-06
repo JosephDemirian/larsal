@@ -5,6 +5,7 @@
 //! reused: MI06-01 to MI06-04, MI06-19, MI06-21, MI06-22, MI06-26, MI06-28,
 //! MI06-33 and MI06-34 ([`RETIRED`]). MI06-20, MI06-25 and MI06-32 take the
 //! own agent's words and MI06-38 and MI06-39 are new (proposed-cards.md).
+//! E24-S3d: MI06-40 to MI06-43, a key on a security key (proposed-cards.md).
 //! E24-S3b's question (INT-06.E24.19) took the words of MI06-29, MI06-30,
 //! MI06-31 and MI06-37, which are retired too (E24-S3c, finding F-952): the
 //! question's words come from `server::Question`.
@@ -16,7 +17,7 @@
 use crate::Error;
 
 /// Every message of the card in use, by ID, rising.
-pub const MESSAGES: [(&str, &str); 24] = [
+pub const MESSAGES: [(&str, &str); 28] = [
     (
         "MI06-05",
         "This key is already loaded from another open vault, ‹vault name›. Lock that vault or remove the key there first.",
@@ -91,6 +92,21 @@ pub const MESSAGES: [(&str, &str); 24] = [
         "MI06-39",
         "No system-agent keys are forwarded. Existing copies elsewhere must be removed or revoked separately.",
     ),
+    // E24-S3d (INT-06.E24.17; proposed-cards.md): a key on a security key.
+    // While it waits for the touch: M06-35's words.
+    ("MI06-40", "Waiting for a touch on the security key…"),
+    // No device: M06-17's words.
+    (
+        "MI06-41",
+        "Your security key is not connected. Plug it in, then try again.",
+    ),
+    // No touch before the request's deadline: M06-18's words.
+    (
+        "MI06-42",
+        "The security key was not touched in time. Try again, and touch the key when it flashes.",
+    ),
+    // A refused handle, a malformed reply or another device failure.
+    ("MI06-43", "Signature could not be made"),
 ];
 
 /// The system agent's messages E24-S3a retired (LD-385, LD-390), and the

@@ -18,6 +18,8 @@ use larsal_ffi::ssh::{SshChoice, SshEvent, SshFailure, SshQuestionKind};
 use larsal_format::keys::Credentials;
 use larsal_format::limits::Limits;
 use larsal_format::{Saved, save};
+use larsal_hwkey::fido::SkKind;
+use larsal_hwkey::fido_sim::{Authenticator, FidoSim, Touch};
 use larsal_model::entry::Field;
 use larsal_model::{Argon2Kind, Attachment, Encryption, Entry, Group, Kdf, Time, Uuid, Vault};
 use larsal_sshagent::{SETTINGS_NAME, Settings, Source, SshKey};
@@ -160,8 +162,15 @@ fn vault_file_with(dir: &Dir, entries: Vec<Entry>, edit: impl FnOnce(&mut Vault)
 /// A test session with the feature on: Larsal's own agent at
 /// `dir/Larsal/agent.sock`.
 fn session(dir: &Dir, question_time: Duration) -> Arc<Session> {
+    session_with(dir, question_time, FidoSim::with(Vec::new()))
+}
+
+/// [`session`] with `sim` as the bus keys on a security key sign through
+/// (E24-S3d; never a real device).
+fn session_with(dir: &Dir, question_time: Duration, sim: FidoSim) -> Arc<Session> {
     let session = Session::new();
     session.set_ssh_options(dir.join("Larsal/agent.sock"), question_time);
+    session.set_ssh_security_keys(sim);
     session.set_ssh_agent(true);
     session
 }
@@ -441,6 +450,7 @@ fn int06_21_feature_off_opens_no_socket_and_loads_nothing() {
     let path = vault_file(&dir, vec![ssh_entry(1, E1, PASS, k1e, |_| {})]);
     let session = Session::new();
     session.set_ssh_options(dir.join("Larsal/agent.sock"), Duration::from_secs(60));
+    session.set_ssh_security_keys(FidoSim::with(Vec::new()));
     session.set_ssh_agent(false);
     let id = unlock(&session, &path);
     session.ssh_settled();
@@ -1106,4 +1116,76 @@ fn e24_s16_an_edit_of_the_entry_ends_its_revision_and_grant() {
     assert_eq!(q.kind, SshQuestionKind::Approval, "asked anew");
     assert!(!session.answer_ssh_question(q.id, SshChoice::Deny, None));
     assert_eq!(reply.join().unwrap(), [5]);
+}
+
+/// E24-S3d (INT-06.E24.17, LD-389, ruling (3)): a demo key on a security key
+/// (made through the simulated authenticator, saved as an openssh-key-v1 sk
+/// private key) signs through larsal-ffi's FIDO client with the simulator
+/// the test passes in: one request reaches the device, M06-35 shows while
+/// it waits for the touch and ends with the wait, and with the device gone
+/// the notice in frame git-error's layout tells M06-17's words (MI06-41).
+/// The simulated user touches the key once M06-35 shows (event order, no
+/// clock: round 2, R8).
+#[test]
+fn e24_s3d_an_sk_demo_key_signs_through_the_simulated_device() {
+    let _t = timed();
+    let dir = Dir::new("a");
+    let mut a = Authenticator::new();
+    a.touch = Touch::Never;
+    let made = a.make(SkKind::Ed25519, "ssh:larsal-demo");
+    let sim = FidoSim::real_time(vec![a]);
+    let kind = b"sk-ssh-ed25519@openssh.com";
+    let public = [s(kind), s(&made.public), s(made.application.as_bytes())].concat();
+    let fields = [public.clone(), vec![0x01], s(&made.handle), s(b"")].concat();
+    let file = common::hand_built(&public, &fields, "sk@demo");
+    let path = vault_file(&dir, vec![ssh_entry(1, "Security key", "", file, |_| {})]);
+    let session = session_with(&dir, Duration::from_secs(60), sim.clone());
+    unlock(&session, &path);
+    session.ssh_settled();
+    assert_eq!(
+        own(&dir),
+        std::slice::from_ref(&public),
+        "the sk key is in Larsal's agent"
+    );
+    let before = sim.requests();
+    let reply = sign_later(&dir, &public);
+    let q = question(&session);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
+    while !larsal_ffi::hwkey::security_key_waits() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    sim.dev(0).touch = Touch::After(Duration::ZERO);
+    let reply = reply.join().unwrap();
+    assert_eq!(reply[0], 14, "a signature");
+    assert!(
+        reply[5..].starts_with(&s(kind)),
+        "an sk-ssh-ed25519 signature"
+    );
+    assert!(
+        !larsal_ffi::hwkey::security_key_waits(),
+        "M06-35 ends with the wait"
+    );
+    assert_eq!(
+        sim.requests(),
+        before + 1,
+        "one request reached the simulated device"
+    );
+    sim.pull_out(0);
+    let reply = sign_later(&dir, &public);
+    let q = question(&session);
+    session.answer_ssh_question(q.id, SshChoice::AllowOnce, Some(VAULT_PASS.into()));
+    assert_eq!(reply.join().unwrap(), [5], "no device: failure 5");
+    let n = session.ssh_notice().expect("a notice");
+    assert_eq!(n.kind, SshQuestionKind::GitError);
+    assert_eq!(n.heading, "Signature could not be made");
+    assert_eq!(
+        n.text,
+        "Your security key is not connected. Plug it in, then try again."
+    );
+    assert_eq!(
+        sim.requests(),
+        before + 1,
+        "nothing reached a removed device"
+    );
+    session.stop_ssh_agent();
 }

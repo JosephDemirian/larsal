@@ -28,9 +28,17 @@ objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFDat
 # IOKit does, with no device; turned on by the dev-dependency below. Never
 # in product builds.
 test-callbacks = []
+# E24-S3d (OD-01): the simulated FIDO authenticator, `fido_sim`, whose
+# credentials sign through larsal-crypto (P-256 through its test key). Turned
+# on only by dev-dependencies (this crate, larsal-sshagent, larsal-ffi); a
+# release larsal-ffi has no symbol of it.
+test-fido-sim = ["larsal-crypto/test-p256-key"]
+# E24-S3d: the fuzz targets' way in (fuzz/fuzz_targets/hwkey_*.rs); only
+# fuzz/Cargo.toml turns it on.
+fuzz-door = []
 
 [dev-dependencies]
-larsal-hwkey = { workspace = true, features = ["test-callbacks"] }
+larsal-hwkey = { workspace = true, features = ["test-callbacks", "test-fido-sim"] }
 # The simulated device's slots answer through the software key (INT-07.29).
 larsal-format = { workspace = true, features = ["software-key"] }
 # The AT-H03 and AT-H04 tests save and open small vaults.

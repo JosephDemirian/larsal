@@ -6,7 +6,7 @@
 use larsal_format::error::HardwareKeyReason;
 use larsal_format::keys::ChallengeResponse;
 use larsal_hwkey::{Detection, Event, KeyChoice, Reason, Slot};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A key and slot (INT-07.5). `serial` 0 asks the first usable key
 /// (D-INT07-6). Not secret.
@@ -109,12 +109,19 @@ impl Choice {
     }
 }
 
-/// Whether a challenge waits for a touch now (M06-35).
-static WAITS: AtomicBool = AtomicBool::new(false);
+/// How many waits for a touch there are now (M06-35): a challenge's, and
+/// each SSH sign by a key on a security key (E24-S3d round 2, R6).
+static WAITS: AtomicUsize = AtomicUsize::new(0);
 
-/// A touch event: the flag for M06-35, then the window reads again.
-fn touch(event: Event) {
-    WAITS.store(event == Event::TouchNeeded, Ordering::SeqCst);
+/// A touch event: one wait more or one less (never below none), then the
+/// window reads again. M06-35 shows while any wait is left, so one wait's
+/// end never hides another's.
+pub(crate) fn touch(event: Event) {
+    if event == Event::TouchNeeded {
+        WAITS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        let _ = WAITS.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
     crate::session::changed();
 }
 
@@ -124,7 +131,7 @@ fn touch(event: Event) {
 #[uniffi::export]
 #[must_use]
 pub fn security_key_waits() -> bool {
-    WAITS.load(Ordering::SeqCst)
+    WAITS.load(Ordering::SeqCst) > 0
 }
 
 /// MOD-12.10 step 6, APP-07.16 check 6 (F-126): the chosen key and slot
@@ -483,10 +490,39 @@ pub(crate) mod tests {
         assert_eq!(got, UnlockResult::Unlocked);
     }
 
+    /// The tests that count touch waits run one at a time: the count is
+    /// the process's.
+    fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ALONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn f_107_touch_events_drive_m06_35() {
+        let _alone = waits_alone();
         touch(Event::TouchNeeded);
         assert!(security_key_waits());
+        touch(Event::TouchEnded);
+        assert!(!security_key_waits());
+    }
+
+    /// E24-S3d round 2 (R6): two SSH signs wait for a touch; A's end leaves
+    /// M06-35 on while B still waits, B's end turns it off, and an end with
+    /// no wait left counts nothing.
+    #[test]
+    fn e24_s3d_the_touch_notice_counts_every_waiting_request() {
+        let _alone = waits_alone();
+        touch(Event::TouchNeeded);
+        touch(Event::TouchNeeded);
+        touch(Event::TouchEnded);
+        assert!(security_key_waits(), "B still waits");
+        touch(Event::TouchEnded);
+        assert!(!security_key_waits(), "no wait left");
+        touch(Event::TouchEnded);
+        touch(Event::TouchNeeded);
+        assert!(security_key_waits(), "never below none");
         touch(Event::TouchEnded);
         assert!(!security_key_waits());
     }

@@ -77,3 +77,6 @@ larsal-crypto = { workspace = true, features = ["test-kem-secret", "test-random"
 # E22-S4: the file tests reach the unprotected-disk consent through the app's job;
 # never in a product build.
 larsal-files = { workspace = true, features = ["test-volume"] }
+# E24-S3d (OD-01): every test that turns Larsal's agent on passes the simulated
+# authenticator (`Session::set_ssh_security_keys`); never in a product build.
+larsal-hwkey = { workspace = true, features = ["test-fido-sim"] }

@@ -17,6 +17,19 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+mod cbor;
+mod ctaphid;
+pub mod fido;
+// E24-S3d: the simulated FIDO authenticator (OD-01), for tests only: the
+// feature is turned on by dev-dependencies alone.
+#[cfg(any(test, feature = "test-fido-sim"))]
+pub mod fido_sim;
+#[cfg(test)]
+mod fido_tests;
+// The fuzz targets' way in (fuzz/fuzz_targets/hwkey_*.rs); never in the
+// workspace's builds.
+#[cfg(feature = "fuzz-door")]
+pub mod fuzz_door;
 mod protocol;
 #[cfg(test)]
 mod sim;
@@ -34,7 +47,7 @@ use larsal_crypto::secret::SecretBytes;
 use larsal_format::error::HardwareKeyReason;
 use larsal_format::keys::ChallengeResponse;
 use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// MI07-01 (INT-07.7, INT-07.20): the line for [`Reason::NotPermitted`] on
@@ -256,6 +269,21 @@ pub trait Bus {
     fn watch(&self, sink: Box<dyn Fn(Change) + Send>) -> Result<Self::Watch, Reason>;
 }
 
+/// A bus that also opens FIDO interfaces (E24-S3d): the IOKit code, or the
+/// simulated authenticator in tests.
+pub trait FidoBus: Bus {
+    /// An opened FIDO interface.
+    type Fido: FidoDevice;
+    /// Opens the FIDO interface of `device` (usage page `F1D0`, usage `01`)
+    /// without seizing it, for 64-byte input and output reports
+    /// (INT-07.8). Never opens a keyboard interface. The interface closes
+    /// when the returned value is dropped.
+    ///
+    /// # Errors
+    /// `Missing` when the device or its FIDO interface is gone, else `Failed`.
+    fn open_fido(&self, device: &DeviceInfo) -> Result<Self::Fido, Reason>;
+}
+
 /// An opened interface: 8-byte feature reports with report id 0 (INT-07.8).
 pub trait Device {
     /// Reads one feature report into `report`.
@@ -270,11 +298,80 @@ pub trait Device {
     fn write(&mut self, report: &[u8; 8]) -> Result<(), Reason>;
 }
 
-/// The process-wide lock of INT-07.13.
-static DEVICE_LOCK: Mutex<()> = Mutex::new(());
+/// An opened FIDO interface: 64-byte CTAPHID reports with no report id
+/// (E24-S3d). A removed device is a failed read or write (`Missing`).
+pub trait FidoDevice {
+    /// Writes one output report.
+    ///
+    /// # Errors
+    /// `Missing` when the device is gone, else `Failed`.
+    fn write(&mut self, report: &[u8; 64]) -> Result<(), Reason>;
+    /// Reads one input report into `report`, waiting at most `wait`; false
+    /// when none came in that time.
+    ///
+    /// # Errors
+    /// `Missing` when the device is gone, else `Failed`.
+    fn read(&mut self, report: &mut [u8; 64], wait: Duration) -> Result<bool, Reason>;
+}
 
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    DEVICE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+/// The process-wide gate of INT-07.13: one device operation at a time. It
+/// is taken by a check and a short pause, never by blocking on a lock, so
+/// an sk request gives up at its own deadline.
+static BUSY: AtomicBool = AtomicBool::new(false);
+const GATE_PAUSE: Duration = Duration::from_millis(5);
+
+/// The device is ours until this is dropped.
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn try_turn() -> Option<Turn> {
+    // Built only on success: a `Turn` made and dropped here would free the
+    // device another operation holds.
+    if BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        Some(Turn)
+    } else {
+        None
+    }
+}
+
+/// Challenge-response and detection wait for the device as before: an sk
+/// operation that holds it ends at its own deadline (INT-07.13).
+fn one_at_a_time() -> Turn {
+    loop {
+        if let Some(turn) = try_turn() {
+            return turn;
+        }
+        std::thread::sleep(GATE_PAUSE);
+    }
+}
+
+/// The sk path waits for the device until `deadline` on the bus clock, or
+/// until `cancel` says so; nothing is sent before it has the device.
+fn turn_before<B: Bus>(
+    bus: &B,
+    deadline: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Turn, fido::SkError> {
+    loop {
+        if let Some(turn) = try_turn() {
+            return Ok(turn);
+        }
+        if cancel() {
+            return Err(fido::SkError::Cancelled);
+        }
+        if bus.now() >= deadline {
+            return Err(fido::SkError::Busy);
+        }
+        std::thread::sleep(GATE_PAUSE);
+    }
 }
 
 const YUBICO: u16 = 0x1050;

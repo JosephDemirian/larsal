@@ -1068,6 +1068,24 @@ P.push({ id: 'e7-s4', title: 'E7-S4 Browser requests (proposed)',
   ] });
 // ---------- end E7-S4 proposal additions ----------
 
+// ---------- E24-S3d SSH keys on a security key (proposed) ----------
+// Round 2, R5 (a): the touch notice of an SSH sign by a key on a security key (MI06-40, M06-35's words), alone and while another request's question shows, and MI06-41 to MI06-43 in frame git-error's layout. Public demo data only; the Swift showing waits for the owner's OK (W row, findings row).
+const e24s3dTouch = () => e24Panel('<span role="status">Waiting for a touch on the security key…</span>');
+const e24s3dEnd = 'Larsal did not sign and sent nothing. Start the request again.';
+const E24_S3D_FRAMES = [
+ ['sk-touch','Waiting for a touch on the security key…','Development key · SSH authentication',
+  e24Panel('ssh · verified local program<br>SSH authentication · destination unknown')+e24Note(E24_FP),'','MI06-40 (M06-35) as the heading, a status; INT-06.E24.17/.19','fingerprint'],
+ ['sk-touch-question','Allow one use of Development key?','Ask before each use is on.',
+  e24s3dTouch()+e24Panel('ssh · verified local program<br>SSH authentication · destination unknown')+e24Note(E24_FP),e24Button('Deny',false,true)+e24Button('Verify and Allow Once',true),'MI06-40 (M06-35) for an earlier request; INT-06.E24.17/.19','shield-check'],
+ ['sk-not-connected','Signature could not be made','Your security key is not connected. Plug it in, then try again.',
+  e24Note(e24s3dEnd),e24Button('Close',false,true),'MI06-43, MI06-41 (M06-17); INT-06.E24.17/.29','warning-circle'],
+ ['sk-not-touched','Signature could not be made','The security key was not touched in time. Try again, and touch the key when it flashes.',
+  e24Note(e24s3dEnd),e24Button('Close',false,true),'MI06-43, MI06-42 (M06-18); INT-06.E24.17/.29','warning-circle'],
+ ['sk-failed','Signature could not be made','',
+  e24Note(e24s3dEnd),e24Button('Close',false,true),'MI06-43; INT-06.E24.17/.29','warning-circle']
+];
+P.push({id:'e24-s3d',title:'E24-S3d · SSH keys on a security key (proposed)',line:'Adds the touch notice of an SSH sign by a key on a security key: M06-35’s words (MI06-40) from the moment the request has gone to the key until the wait ends, alone or above the next request’s question; and the three ways a sign can end without a signature, in frame git-error’s layout with Close only: no key connected (MI06-41, M06-17’s words), no touch before the request’s deadline (MI06-42, M06-18’s words), any other failure (MI06-43, the heading alone). Where the notice shows with the main window closed, and whether the window comes forward, is the owner’s choice. Serves INT-06.E24.17, INT-06.E24.19, INT-06.E24.29. Waiting: the owner’s OK.',frames:E24_S3D_FRAMES.map(([state,title,text,body,foot,rules,icon])=>({id:`e24-s3d-${state}`,t:`E24-S3d ${title}`,n:`${rules}. Proposal only.`,card:true,after:win=>{win.closest('figure').style.width='min-content';},html:()=>dlg('--teal',icon,title,text,body,foot,'wide').replace('class="dlg wide"','class="dlg wide" style="width:600px"')}))});
+// ---------- end E24-S3d proposal additions ----------
 // ---------- board ----------
 let PTHEME = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
 function frameHtml(f, bw) {

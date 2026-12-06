@@ -23,15 +23,23 @@
 //! passphrase or the data to sign (AGENTS rule 4); the vault password the
 //! user types for a fresh check goes into a wiped buffer at once and is
 //! never kept.
+//!
+//! E24-S3d (INT-06.E24.17, LD-389): a key on a security key signs through
+//! Larsal's own FIDO client in larsal-hwkey ([`Fido`]), the only provider,
+//! chosen here with no setting and no path. Only the app's own turn-on
+//! gives it the USB bus; a test's options or a test launch never reach a
+//! device. The touch wait shows M06-35 where a challenge's does.
 
 use crate::session::{self, LarsalError, Session};
 use crate::views::Copied;
 use larsal_crypto::secret::SecretString;
+use larsal_hwkey::Event;
+use larsal_hwkey::fido::{SkAsk, SkError, SkKind, sk_sign};
 use larsal_model::{Uuid, Vault};
 use larsal_sshagent::messages::{Names, text};
 use larsal_sshagent::{
-    Asker, Decision, EntryKey, Keyring, Kind, Options, OwnAgent, Question, Settings, Source,
-    current_stamp, key_path, unlock_plan,
+    Asker, Decision, EntryKey, Keyring, Kind, Options, OwnAgent, Question, Settings, SkFailure,
+    SkRequest, SkSignature, SkSigner, Source, current_stamp, key_path, unlock_plan,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -273,6 +281,53 @@ struct State {
     /// The adds a lock or the turn-off stopped, for [`Session::ssh_settled`]:
     /// each ends after the key it decrypts and loads nothing.
     stopping: Vec<JoinHandle<()>>,
+    /// Tests: the bus keys on a security key sign through (the simulated
+    /// authenticator), from [`Session::set_ssh_security_keys`].
+    sk: Option<Arc<dyn SkSigner>>,
+}
+
+/// E24-S3d (INT-06.E24.17, LD-389): Larsal's own FIDO client on `bus`, the
+/// only way a key on a security key signs: CTAPHID on the FIDO interface
+/// (usage page F1D0, usage 01), one device operation at a time, the touch
+/// wait ending at the request's deadline. The key handle stays in the
+/// client's wiped buffers; the reply's words come from Larsal's agent.
+struct Fido<B>(B);
+
+impl<B: larsal_hwkey::FidoBus + Send + Sync> SkSigner for Fido<B> {
+    fn sign(
+        &self,
+        r: &SkRequest,
+        cancel: &dyn Fn() -> bool,
+        touch: &dyn Fn(bool),
+    ) -> Result<SkSignature, SkFailure> {
+        let ask = SkAsk {
+            kind: if r.ed25519 {
+                SkKind::Ed25519
+            } else {
+                SkKind::EcdsaP256
+            },
+            application: r.application,
+            handle: r.handle,
+            flags: r.flags,
+            data: r.data,
+            left: r.left,
+        };
+        sk_sign(&self.0, &ask, cancel, touch)
+            .map(|a| SkSignature {
+                signature: a.signature,
+                flags: a.flags,
+                counter: a.counter,
+            })
+            .map_err(|e| match e {
+                SkError::Missing => SkFailure::Missing,
+                SkError::TimedOut => SkFailure::TimedOut,
+                SkError::Refused => SkFailure::Refused,
+                SkError::Malformed => SkFailure::Malformed,
+                SkError::Cancelled => SkFailure::Cancelled,
+                SkError::Busy => SkFailure::Busy,
+                SkError::Failed => SkFailure::Failed,
+            })
+    }
 }
 
 /// The session's SSH agent part.
@@ -342,7 +397,9 @@ fn shown(question: &Question) -> SshQuestion {
             Kind::Unknown => SshQuestionKind::Unknown,
             Kind::Unverified => SshQuestionKind::Unverified,
             Kind::Git => SshQuestionKind::Git,
-            Kind::GitError => SshQuestionKind::GitError,
+            // E24-S3d: a security key's failure is a notice in frame
+            // git-error's layout: its heading, line and note, Close only.
+            Kind::GitError | Kind::SecurityKey => SshQuestionKind::GitError,
         },
         heading: question.heading(),
         text: question.text(),
@@ -415,6 +472,16 @@ impl Asker for Ask {
         drop(typed);
         self.answered.notify_all();
         session::changed();
+    }
+
+    /// E24-S3d: a key on a security key waits for the user's touch; M06-35
+    /// shows where a challenge's touch wait shows it, until the wait ends.
+    fn touch(&self, waiting: bool) {
+        crate::hwkey::touch(if waiting {
+            Event::TouchNeeded
+        } else {
+            Event::TouchEnded
+        });
     }
 }
 
@@ -582,6 +649,15 @@ impl Session {
         });
     }
 
+    /// Tests: keys on a security key sign through `bus` (larsal-hwkey's
+    /// simulated authenticator, feature `test-fido-sim`) from the next
+    /// turn-on. A turn-on with test options and no such bus gives Larsal's
+    /// agent none: only the app's own turn-on reaches the USB bus.
+    #[doc(hidden)]
+    pub fn set_ssh_security_keys<B: larsal_hwkey::FidoBus + Send + Sync + 'static>(&self, bus: B) {
+        self.ssh.state().sk = Some(Arc::new(Fido(bus)));
+    }
+
     /// INT-06.E24.11's fresh check: `typed` is the password of the vault
     /// whose keyring session is `who`, through the unlock's own key
     /// derivation with the vault's other key parts (APP-06's path,
@@ -702,7 +778,15 @@ impl Session {
             options.relay = relay();
             let ask: Arc<dyn Asker> = self.ssh.ask.clone();
             self.ssh.keyring.set_current(self.revision_check());
-            match OwnAgent::start(options, Arc::clone(&self.ssh.keyring), ask) {
+            // E24-S3d: the USB bus only when the app itself turns the agent
+            // on; a test's options or a test launch never reach a device.
+            let sk = if s.options.is_some() || crate::instance::started_by_test() {
+                s.sk.clone()
+            } else {
+                let usb: Arc<dyn SkSigner> = Arc::new(Fido(larsal_hwkey::usb::UsbBus::new()));
+                Some(usb)
+            };
+            match OwnAgent::start_with_sk(options, Arc::clone(&self.ssh.keyring), ask, sk) {
                 Ok(agent) => {
                     s.agent = Some(agent);
                     s.agent_error = None;
@@ -1115,6 +1199,7 @@ mod tests {
     fn two_vaults(dir: &crate::test_dir::TempDir) -> (Arc<Session>, u64, u64) {
         let session = Session::new();
         session.set_ssh_options(dir.join("agent.sock"), Duration::from_secs(60));
+        session.set_ssh_security_keys(larsal_hwkey::fido_sim::FidoSim::with(Vec::new()));
         session.set_ssh_agent(true);
         for (name, pass) in [("family", "demo-pass-9"), ("personal", "demo-pass-7")] {
             let path = dir.join(format!("{name}.larsalvault"));

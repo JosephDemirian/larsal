@@ -54,7 +54,7 @@ pub use new_key::{new_key_blocked, new_key_files};
 pub use purpose::Scope;
 pub use server::{
     Asker, Decision, IDLE, Kind, MAX_CLIENTS, MAX_PENDING, MAX_PENDING_PER_PEER, Options, OwnAgent,
-    QUESTION_TIME, Question, scope_name, setup_line,
+    QUESTION_TIME, Question, SkFailure, SkRequest, SkSignature, SkSigner, scope_name, setup_line,
 };
 pub use settings::{MAX_SETTINGS, SETTINGS_NAME, Settings, Source};
 
@@ -99,10 +99,11 @@ pub enum Error {
     },
     /// MI06-24: the settings attachment cannot be read (INT-06.2).
     SettingsUnreadable,
-    /// MI06-38 (INT-06.E24.17, INT-06.E24.29): a key on a security key
-    /// (`sk-…`). Larsal's agent has no reviewed signing backend for it yet
-    /// (E24-S3d), so it is not loaded: no software stands in for the
-    /// security key and no library is loaded.
+    /// MI06-38 (INT-06.E24.17, INT-06.E24.29): a key type Larsal's agent
+    /// has no reviewed signing backend for, or (E24-S3d) a key on a
+    /// security key whose application does not begin with `ssh:` or whose
+    /// flags ask for user verification: it is not loaded. No software
+    /// stands in for a security key and no library is loaded.
     NeedsBackend,
 }
 

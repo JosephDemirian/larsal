@@ -1186,6 +1186,7 @@ version = "0.1.0"
 dependencies = [
  "larsal-core",
  "larsal-crypto",
+ "larsal-hwkey",
  "larsal-model",
  "larsal-platform",
  "proptest",

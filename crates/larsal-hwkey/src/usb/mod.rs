@@ -3,19 +3,23 @@
 //! with report id 0. The only place in this crate where `unsafe` is allowed
 //! (Rust rule 2); every block carries a `// SAFETY:` note, enforced by
 //! `undocumented_unsafe_blocks`. Listing reads properties only and opens
-//! nothing; no input report is ever read, so a key's typed one-time
-//! passwords never reach Larsal (INT-07 Security notes). Every function here is
-//! safe to call. Plug-in and removal events are in [`watch`].
+//! nothing; input reports are read only on the FIDO interface (usage page
+//! `F1D0`, usage `01`) for SSH keys on a security key ([`fido`], E24-S3d),
+//! never from a keyboard interface, so a key's typed one-time passwords
+//! never reach Larsal (INT-07 Security notes). Every function here is safe
+//! to call. Plug-in and removal events are in [`watch`].
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod fido;
 mod watch;
 
+pub use fido::UsbFido;
 pub use watch::UsbWatch;
 #[cfg(feature = "test-callbacks")]
 pub use watch::callbacks_for_tests;
 
-use crate::{Bus, Change, Device, DeviceInfo, Interface, Reason};
+use crate::{Bus, Change, Device, DeviceInfo, FidoBus, Interface, Reason};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use objc2_core_foundation::{CFIndex, CFNumber, CFRetained, CFSet, CFString};
@@ -135,6 +139,25 @@ fn reason(code: IOReturn) -> Reason {
         Reason::Missing
     } else {
         Reason::Failed
+    }
+}
+
+impl FidoBus for UsbBus {
+    type Fido = UsbFido;
+
+    /// Opens only an interface with primary usage page `F1D0` and usage
+    /// `01`, shared, never seized (INT-07.8, E24-S3d).
+    fn open_fido(&self, device: &DeviceInfo) -> Result<UsbFido, Reason> {
+        let found = interfaces()
+            .into_iter()
+            .find(|f| f.interface == Some(Interface::Fido) && f.same_device(device))
+            .ok_or(Reason::Missing)?;
+        // kIOHIDOptionsTypeNone: shared, not seized (INT-07.8).
+        let code = found.device.open(kIOHIDOptionsTypeNone);
+        if code != kIOReturnSuccess {
+            return Err(reason(code));
+        }
+        UsbFido::start(found.device)
     }
 }
 

@@ -286,11 +286,12 @@ impl AgentKey {
     }
 }
 
-/// True when Larsal's own agent signs with keys of this type (INT-06.33,
+/// True when this module signs with keys of this type (INT-06.33,
 /// INT-06.E24.17): `ssh-ed25519`, `ecdsa-sha2-nistp256`,
 /// `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` and `ssh-rsa`. Keys on a
-/// security key (`sk-…`) are not signed until a reviewed backend exists
-/// (E24-S3d).
+/// security key (`sk-…`) are never signed here: only the security key
+/// signs for them, through Larsal's own FIDO client (E24-S3d; see
+/// [`AgentKey::sk`] and [`sk_signature`]).
 #[must_use]
 pub fn can_sign(algorithm: &str) -> bool {
     [ED25519, NISTP256, NISTP384, NISTP521, RSA].contains(&algorithm)
@@ -420,6 +421,137 @@ const NISTP256: &str = "ecdsa-sha2-nistp256";
 const NISTP384: &str = "ecdsa-sha2-nistp384";
 const NISTP521: &str = "ecdsa-sha2-nistp521";
 const RSA: &str = "ssh-rsa";
+const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
+const SK_NISTP256: &str = "sk-ecdsa-sha2-nistp256@openssh.com";
+
+/// What Larsal's FIDO client needs of a key on a security key (E24-S3d,
+/// PROTOCOL.u2f): there is no private key in the host, but the key handle
+/// is secret and sits only in [`SecretBytes`]; `Debug` hides it.
+pub struct SkKey {
+    /// `true` for `sk-ssh-ed25519@openssh.com`, `false` for
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`.
+    pub ed25519: bool,
+    /// The application (FIDO rpId), for example `ssh:`.
+    pub application: String,
+    /// The key's flags byte (`01` user presence required, `04` user
+    /// verification required, `20` resident).
+    pub flags: u8,
+    /// The key handle (credential id).
+    pub handle: SecretBytes,
+}
+
+impl fmt::Debug for SkKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SkKey({}, flags {:02x}, [hidden])",
+            self.application, self.flags
+        )
+    }
+}
+
+impl AgentKey {
+    /// For a key on a security key, its application, flags and handle, read
+    /// from the agent form (`string` type, [`string` curve,] `string`
+    /// public key, `string` application, `byte` flags, `string` key handle,
+    /// `string` reserved). `None` for any other type, for fields that do
+    /// not parse, or for an application that is not UTF-8.
+    #[must_use]
+    pub fn sk(&self) -> Option<SkKey> {
+        let mut rest = self.fields.expose();
+        let kind = take(&mut rest)?;
+        let ed25519 = if kind == SK_ED25519.as_bytes() {
+            true
+        } else if kind == SK_NISTP256.as_bytes() && take(&mut rest)? == b"nistp256" {
+            false
+        } else {
+            return None;
+        };
+        take(&mut rest)?;
+        let application = core::str::from_utf8(take(&mut rest)?).ok()?.to_owned();
+        let (&flags, tail) = rest.split_first()?;
+        rest = tail;
+        let handle = SecretBytes::new(take(&mut rest)?.to_vec());
+        take(&mut rest)?;
+        rest.is_empty().then_some(SkKey {
+            ed25519,
+            application,
+            flags,
+            handle,
+        })
+    }
+}
+
+/// The SSH signature of PROTOCOL.u2f for a key on a security key (E24-S3d):
+/// `string` key type, `string` signature (Ed25519: the 64 bytes; ECDSA:
+/// `mpint r`, `mpint s`), `byte` flags, `uint32` counter. `signature` is
+/// what the authenticator returned (Ed25519 bytes, or ECDSA as X9.62 DER).
+/// It is first checked against the key in `public_blob` over the signed
+/// data, SHA-256(application) ‖ flags ‖ counter ‖ SHA-256(`data`): a
+/// signature that does not verify, made by another credential or over
+/// other data, is [`Error::SignatureInvalid`] and never leaves. Any other
+/// key type is [`Error::Unsupported`]; a key blob that does not parse is
+/// [`Error::KeyLength`]. Public data only; nothing here signs.
+pub fn sk_signature(
+    public_blob: &[u8],
+    data: &[u8],
+    signature: &[u8],
+    flags: u8,
+    counter: u32,
+) -> Result<Vec<u8>, Error> {
+    use p256::ecdsa::signature::Verifier as _;
+    let mut key = public_blob;
+    let kind = take(&mut key).ok_or(Error::KeyLength)?;
+    let ed25519 = if kind == SK_ED25519.as_bytes() {
+        true
+    } else if kind == SK_NISTP256.as_bytes() {
+        if take(&mut key) != Some(b"nistp256".as_slice()) {
+            return Err(Error::KeyLength);
+        }
+        false
+    } else {
+        return Err(Error::Unsupported);
+    };
+    let point = take(&mut key).ok_or(Error::KeyLength)?;
+    let application = take(&mut key).ok_or(Error::KeyLength)?;
+    if !key.is_empty() {
+        return Err(Error::KeyLength);
+    }
+    let signed = [
+        crate::hash::sha256(&[application]).expose(),
+        &[flags],
+        &counter.to_be_bytes(),
+        crate::hash::sha256(&[data]).expose(),
+    ]
+    .concat();
+    let blob = if ed25519 {
+        let public: [u8; 32] = point.try_into().map_err(|_| Error::KeyLength)?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public).map_err(|_| Error::KeyLength)?;
+        let sig =
+            ed25519_dalek::Signature::from_slice(signature).map_err(|_| Error::SignatureInvalid)?;
+        key.verify_strict(&signed, &sig)
+            .map_err(|_| Error::SignatureInvalid)?;
+        signature.to_vec()
+    } else {
+        let key =
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(|_| Error::KeyLength)?;
+        let sig =
+            p256::ecdsa::Signature::from_der(signature).map_err(|_| Error::SignatureInvalid)?;
+        key.verify(&signed, &sig)
+            .map_err(|_| Error::SignatureInvalid)?;
+        let (r, s) = sig.split_bytes();
+        let mut blob = Vec::new();
+        put_mpint(&mut blob, &r);
+        put_mpint(&mut blob, &s);
+        blob
+    };
+    let mut out = Vec::new();
+    put(&mut out, kind);
+    put(&mut out, &blob);
+    out.push(flags);
+    out.extend_from_slice(&counter.to_be_bytes());
+    Ok(out)
+}
 
 /// Signs with the agent form of a key: `string` type, then the private
 /// fields of INT-06.15's table. Every copy of secret bytes is wiped. The
@@ -935,6 +1067,143 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         }
     }
 
+    /// The agent form of a key on a security key (PROTOCOL.u2f).
+    fn sk_fields(
+        kind: &str,
+        curve: Option<&[u8]>,
+        public: &[u8],
+        application: &str,
+        flags: u8,
+        handle: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        put(&mut out, kind.as_bytes());
+        if let Some(curve) = curve {
+            put(&mut out, curve);
+        }
+        put(&mut out, public);
+        put(&mut out, application.as_bytes());
+        out.push(flags);
+        put(&mut out, handle);
+        put(&mut out, b"");
+        out
+    }
+
+    /// E24-S3d: the application, flags and handle of an sk key; nothing for
+    /// other types or broken fields.
+    #[test]
+    fn e24_s3d_sk_fields_are_read_from_the_agent_form() {
+        let ed = agent_key(
+            sk_fields(
+                SK_ED25519,
+                None,
+                &[7; 32],
+                "ssh:larsal-demo",
+                0x21,
+                b"demo-handle",
+            ),
+            SK_ED25519,
+        )
+        .sk()
+        .unwrap();
+        assert!(ed.ed25519);
+        assert_eq!(
+            (ed.application.as_str(), ed.flags),
+            ("ssh:larsal-demo", 0x21)
+        );
+        assert_eq!(ed.handle.expose(), b"demo-handle");
+        assert!(!format!("{ed:?}").contains("demo-handle"));
+        let ec = sk_fields(SK_NISTP256, Some(b"nistp256"), &[4; 65], "ssh:", 0x01, b"h");
+        assert!(!agent_key(ec.clone(), SK_NISTP256).sk().unwrap().ed25519);
+        let mut longer = ec.clone();
+        longer.push(0);
+        assert!(agent_key(longer, SK_NISTP256).sk().is_none());
+        let other_curve = sk_fields(SK_NISTP256, Some(b"nistp384"), &[4; 65], "ssh:", 1, b"h");
+        assert!(agent_key(other_curve, SK_NISTP256).sk().is_none());
+        let mut ed25519 = Vec::new();
+        put(&mut ed25519, ED25519.as_bytes());
+        assert!(agent_key(ed25519, ED25519).sk().is_none());
+    }
+
+    /// E24-S3d (PROTOCOL.u2f): the signature is checked over
+    /// SHA-256(application) ‖ flags ‖ counter ‖ SHA-256(data), then written as
+    /// `string` type, `string` signature, `byte` flags, `uint32` counter.
+    #[test]
+    fn e24_s3d_sk_signature_is_checked_then_built() {
+        let signed = |app: &[u8], flags: u8, counter: u32, data: &[u8]| {
+            [
+                crate::hash::sha256(&[app]).expose(),
+                &[flags],
+                &counter.to_be_bytes(),
+                crate::hash::sha256(&[data]).expose(),
+            ]
+            .concat()
+        };
+        // Ed25519.
+        let seed = SecretBytes::new(vec![9; 32]);
+        let public = crate::sign::ed25519_public(&seed).unwrap();
+        let mut blob = Vec::new();
+        put(&mut blob, SK_ED25519.as_bytes());
+        put(&mut blob, &public);
+        put(&mut blob, b"ssh:");
+        let raw = crate::sign::ed25519_sign(&seed, &signed(b"ssh:", 1, 1001, b"demo")).unwrap();
+        let out = sk_signature(&blob, b"demo", &raw, 1, 1001).unwrap();
+        let mut want = Vec::new();
+        put(&mut want, SK_ED25519.as_bytes());
+        put(&mut want, &raw);
+        want.extend_from_slice(&[1, 0, 0, 0x03, 0xE9]);
+        assert_eq!(out, want);
+        for (data, flags, counter) in [
+            (&b"other"[..], 1, 1001),
+            (b"demo", 5, 1001),
+            (b"demo", 1, 1002),
+        ] {
+            assert_eq!(
+                sk_signature(&blob, data, &raw, flags, counter),
+                Err(Error::SignatureInvalid),
+                "{flags} {counter}"
+            );
+        }
+        // A signature made for another application does not verify.
+        let elsewhere =
+            crate::sign::ed25519_sign(&seed, &signed(b"ssh:x", 1, 1001, b"demo")).unwrap();
+        assert_eq!(
+            sk_signature(&blob, b"demo", &elsewhere, 1, 1001),
+            Err(Error::SignatureInvalid)
+        );
+        // ECDSA P-256: DER in, mpint r and s out.
+        use p256::ecdsa::signature::Signer as _;
+        let key = p256::ecdsa::SigningKey::from_slice(&[3; 32]).unwrap();
+        let point = key.verifying_key().to_sec1_point(false);
+        let mut blob = Vec::new();
+        put(&mut blob, SK_NISTP256.as_bytes());
+        put(&mut blob, b"nistp256");
+        put(&mut blob, point.as_bytes());
+        put(&mut blob, b"ssh:larsal-demo");
+        let sig: p256::ecdsa::Signature = key.sign(&signed(b"ssh:larsal-demo", 5, 7, b"demo"));
+        let out = sk_signature(&blob, b"demo", sig.to_der().as_bytes(), 5, 7).unwrap();
+        let mut rest = &out[..];
+        assert_eq!(take(&mut rest), Some(SK_NISTP256.as_bytes()));
+        let mut inner = take(&mut rest).unwrap();
+        let (r, s) = sig.split_bytes();
+        assert_eq!(mpint_fixed::<32>(take(&mut inner)), Some(r.into()));
+        assert_eq!(mpint_fixed::<32>(take(&mut inner)), Some(s.into()));
+        assert!(inner.is_empty());
+        assert_eq!(rest, [5, 0, 0, 0, 7]);
+        assert_eq!(
+            sk_signature(&blob, b"demo", sig.to_der().as_bytes(), 5, 8),
+            Err(Error::SignatureInvalid)
+        );
+        // Other key types are not sk keys.
+        let mut ed = Vec::new();
+        put(&mut ed, ED25519.as_bytes());
+        put(&mut ed, &public);
+        assert_eq!(
+            sk_signature(&ed, b"demo", &raw, 1, 1),
+            Err(Error::Unsupported)
+        );
+    }
+
     /// E9-S2: RFC 8032 section 7.1 test 1 (empty message), through the
     /// agent form and back through `verify`.
     #[test]
@@ -1012,7 +1281,8 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
             .unwrap();
         let sig = k1.sign(b"demo", 0).unwrap();
         assert_eq!(verify(key.public_blob(), b"demo", &sig), Some(true));
-        // E24-S3a (INT-06.E24.17): every E9 type but the security-key ones.
+        // E24-S3a (INT-06.E24.17): every E9 type but the security-key ones;
+        // E24-S3d: those sign only on the security key, never here.
         for kind in [ED25519, NISTP256, NISTP384, NISTP521, RSA] {
             assert!(can_sign(kind), "{kind}");
         }
@@ -1034,6 +1304,24 @@ ILdNQmAt+6GVCObXA9mGAAAACGRlbW9AYXBwAQIDBAU=
         put(&mut dss, b"ssh-dss");
         assert_eq!(
             agent_key(dss.clone(), "ssh-dss").sign(b"", 0),
+            Err(Error::Unsupported)
+        );
+        // E24-S3d: a key on a security key is never signed in software.
+        let sk = sk_fields(SK_ED25519, None, &[7; 32], "ssh:", 0x01, b"demo-handle");
+        assert_eq!(
+            agent_key(sk, SK_ED25519).sign(b"demo", 0),
+            Err(Error::Unsupported)
+        );
+        let sk = sk_fields(
+            SK_NISTP256,
+            Some(b"nistp256"),
+            &[4; 65],
+            "ssh:",
+            0x01,
+            b"demo-handle",
+        );
+        assert_eq!(
+            agent_key(sk, SK_NISTP256).sign(b"demo", 0),
             Err(Error::Unsupported)
         );
         // E24-S3b ruling (9): RSA host keys are checked now, and a blob with

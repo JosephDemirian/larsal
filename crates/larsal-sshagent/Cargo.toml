@@ -26,6 +26,10 @@ proptest = { workspace = true }
 # other process's calls on a connection, for the peer tests only.
 larsal-crypto = { workspace = true, features = ["test-random"] }
 larsal-platform = { workspace = true, features = ["test-memory", "test-touch"] }
+# E24-S3d (OD-01): the simulated FIDO authenticator and Larsal's FIDO client
+# fill the agent's SkSigner in tests. Test builds only: larsal-sshagent itself
+# never depends on larsal-hwkey.
+larsal-hwkey = { workspace = true, features = ["test-fido-sim"] }
 
 [lints]
 workspace = true

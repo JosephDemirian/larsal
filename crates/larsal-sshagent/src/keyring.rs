@@ -254,8 +254,11 @@ impl Keyring {
 
     /// Loads an unlocked key into Larsal's agent (INT-06.22, INT-06.27,
     /// INT-06.E24.07). Before anything is held: a lifetime out of range is
-    /// [`Error::Lifetime`]; a key type Larsal's agent cannot sign with (a key
-    /// on a security key) is [`Error::NeedsBackend`]; a key held for
+    /// [`Error::Lifetime`]; a key type Larsal's agent cannot sign with, or a
+    /// key on a security key whose application does not begin with `ssh:`
+    /// or whose flags ask for more than user presence (and residence), such
+    /// as user verification (`04`, no PIN flow yet), is
+    /// [`Error::NeedsBackend`] (E24-S3d); a key held for
     /// another session is [`Error::OtherVault`]. A key the same session
     /// already holds is replaced, except that an asking entry's key stays
     /// when an entry that does not ask loads the same key (R06-5, LD-175).
@@ -274,7 +277,7 @@ impl Keyring {
     ) -> Result<(), Error> {
         let blob = key.key().public_blob().to_vec();
         let lifetime = key.lifetime()?;
-        if !can_sign(key.key().algorithm()) {
+        if !can_sign(key.key().algorithm()) && !sk_loads(&unlocked) {
             return Err(Error::NeedsBackend);
         }
         let comment = key.comment(&unlocked);
@@ -720,4 +723,15 @@ impl Keyring {
             let _ = p.tx.send(Answer::Cancelled);
         }
     }
+}
+
+/// E24-S3d (INT-06.E24.17): a key on a security key that Larsal's FIDO
+/// client signs for: its application begins with `ssh:` (ssh-keygen's
+/// `-O application`, PROTOCOL.u2f) and its flags hold only user presence
+/// (`01`) and residence (`20`). User verification (`04`) needs a PIN flow
+/// Larsal does not have.
+fn sk_loads(unlocked: &AgentKey) -> bool {
+    unlocked
+        .sk()
+        .is_some_and(|sk| sk.application.starts_with("ssh:") && sk.flags & !0x21 == 0)
 }

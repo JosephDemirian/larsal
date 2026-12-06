@@ -21,6 +21,14 @@
 //! when Larsal is about to show a request's question or write its reply
 //! ends the request with 5, ends the grants of the instance verified at
 //! accept and closes the connection.
+//!
+//! E24-S3d (INT-06.E24.17, LD-389): a key on a security key signs only on
+//! the security key, through the [`SkSigner`] the app passes at start
+//! (Larsal's own FIDO client); no software stands in and nothing is read
+//! from the key to choose a library or a path. While the key waits for a
+//! touch, the request's connection, the vault lock, the request's grant and
+//! the key's entry are looked at every 100 ms (on the signer's clock); any
+//! change ends the wait with CTAPHID_CANCEL and signs nothing.
 
 use crate::agent::{
     EXTENSION, FAILURE, IDENTITIES_ANSWER, REMOVE_ALL_IDENTITIES, REMOVE_IDENTITY,
@@ -93,8 +101,88 @@ pub trait Asker: Send + Sync {
     /// ignored.
     fn cancel(&self, id: u64);
     /// Larsal did not sign because the program's identity could not be
-    /// checked (frame ssh-unknown; [`Kind::Unverified`]). Never blocks.
+    /// checked (frame ssh-unknown; [`Kind::Unverified`]), or a security key
+    /// made no signature ([`Kind::SecurityKey`]). Never blocks.
     fn notice(&self, _question: &Question) {}
+    /// E24-S3d: `true` when a key on a security key starts waiting for the
+    /// user's touch (MI06-40, M06-35's words): the request asking for
+    /// presence has gone to the device, so never while the request waits
+    /// for the device; `false` when that wait ends in any way. Called
+    /// whether or not a question was shown, once each per wait, from the
+    /// request's own thread: two requests' waits may overlap, so a shower
+    /// counts them. Never blocks.
+    fn touch(&self, _waiting: bool) {}
+}
+
+/// E24-S3d: one signature by a key on a security key, for an [`SkSigner`].
+/// The handle is secret and stays in [`SecretBytes`].
+pub struct SkRequest<'a> {
+    /// `true` for `sk-ssh-ed25519@openssh.com`, `false` for
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`.
+    pub ed25519: bool,
+    /// The key's application (FIDO rpId).
+    pub application: &'a str,
+    /// The key handle (credential id).
+    pub handle: &'a SecretBytes,
+    /// The key's flags byte.
+    pub flags: u8,
+    /// The data to sign.
+    pub data: &'a [u8],
+    /// The time left until the request's deadline (receipt plus
+    /// [`QUESTION_TIME`]); the signer never waits longer.
+    pub left: Duration,
+}
+
+/// What the security key returned: PROTOCOL.u2f's parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkSignature {
+    /// Ed25519: 64 bytes; ECDSA: X9.62 DER.
+    pub signature: Vec<u8>,
+    /// The authenticator's flags byte.
+    pub flags: u8,
+    /// The signature counter.
+    pub counter: u32,
+}
+
+/// Why a security key made no signature. Holds no handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkFailure {
+    /// No security key connected, or it was removed (MI06-41).
+    Missing,
+    /// Not touched before the request's deadline (MI06-42).
+    TimedOut,
+    /// No connected key holds the credential, or the key asks for user
+    /// verification (MI06-43).
+    Refused,
+    /// A reply that broke the rules (MI06-43).
+    Malformed,
+    /// The cancel signal ended the wait.
+    Cancelled,
+    /// Another device operation held the device until the deadline (MI06-43).
+    Busy,
+    /// Any other device failure (MI06-43).
+    Failed,
+}
+
+/// E24-S3d: signs for keys on a security key. The app fills it with
+/// Larsal's own FIDO client (larsal-hwkey) on the IOKit bus; tests with the
+/// simulated authenticator.
+pub trait SkSigner: Send + Sync {
+    /// Asks the security key to sign `request`, with the user's touch.
+    /// `cancel` is asked at least every 100 ms while it waits; when it says
+    /// so, the wait ends (CTAPHID_CANCEL) as [`SkFailure::Cancelled`]; the
+    /// request's own deadline ends it as [`SkFailure::TimedOut`]. `touch`
+    /// hears `true` when the device waits for the touch and `false` when
+    /// that wait ends ([`Asker::touch`]).
+    ///
+    /// # Errors
+    /// [`SkFailure`].
+    fn sign(
+        &self,
+        request: &SkRequest,
+        cancel: &dyn Fn() -> bool,
+        touch: &dyn Fn(bool),
+    ) -> Result<SkSignature, SkFailure>;
 }
 
 /// Which question it is (the frames of INT-06.E24.19).
@@ -121,6 +209,10 @@ pub enum Kind {
     /// ssh-unknown: the program's identity could not be checked; Larsal did
     /// not sign. Only shown ([`Asker::notice`]), never asked.
     Unverified,
+    /// E24-S3d: a key on a security key made no signature (heading MI06-43);
+    /// the reason line (MI06-41, MI06-42, or none) is in [`Question::purpose`]. Only shown
+    /// ([`Asker::notice`]), never asked.
+    SecurityKey,
 }
 
 /// What the question shows (INT-06.E24.19). Public data only: no private
@@ -182,7 +274,7 @@ impl Question {
             Kind::Once | Kind::Unknown => format!("Allow one use of {}?", self.title),
             Kind::Forwarded => "Allow this forwarded request?".to_owned(),
             Kind::Git => format!("Allow git signing with {}?", self.title),
-            Kind::GitError => "Signature could not be made".to_owned(),
+            Kind::GitError | Kind::SecurityKey => "Signature could not be made".to_owned(),
             Kind::Unverified => "Program identity could not be checked".to_owned(),
         }
     }
@@ -211,6 +303,7 @@ impl Question {
             Kind::Git => "Local relay · direct caller unknown".to_owned(),
             Kind::GitError => "No new signature file was written.".to_owned(),
             Kind::Unverified => "Larsal did not sign.".to_owned(),
+            Kind::SecurityKey => self.purpose.clone(),
         }
     }
 
@@ -251,7 +344,7 @@ impl Question {
                 format!("Selected key: {}", self.fingerprint),
                 self.digest.clone().unwrap_or_default(),
             ],
-            Kind::GitError | Kind::Unverified => Vec::new(),
+            Kind::GitError | Kind::Unverified | Kind::SecurityKey => Vec::new(),
         }
     }
 
@@ -266,6 +359,7 @@ impl Question {
             Kind::Git => "Once only: the direct caller is unknown. Signing does not mean you reviewed the commit or prove a hosting account identity.",
             Kind::GitError => "The request was denied, expired, changed or the vault locked. Existing files are unchanged. Start a new signing request.",
             Kind::Unverified => "A process name or path alone cannot prove which program is asking. Close the request and start again.",
+            Kind::SecurityKey => "Larsal did not sign and sent nothing. Start the request again.",
         }
         .to_owned()
     }
@@ -333,6 +427,8 @@ struct Shared {
     question_time: Duration,
     /// The relay's code ([`Options::relay`]), read once at start.
     relay: Option<FileCode>,
+    /// E24-S3d: the signer for keys on a security key; `None`: they get 5.
+    sk: Option<Arc<dyn SkSigner>>,
     stop: AtomicBool,
     clients: Mutex<HashMap<u64, UnixStream>>,
     /// The bounded queue (INT-06.E24.19); the front one is shown.
@@ -465,6 +561,19 @@ impl OwnAgent {
         keyring: Arc<Keyring>,
         asker: Arc<dyn Asker>,
     ) -> io::Result<Self> {
+        Self::start_with_sk(options, keyring, asker, None)
+    }
+
+    /// [`OwnAgent::start`] with the signer for keys on a security key
+    /// (E24-S3d): the app passes Larsal's own FIDO client on the IOKit bus,
+    /// tests the simulated authenticator. Without one, such a key's sign
+    /// request gets 5.
+    pub fn start_with_sk(
+        options: Options,
+        keyring: Arc<Keyring>,
+        asker: Arc<dyn Asker>,
+        sk: Option<Arc<dyn SkSigner>>,
+    ) -> io::Result<Self> {
         let socket = options.socket;
         let refuse = |what: &str| io::Error::new(ErrorKind::PermissionDenied, what.to_owned());
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
@@ -503,6 +612,7 @@ impl OwnAgent {
                 .relay
                 .as_deref()
                 .and_then(larsal_platform::macos::file_code),
+            sk,
             stop: AtomicBool::new(false),
             clients: Mutex::new(HashMap::new()),
             queue: Mutex::new((0, VecDeque::new())),
@@ -690,6 +800,9 @@ enum Reply {
     /// checks: a lock, remove, revoke, change or lifetime end that came first
     /// keeps it in Larsal (INT-06.E24.14, INT-06.E24.15).
     Signature(Box<Release>),
+    /// A byte came while a security key waited (ruling R3-3): see
+    /// [`overlap`].
+    Overlap,
 }
 
 /// A made signature on its way out.
@@ -718,6 +831,7 @@ fn serve(shared: &Shared, mut stream: UnixStream, id: u64) {
         shared.at(Point::Read, &mut Consent::default());
         let reply = match handle(shared, &mut conn, &stream, begun, msg.expose()) {
             Reply::Plain(reply) => reply,
+            Reply::Overlap => return overlap(shared, &conn, &mut stream),
             Reply::Signature(out) => match release(shared, &conn, &stream, &out) {
                 Released::Sent => continue,
                 Released::Lost => return,
@@ -1150,10 +1264,21 @@ fn sign(
     };
     #[cfg(test)]
     shared.at(Point::Taken, &mut now.clone());
-    let signed = key.sign(data, flags);
-    drop(key);
-    let Ok(signature) = signed else {
-        return git_failure();
+    let signature = if let Some(sk) = key.sk() {
+        // E24-S3d: the security key signs; no strong reference to the key
+        // is held while it waits for the touch.
+        drop(key);
+        match on_security_key(shared, stream, &ticket, &own, blob, data, &sk) {
+            Ok(signature) => signature,
+            Err(reply) => return reply,
+        }
+    } else {
+        let signed = key.sign(data, flags);
+        drop(key);
+        let Ok(signature) = signed else {
+            return git_failure();
+        };
+        signature
     };
     let mut reply = vec![SIGN_RESPONSE];
     put_string(&mut reply, &signature);
@@ -1170,6 +1295,101 @@ fn sign(
         data: data.to_vec(),
         framed,
     }))
+}
+
+/// What ended a security key's wait from Larsal's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// A byte waits on the request's connection (ruling R3-3).
+    Byte,
+    /// The client hung up.
+    HungUp,
+    /// A lock, Revoke or Revoke All, the key's entry changed, its lifetime
+    /// ended, or Larsal's agent stopped.
+    Request,
+}
+
+/// E24-S3d (INT-06.E24.17, LD-389): the signature of a key on a security
+/// key, through the [`SkSigner`], with the user's touch. The wait ends at
+/// the request's deadline (receipt plus the question time, never later).
+/// Every 100 ms the signer asks [`cancel`]: a byte waiting on the request's
+/// connection (it ends as [`overlap`]), a hang-up, a lock (INT-06.E24.15),
+/// Revoke or Revoke All of the request's grant, a change to the key's entry
+/// (INT-06.E24.16) or a stop each end it, with CTAPHID_CANCEL, and nothing
+/// is signed; the request's own deadline ends it as a timeout, told with
+/// MI06-42. The reply's signature is checked against the key before it is
+/// written in PROTOCOL.u2f's form (larsal-crypto). The signer starts the
+/// touch notice once the device waits for the touch and ends it with that
+/// wait, whether or not a question was shown; a failure the user did not
+/// cause by leaving is told ([`Kind::SecurityKey`]).
+fn on_security_key(
+    shared: &Shared,
+    stream: &UnixStream,
+    ticket: &Ticket,
+    own: &OwnKey,
+    blob: &[u8],
+    data: &[u8],
+    sk: &larsal_crypto::ssh::SkKey,
+) -> Result<Vec<u8>, Reply> {
+    let failure = |why: SkFailure| {
+        let line = match why {
+            SkFailure::Missing => crate::messages::text("MI06-41"),
+            SkFailure::TimedOut => crate::messages::text("MI06-42"),
+            SkFailure::Cancelled => None,
+            // MI06-43 is the notice's heading: no line repeats it.
+            _ => Some(""),
+        };
+        if let Some(line) = line.filter(|_| !gone(stream)) {
+            shared.asker.notice(&Question {
+                kind: Kind::SecurityKey,
+                purpose: line.to_owned(),
+                ..unverified(own, Duration::ZERO)
+            });
+        }
+        Reply::Plain(vec![FAILURE])
+    };
+    let Some(signer) = shared.sk.as_ref() else {
+        return Err(failure(SkFailure::Failed));
+    };
+    let ended = Cell::new(None);
+    // R1: the request's own deadline is the signer's (TimedOut, MI06-42),
+    // never a cancel: a ticket that no longer stands only because its
+    // deadline passed does not cancel. `stands` is read first and the
+    // clock after it, so a ticket that fell on its deadline is never taken
+    // for a lock or a revoke.
+    let cancel = || {
+        let why = match larsal_platform::macos::peer_waiting(stream) {
+            larsal_platform::macos::Waiting::Byte => Some(Ended::Byte),
+            larsal_platform::macos::Waiting::HungUp => Some(Ended::HungUp),
+            larsal_platform::macos::Waiting::Nothing => (shared.stop.load(Ordering::SeqCst)
+                || (!shared.keyring.stands(ticket) && Instant::now() < ticket.deadline)
+                || !shared.keyring.current(own))
+            .then_some(Ended::Request),
+        };
+        if why.is_some() {
+            ended.set(why);
+        }
+        why.is_some()
+    };
+    let request = SkRequest {
+        ed25519: sk.ed25519,
+        application: &sk.application,
+        handle: &sk.handle,
+        flags: sk.flags,
+        data,
+        left: ticket.deadline.saturating_duration_since(Instant::now()),
+    };
+    let got = signer.sign(&request, &cancel, &|waiting| shared.asker.touch(waiting));
+    match (got, ended.get()) {
+        (_, Some(Ended::Byte)) => Err(Reply::Overlap),
+        (Ok(made), None) if made.flags & 0x01 != 0 => {
+            larsal_crypto::ssh::sk_signature(blob, data, &made.signature, made.flags, made.counter)
+                .map_err(|_| failure(SkFailure::Malformed))
+        }
+        (Ok(_), None) => Err(failure(SkFailure::Malformed)),
+        (_, Some(_)) => Err(failure(SkFailure::Cancelled)),
+        (Err(why), None) => Err(failure(why)),
+    }
 }
 
 /// The program as the question names it: the executable's file name, else

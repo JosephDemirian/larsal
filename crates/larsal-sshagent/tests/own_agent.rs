@@ -11,12 +11,14 @@ mod common;
 use common::*;
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_crypto::ssh::{NewKeyKind, new_key};
+use larsal_hwkey::fido::{SkAsk, SkError, SkKind, sk_sign};
+use larsal_hwkey::fido_sim::{Authenticator, FidoSim, Made, Seen, Touch};
 use larsal_model::{Attachment, Entry, Field, Group, Time, Uuid, Vault};
 use larsal_sshagent::messages::Names;
 use larsal_sshagent::{
     AgentKey, Asker, Decision, EntryKey, Error, Keyring, Kind, Options, OwnAgent, QUESTION_TIME,
-    Question, SETTINGS_NAME, Session, Settings, Source, SshKey, has_ssh_key, key_path,
-    new_key_files, unlock_plan,
+    Question, SETTINGS_NAME, Session, Settings, SkFailure, SkRequest, SkSignature, SkSigner,
+    Source, SshKey, has_ssh_key, key_path, new_key_files, unlock_plan,
 };
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -45,6 +47,9 @@ struct Script {
     ordinary: Mutex<Vec<Question>>,
     ordinary_answer: Mutex<Decision>,
     cancelled: Mutex<Vec<(u64, Instant)>>,
+    /// E24-S3d: the notices shown, and the touch notice's starts and ends.
+    notices: Mutex<Vec<Question>>,
+    touches: Mutex<Vec<(bool, Instant)>>,
 }
 
 impl Default for Script {
@@ -55,6 +60,8 @@ impl Default for Script {
             ordinary: Mutex::default(),
             ordinary_answer: Mutex::new(Decision::AllowOnce),
             cancelled: Mutex::default(),
+            notices: Mutex::default(),
+            touches: Mutex::default(),
         }
     }
 }
@@ -118,6 +125,12 @@ impl Asker for Script {
     fn cancel(&self, id: u64) {
         self.cancelled.lock().unwrap().push((id, Instant::now()));
     }
+    fn notice(&self, q: &Question) {
+        self.notices.lock().unwrap().push(q.clone());
+    }
+    fn touch(&self, waiting: bool) {
+        self.touches.lock().unwrap().push((waiting, Instant::now()));
+    }
 }
 
 /// Larsal's own agent in its own /tmp folder, with a scripted question.
@@ -137,6 +150,11 @@ struct Larsal {
 /// Mac one such read took about a second, enough to lose a race against a
 /// five-second deadline (E24-S3b round 2, ruling (H)).
 fn app(question_time: Duration) -> Larsal {
+    app_with(question_time, None)
+}
+
+/// [`app`] with the signer for keys on a security key (E24-S3d).
+fn app_with(question_time: Duration, sk: Option<Arc<dyn SkSigner>>) -> Larsal {
     let dir = Dir::new("o");
     let keyring = Arc::new(Keyring::new());
     let asker = Arc::new(Script::default());
@@ -146,7 +164,7 @@ fn app(question_time: Duration) -> Larsal {
         relay: None,
     };
     let sock = options.socket.clone();
-    let agent = OwnAgent::start(options, Arc::clone(&keyring), asker.clone()).unwrap();
+    let agent = OwnAgent::start_with_sk(options, Arc::clone(&keyring), asker.clone(), sk).unwrap();
     Larsal {
         dir,
         agent: Some(agent),
@@ -3376,34 +3394,6 @@ fn e24_s17_at_key_12_rsa_flags_through_larsals_socket() {
     );
 }
 
-/// E24-S17 (INT-06.E24.17, INT-06.E24.29): a key on a security key is not
-/// loaded until a reviewed backend exists (E24-S3d): the exact message, no
-/// key held, no library loaded, and a sign request for it gets failure.
-#[test]
-fn e24_s17_a_security_key_needs_a_reviewed_backend() {
-    let app = app(QUESTION_TIME);
-    for (n, bytes) in [(5u8, sk_ed25519()), (6, sk_ecdsa())] {
-        let e = entry(
-            n,
-            "Security key",
-            "",
-            "",
-            vec![att("sk", bytes.clone()), settings_att(&s_att("sk"))],
-        );
-        let v = vault(vec![e], vec![]);
-        let err = load(&app.keyring, &session(1, "V"), &v, n).unwrap_err();
-        assert_eq!(err, Error::NeedsBackend);
-        assert_eq!(
-            err.message(&Names::default()),
-            "Key type needs a reviewed signing backend"
-        );
-        let blob = SshKey::read(&bytes).unwrap().public_blob().to_vec();
-        assert!(!app.keyring.is_loaded(&blob));
-        assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
-    }
-    assert!(app.listed().is_empty());
-}
-
 /// E24-S08 and E24-S15 (INT-06.E24.08, INT-06.E24.15): once the vault
 /// locks, Larsal's agent lists nothing and signs nothing, and asks nothing
 /// (no question, nothing that would unlock); after a new unlock the asking
@@ -3820,4 +3810,914 @@ fn r2_a_look_alike_signed_ad_hoc_as_com_apple_ssh_keygen_is_not_verified() {
     );
     assert_ne!(fake_q.code, real_q.code);
     let _ = fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------- E24-S3d: security keys
+
+/// Larsal's FIDO client on the simulated authenticator (OD-01), as the app
+/// fills [`SkSigner`] with it on the IOKit bus.
+struct SimSigner(FidoSim);
+
+impl SkSigner for SimSigner {
+    fn sign(
+        &self,
+        r: &SkRequest,
+        cancel: &dyn Fn() -> bool,
+        touch: &dyn Fn(bool),
+    ) -> Result<SkSignature, SkFailure> {
+        let ask = SkAsk {
+            kind: if r.ed25519 {
+                SkKind::Ed25519
+            } else {
+                SkKind::EcdsaP256
+            },
+            application: r.application,
+            handle: r.handle,
+            flags: r.flags,
+            data: r.data,
+            left: r.left,
+        };
+        sk_sign(&self.0, &ask, cancel, touch)
+            .map(|a| SkSignature {
+                signature: a.signature,
+                flags: a.flags,
+                counter: a.counter,
+            })
+            .map_err(|e| match e {
+                SkError::Missing => SkFailure::Missing,
+                SkError::TimedOut => SkFailure::TimedOut,
+                SkError::Refused => SkFailure::Refused,
+                SkError::Malformed => SkFailure::Malformed,
+                SkError::Cancelled => SkFailure::Cancelled,
+                SkError::Busy => SkFailure::Busy,
+                SkError::Failed => SkFailure::Failed,
+            })
+    }
+}
+
+/// A demo sk key made through the simulated authenticator, saved as an
+/// openssh-key-v1 sk private key (no `ssh-keygen -t …-sk`): the public
+/// blob and the file. `handle`, `flags` and `application` are what the
+/// file holds.
+fn sk_file(made: &Made, handle: &[u8], flags: u8, application: &str) -> (Vec<u8>, Vec<u8>) {
+    let public = match made.kind {
+        SkKind::Ed25519 => [s(SK_ED), s(&made.public), s(application.as_bytes())].concat(),
+        SkKind::EcdsaP256 => [
+            s(SK_EC),
+            s(b"nistp256"),
+            s(&made.public),
+            s(application.as_bytes()),
+        ]
+        .concat(),
+    };
+    let fields = [public.clone(), vec![flags], s(handle), s(b"")].concat();
+    (public.clone(), hand_built(&public, &fields, "sk@demo"))
+}
+
+/// Entry `n` "Security key" holding `file`; `confirm` makes it ask first.
+fn sk_vault(n: u8, file: Vec<u8>, confirm: bool) -> Vault {
+    let e = entry(
+        n,
+        "Security key",
+        "",
+        "",
+        vec![
+            att("sk", file),
+            settings_att(&Settings {
+                confirm,
+                ..s_att("sk")
+            }),
+        ],
+    );
+    vault(vec![e], vec![])
+}
+
+/// Larsal's agent with the simulated authenticator as its sk signer.
+fn sk_app(question_time: Duration, sim: &FidoSim) -> Larsal {
+    app_with(question_time, Some(Arc::new(SimSigner(sim.clone()))))
+}
+
+/// One authenticator with one credential of `kind` for `application`, on a
+/// fake clock or, with `real`, the real one.
+fn sk_sim(
+    kind: SkKind,
+    application: &str,
+    real: bool,
+    script: impl FnOnce(&mut Authenticator),
+) -> (FidoSim, Made) {
+    let mut a = Authenticator::new();
+    script(&mut a);
+    let made = a.make(kind, application);
+    let sim = if real {
+        FidoSim::real_time(vec![a])
+    } else {
+        FidoSim::with(vec![a])
+    };
+    (sim, made)
+}
+
+/// The agent's app with `made` loaded from a demo vault (ordinary key):
+/// its public blob.
+fn sk_loaded(app: &Larsal, made: &Made) -> Vec<u8> {
+    let (blob, file) = sk_file(made, &made.handle, 0x01, &made.application);
+    load(&app.keyring, &session(1, "V"), &sk_vault(5, file, false), 5).unwrap();
+    blob
+}
+
+/// The signature of a sign reply (`14`, `string` signature).
+fn signature_of(reply: &[u8]) -> Option<Vec<u8>> {
+    let (&kind, mut rest) = reply.split_first()?;
+    (kind == 14).then_some(())?;
+    let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    rest = &rest[4..];
+    Some(rest.get(..len)?.to_vec())
+}
+
+/// An independent check of PROTOCOL.u2f's signature, written here:
+/// `string` type, `string` signature, `byte` flags, `uint32` counter, over
+/// SHA-256(application) ‖ flags ‖ counter ‖ SHA-256(data), with
+/// larsal-crypto's verifiers. Gives the flags and the counter.
+fn u2f_check(made: &Made, data: &[u8], sig: &[u8]) -> Option<(u8, u32)> {
+    let mut rest = sig;
+    let mut string = || {
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let out = rest.get(4..4 + len)?.to_vec();
+        rest = &rest[4 + len..];
+        Some(out)
+    };
+    let kind = string()?;
+    let inner = string()?;
+    let [flags, c0, c1, c2, c3] = rest else {
+        return None;
+    };
+    let counter = u32::from_be_bytes([*c0, *c1, *c2, *c3]);
+    let message = [
+        larsal_crypto::hash::sha256(&[made.application.as_bytes()]).expose(),
+        &[*flags],
+        &counter.to_be_bytes(),
+        larsal_crypto::hash::sha256(&[data]).expose(),
+    ]
+    .concat();
+    let ok = match made.kind {
+        SkKind::Ed25519 => {
+            kind == SK_ED
+                && larsal_crypto::sign::ed25519_verify(&made.public, &message, &inner).is_ok()
+        }
+        SkKind::EcdsaP256 => {
+            // mpint r, mpint s are DER INTEGER bodies already.
+            let mut m = &inner[..];
+            let mut mpint = || {
+                let len = u32::from_be_bytes(m.get(..4)?.try_into().ok()?) as usize;
+                let out = m.get(4..4 + len)?.to_vec();
+                m = &m[4 + len..];
+                Some(out)
+            };
+            let (r, s2) = (mpint()?, mpint()?);
+            let body = [&[2, r.len() as u8][..], &r, &[2, s2.len() as u8], &s2].concat();
+            let der = [&[0x30, body.len() as u8][..], &body].concat();
+            kind == SK_EC && larsal_crypto::sign::p256_verify(&made.public, &message, &der).is_ok()
+        }
+    };
+    ok.then_some((*flags, counter))
+}
+
+fn notices(app: &Larsal) -> Vec<String> {
+    app.asker
+        .notices
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| format!("{:?}: {} · {}", q.kind, q.heading(), q.text()))
+        .collect()
+}
+
+fn touches(app: &Larsal) -> Vec<bool> {
+    app.asker
+        .touches
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, _)| *t)
+        .collect()
+}
+
+/// Looks every 5 ms, at most 6,000 times: a wait that never ends fails
+/// instead of hanging (R3-3).
+fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..6_000 {
+        if done() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{what} never came");
+}
+
+/// Waits until the simulated device is waiting for the touch of one request.
+fn device_waits(sim: &FidoSim) {
+    until("the device's wait for a touch", || {
+        sim.dev(0).seen().contains(&Seen::Keepalive)
+    });
+}
+
+/// KEEPALIVEs the device has sent so far.
+fn keepalives(sim: &FidoSim) -> usize {
+    sim.dev(0)
+        .seen()
+        .iter()
+        .filter(|s| **s == Seen::Keepalive)
+        .count()
+}
+
+/// The bus time the device saw CTAPHID_CANCEL, if it did. On the real
+/// clock the bus counts from the simulator's making, before the request
+/// came, so a request's deadline is at least its question time on it.
+fn cancel_bus(sim: &FidoSim) -> Option<Duration> {
+    sim.dev(0)
+        .log
+        .iter()
+        .find(|(_, _, s)| *s == Seen::Cancel)
+        .map(|(t, _, _)| *t)
+}
+
+/// MI06-42's notice (M06-18's words) as [`notices`] gives it.
+const MI06_42: &str = "SecurityKey: Signature could not be made · The security key was not touched in time. Try again, and touch the key when it flashes.";
+
+/// The real time the device saw CTAPHID_CANCEL, if it did.
+fn cancel_seen(sim: &FidoSim) -> Option<Instant> {
+    sim.dev(0)
+        .log
+        .iter()
+        .find(|(_, _, s)| *s == Seen::Cancel)
+        .map(|(_, at, _)| *at)
+}
+
+/// E24-S3d (INT-06.E24.17, LD-389; AT-KEY-12's sk part): each sk type signs
+/// in to a loopback sshd through Larsal's socket with the simulated
+/// authenticator's touch; Allow Once signs, Deny signs nothing and asks
+/// the device nothing. One key uses the application "ssh:larsal-demo".
+#[test]
+fn e24_s3d_each_sk_type_signs_in_to_a_loopback_sshd_with_a_touch() {
+    let _t = timed();
+    for (kind, application) in [
+        (SkKind::Ed25519, "ssh:"),
+        (SkKind::EcdsaP256, "ssh:larsal-demo"),
+    ] {
+        let (sim, made) = sk_sim(kind, application, false, |_| {});
+        let app = sk_app(QUESTION_TIME, &sim);
+        let (public, file) = sk_file(&made, &made.handle, 0x01, application);
+        let v = sk_vault(5, file.clone(), true);
+        assert_eq!(
+            load(&app.keyring, &session(1, "V"), &v, 5),
+            Ok(()),
+            "{kind:?}"
+        );
+        let key = SshKey::read(&file).unwrap();
+        let fingerprint = key.fingerprint().to_owned();
+        assert_eq!(key.public_blob(), &public[..]);
+        let line = format!(
+            "{} {}\n",
+            String::from_utf8_lossy(if kind == SkKind::Ed25519 {
+                SK_ED
+            } else {
+                SK_EC
+            }),
+            larsal_crypto::base64::encode(larsal_crypto::base64::Form::Padded, &public)
+        );
+        let sshd = Sshd::start(&line);
+        let mut host = sshd.host_key_line.split(' ');
+        let (t, b64) = (host.next().unwrap(), host.next().unwrap());
+        fs::write(
+            app.dir.join("ssh_known"),
+            format!("[127.0.0.1]:{} {t} {b64}\n", sshd.port),
+        )
+        .unwrap();
+        // As t53_t57: a throwaway config, no identity files, never ~/.ssh.
+        fs::write(
+            app.dir.join("ssh_config"),
+            format!(
+                "Host *\n  BatchMode yes\n  UserKnownHostsFile {d}/ssh_known\n  \
+                 GlobalKnownHostsFile /dev/null\n  IdentityAgent \"{sock}\"\n",
+                d = app.dir.0.display(),
+                sock = app.sock.display()
+            ),
+        )
+        .unwrap();
+        let ssh = || {
+            let mut cmd = tool("ssh", &app.dir.0);
+            cmd.args(["-F", "ssh_config", "-o", "IdentityFile=none"]);
+            cmd
+        };
+        app.asker.answer(Some(true));
+        let (got, log) = sshd.sign_in(ssh(), &fingerprint);
+        assert_eq!(
+            got,
+            Some(true),
+            "{kind:?}: Allow Once and a touch sign in\n{log}"
+        );
+        assert_eq!(sim.dev(0).signed, 1);
+        assert_eq!(sim.dev(0).last.clone().unwrap().rp_id, application);
+        assert_eq!(
+            touches(&app),
+            [true, false],
+            "the touch notice started and ended"
+        );
+        app.asker.answer(Some(false));
+        let (got, log) = sshd.sign_in(ssh(), &fingerprint);
+        assert_eq!(got, Some(false), "{kind:?}: Deny signs nothing\n{log}");
+        assert_eq!(sim.requests(), 1, "Deny asks the device nothing");
+        eprintln!(
+            "E24-S3d {kind:?} ({application}): signed in through the simulated authenticator"
+        );
+    }
+}
+
+/// E24-S3d: the independent check of PROTOCOL.u2f (no sshd): a raw sign
+/// request's signature verifies with the credential's public key over the
+/// signed data, flags 01 and a counter above 1000 rising by one; flags 05
+/// are passed on.
+#[test]
+fn e24_s3d_signature_verifies_as_protocol_u2f() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |_| {});
+        let app = sk_app(QUESTION_TIME, &sim);
+        let blob = sk_loaded(&app, &made);
+        let sig = signature_of(&app.client().call(&sign_request(&blob, b"demo data"))).unwrap();
+        assert_eq!(
+            u2f_check(&made, b"demo data", &sig),
+            Some((0x01, 1_001)),
+            "{kind:?}"
+        );
+        let sig = signature_of(&app.client().call(&sign_request(&blob, b"more data"))).unwrap();
+        assert_eq!(u2f_check(&made, b"more data", &sig), Some((0x01, 1_002)));
+        assert_eq!(touches(&app), [true, false, true, false]);
+        sim.dev(0).uv_flags = true;
+        let sig = signature_of(&app.client().call(&sign_request(&blob, b"demo data"))).unwrap();
+        assert_eq!(u2f_check(&made, b"demo data", &sig), Some((0x05, 1_003)));
+    }
+}
+
+/// E24-S3d: no touch before the request's deadline, for each sk type:
+/// failure 5, nothing signed, CTAPHID_CANCEL sent, MI06-42 (M06-18's
+/// words) told.
+#[test]
+fn e24_s3d_no_touch_in_time_fails_5_and_cancels() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |a| a.touch = Touch::Never);
+        let app = sk_app(Duration::from_secs(3), &sim);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        assert_eq!(sim.dev(0).signed, 0);
+        assert!(cancel_seen(&sim).is_some(), "{kind:?}: CTAPHID_CANCEL sent");
+        assert_eq!(
+            notices(&app),
+            [
+                "SecurityKey: Signature could not be made · The security key was not touched in time. Try again, and touch the key when it flashes."
+            ]
+        );
+        assert_eq!(touches(&app), [true, false]);
+    }
+}
+
+/// E24-S3d: a handle the device does not hold, for each sk type: the
+/// device answers NO_CREDENTIALS at once (nothing is pending, so no
+/// CANCEL), 5, MI06-43.
+#[test]
+fn e24_s3d_a_wrong_handle_fails_5() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |_| {});
+        let app = sk_app(QUESTION_TIME, &sim);
+        let (blob, file) = sk_file(&made, &[0x42; 64], 0x01, "ssh:");
+        load(&app.keyring, &session(1, "V"), &sk_vault(5, file, false), 5).unwrap();
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        assert_eq!(sim.dev(0).seen().last(), Some(&Seen::Reply(0x2E)));
+        assert_eq!(sim.dev(0).signed, 0);
+        assert_eq!(
+            notices(&app),
+            ["SecurityKey: Signature could not be made · "]
+        );
+    }
+}
+
+/// E24-S3d: a reply for another credential, signed by it, is refused: 5.
+#[test]
+fn e24_s3d_a_signature_from_another_handle_is_refused() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", false, |a| {
+        a.other_credential = true
+    });
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
+    assert_eq!(
+        sim.dev(0).signed,
+        1,
+        "the device signed; Larsal sent nothing"
+    );
+}
+
+/// E24-S3d: the device drops off the bus mid-request, or none is there,
+/// for each sk type: 5, MI06-41 (M06-17's words). A removed device takes
+/// no CANCEL: the write to it fails.
+#[test]
+fn e24_s3d_a_removed_device_fails_5() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |a| a.remove_on_request = true);
+        let app = sk_app(QUESTION_TIME, &sim);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        assert_eq!(sim.dev(0).signed, 0);
+        assert_eq!(
+            notices(&app),
+            [
+                "SecurityKey: Signature could not be made · Your security key is not connected. Plug it in, then try again."
+            ]
+        );
+        // No security key at all.
+        let empty = FidoSim::with(vec![]);
+        let app = sk_app(QUESTION_TIME, &empty);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
+        assert_eq!(
+            notices(&app),
+            [
+                "SecurityKey: Signature could not be made · Your security key is not connected. Plug it in, then try again."
+            ]
+        );
+    }
+}
+
+/// E24-S3d (ruling R3-3, INT-06.E24.09): a byte waiting on the request's
+/// connection during the touch wait: CANCEL at the next look, not at the
+/// deadline (event order: the byte, CANCEL, the reply, all before the
+/// deadline; no MI06-42); 5, the connection closes.
+#[test]
+fn e24_s3d_a_byte_during_the_touch_wait_cancels_and_closes() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", true, |a| a.touch = Touch::Never);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let mut c = app.client();
+    let request = sign_request(&blob, b"x");
+    c.0.write_all(&(request.len() as u32).to_be_bytes())
+        .unwrap();
+    c.0.write_all(&request).unwrap();
+    device_waits(&sim);
+    let sent = Instant::now();
+    c.0.write_all(&[0, 0, 0, 1, 11]).unwrap();
+    assert_eq!(read_msg(&mut c.0), [5]);
+    let replied = Instant::now();
+    assert!(c.closed());
+    let cancel = cancel_seen(&sim).expect("CTAPHID_CANCEL sent");
+    assert!(sent < cancel && cancel < replied, "byte, CANCEL, reply");
+    assert!(
+        cancel_bus(&sim).unwrap() < QUESTION_TIME,
+        "before the deadline"
+    );
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert_eq!(sim.dev(0).signed, 0);
+}
+
+/// E24-S3d: the client hangs up during the touch wait: CANCEL at the next
+/// look, before the deadline (event order), nothing signed, nothing told.
+#[test]
+fn e24_s3d_a_hang_up_during_the_touch_wait_cancels() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", true, |a| a.touch = Touch::Never);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let mut c = app.client();
+    let request = sign_request(&blob, b"x");
+    c.0.write_all(&(request.len() as u32).to_be_bytes())
+        .unwrap();
+    c.0.write_all(&request).unwrap();
+    device_waits(&sim);
+    let left = Instant::now();
+    drop(c);
+    until("CTAPHID_CANCEL", || cancel_seen(&sim).is_some());
+    assert!(left < cancel_seen(&sim).unwrap(), "hang-up, then CANCEL");
+    assert!(
+        cancel_bus(&sim).unwrap() < QUESTION_TIME,
+        "before the deadline"
+    );
+    assert_eq!(sim.dev(0).signed, 0);
+    assert!(notices(&app).is_empty());
+}
+
+/// Sends a sign request on its own thread; gives its reply.
+fn sign_in_background(app: &Larsal, blob: &[u8]) -> thread::JoinHandle<Vec<u8>> {
+    let mut c = app.client();
+    let request = sign_request(blob, b"x");
+    thread::spawn(move || c.call(&request))
+}
+
+/// E24-S3d (INT-06.E24.15, E24-S15's one second): a lock during the touch
+/// wait ends it with CANCEL. Event order: the lock, then the device's
+/// CANCEL, then the reply 5, before the deadline; nothing is signed and no
+/// MI06-42 is told (a lock is no timeout). The one second: the wait looks
+/// at the lock every 100 ms of the bus clock and CANCEL follows the first
+/// look that sees it, counted on the fake clock by fido_tests'
+/// e24_s3d_cancel_signal_sends_cancel_and_the_device_answers_2d.
+#[test]
+fn e24_s3d_a_lock_during_the_touch_wait_cancels_within_1_s() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", true, |a| a.touch = Touch::Never);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let reply = sign_in_background(&app, &blob);
+    device_waits(&sim);
+    let locked = Instant::now();
+    app.keyring.lock(1);
+    let got = reply.join().unwrap();
+    let replied = Instant::now();
+    assert_eq!(got, [5]);
+    let cancel = cancel_seen(&sim).expect("CTAPHID_CANCEL sent");
+    assert!(locked < cancel && cancel < replied, "lock, cancel, reply");
+    assert!(
+        cancel_bus(&sim).unwrap() < QUESTION_TIME,
+        "before the deadline"
+    );
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert_eq!(sim.dev(0).signed, 0);
+}
+
+/// E24-S3d (INT-06.E24.16): Revoke and Revoke All during the touch wait
+/// void the request: CANCEL, 5.
+#[test]
+fn e24_s3d_revoke_during_the_touch_wait_cancels() {
+    let _t = timed();
+    for all in [false, true] {
+        let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", true, |a| a.touch = Touch::Never);
+        let app = sk_app(QUESTION_TIME, &sim);
+        let blob = sk_loaded(&app, &made);
+        let reply = sign_in_background(&app, &blob);
+        device_waits(&sim);
+        if all {
+            app.keyring.revoke_all();
+        } else {
+            app.keyring.revoke(0);
+        }
+        assert_eq!(reply.join().unwrap(), [5], "all: {all}");
+        assert!(
+            cancel_bus(&sim).unwrap() < QUESTION_TIME,
+            "before the deadline"
+        );
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+        assert_eq!(sim.dev(0).signed, 0);
+    }
+}
+
+/// E24-S3d (INT-06.E24.16): the key's entry changes during the touch wait:
+/// CANCEL at the next look, not at the deadline (event order); 5.
+#[test]
+fn e24_s3d_an_entry_change_during_the_touch_wait_cancels() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::EcdsaP256, "ssh:", true, |a| a.touch = Touch::Never);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let changed = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&changed);
+    app.keyring.set_current(Arc::new(move |_, _, _| {
+        !seen.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let reply = sign_in_background(&app, &blob);
+    device_waits(&sim);
+    let at = Instant::now();
+    changed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reply.join().unwrap(), [5]);
+    let replied = Instant::now();
+    let cancel = cancel_seen(&sim).expect("CTAPHID_CANCEL sent");
+    assert!(at < cancel && cancel < replied, "change, CANCEL, reply");
+    assert!(
+        cancel_bus(&sim).unwrap() < QUESTION_TIME,
+        "before the deadline"
+    );
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert_eq!(sim.dev(0).signed, 0);
+}
+
+/// E24-S3d (INT-07.13): one device operation at a time. A request from
+/// another connection waits for the device, never past its own deadline,
+/// then fails 5 with nothing sent to the device. R3-3, by events only: the
+/// device turn is process-wide, so the first request comes through a second
+/// agent of this process with the full question time, and holds the device
+/// until the test locks its vault. Event order: the first's wait goes on
+/// (KEEPALIVEs) while the second waits, the second's reply comes while the
+/// first still holds the device (no CANCEL yet), then the lock, CANCEL and
+/// the first's reply. R6: waiting for the device never turns the touch
+/// notice on.
+#[test]
+fn e24_s3d_a_second_connection_waits_for_the_device_then_fails_5() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::Ed25519, "ssh:", true, |a| a.touch = Touch::Never);
+    let holder = sk_app(QUESTION_TIME, &sim);
+    let first = sign_in_background(&holder, &sk_loaded(&holder, &made));
+    device_waits(&sim);
+    let app = sk_app(Duration::from_secs(3), &sim);
+    let blob = sk_loaded(&app, &made);
+    let before = keepalives(&sim);
+    let second = app.client().call(&sign_request(&blob, b"y"));
+    let during = keepalives(&sim) - before;
+    assert!(!first.is_finished(), "never past its own deadline");
+    assert!(
+        cancel_seen(&sim).is_none(),
+        "the first still holds the device"
+    );
+    assert_eq!(second, [5]);
+    assert!(during >= 2, "it waited for the device: {during}");
+    holder.keyring.lock(1);
+    assert_eq!(first.join().unwrap(), [5]);
+    assert!(cancel_seen(&sim).is_some(), "the first's CANCEL");
+    assert_eq!(sim.requests(), 1, "nothing was sent for the second request");
+    assert_eq!(touches(&holder), [true, false], "the first's touch wait");
+    assert!(
+        touches(&app).is_empty(),
+        "waiting for the device never touches"
+    );
+}
+
+/// R3-1 (CTAP 2.1, CTAP2_ERR_USER_ACTION_TIMEOUT): the device ends its own
+/// wait for the touch with `2F` after KEEPALIVE, before the request's
+/// deadline, for each sk type: failure 5, MI06-42 (M06-18's words), the
+/// touch notice on then off, no CANCEL (nothing is pending), nothing signed.
+#[test]
+fn e24_s3d_a_device_timing_out_its_own_touch_wait_tells_mi06_42() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |a| {
+            a.touch = Touch::TimesOut(Duration::from_secs(30));
+        });
+        let app = sk_app(QUESTION_TIME, &sim);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        assert!(keepalives(&sim) > 0, "{kind:?}: KEEPALIVE first");
+        assert_eq!(sim.dev(0).seen().last(), Some(&Seen::Reply(0x2F)));
+        assert!(cancel_seen(&sim).is_none(), "{kind:?}: no CANCEL");
+        assert_eq!(sim.dev(0).signed, 0);
+        assert_eq!(notices(&app), [MI06_42], "{kind:?}");
+        assert_eq!(touches(&app), [true, false], "{kind:?}");
+    }
+}
+
+/// E24-S3d: two security keys, the credential on the second: one
+/// signature, from the second.
+#[test]
+fn e24_s3d_two_devices_sign_exactly_once() {
+    let _t = timed();
+    let mut first = Authenticator::new();
+    first.make(SkKind::Ed25519, "ssh:");
+    let mut second = Authenticator::new();
+    let made = second.make(SkKind::Ed25519, "ssh:");
+    let sim = FidoSim::with(vec![first, second]);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let sig = signature_of(&app.client().call(&sign_request(&blob, b"x"))).unwrap();
+    assert!(u2f_check(&made, b"x", &sig).is_some());
+    assert_eq!(sim.dev(0).signed, 0);
+    assert_eq!(sim.dev(1).signed, 1);
+}
+
+/// E24-S3d: an sk-ecdsa key on a CTAP1-only device signs with U2F,
+/// polled until touched.
+#[test]
+fn e24_s3d_ctap1_device_signs_sk_ecdsa() {
+    let _t = timed();
+    let (sim, made) = sk_sim(SkKind::EcdsaP256, "ssh:", false, |a| a.ctap2 = false);
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let sig = signature_of(&app.client().call(&sign_request(&blob, b"x"))).unwrap();
+    assert_eq!(u2f_check(&made, b"x", &sig), Some((0x01, 1_001)));
+    assert!(sim.dev(0).seen().contains(&Seen::Reply(0x6985)));
+}
+
+/// E24-S3d (ssh-keygen's `-O application`, PROTOCOL.u2f): an application
+/// that does not begin with "ssh:" is not loaded: MI06-38, nothing held,
+/// a sign request gets 5 and the device is never asked. "ssh" without the
+/// colon and "sshd:..." are not "ssh:" (round 2, R7).
+#[test]
+fn e24_s3d_application_not_ssh_is_not_loaded() {
+    let _t = timed();
+    for (n, application) in [
+        (5u8, "web:larsal-demo"),
+        (6, "ssh"),
+        (7, "sshd:larsal-demo"),
+    ] {
+        let (sim, made) = sk_sim(SkKind::Ed25519, application, false, |_| {});
+        let app = sk_app(QUESTION_TIME, &sim);
+        let (blob, file) = sk_file(&made, &made.handle, 0x01, application);
+        let err = load(&app.keyring, &session(1, "V"), &sk_vault(n, file, false), n).unwrap_err();
+        assert_eq!(err, Error::NeedsBackend, "{application}");
+        assert!(!app.keyring.is_loaded(&blob));
+        assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
+        assert_eq!(sim.requests(), 0);
+    }
+}
+
+/// E24-S17 successor (E24-S3d; was e24_s17_a_security_key_needs_a_reviewed_backend):
+/// a key on a security key that asks for user verification (flag 04, no
+/// PIN flow) or has an unknown flag, or whose application does not begin
+/// with "ssh:", still gets MI06-38's exact words, nothing held, 5.
+#[test]
+fn e24_s17_an_sk_key_with_an_unsupported_flag_or_application_gets_mi06_38() {
+    let _t = timed();
+    let (sim, made_ed) = sk_sim(SkKind::Ed25519, "ssh:", false, |_| {});
+    let app = sk_app(QUESTION_TIME, &sim);
+    let made_ec = sim.dev(0).make(SkKind::EcdsaP256, "ssh:");
+    for (n, made, flags, application) in [
+        (5u8, &made_ed, 0x05, "ssh:"),
+        (6, &made_ec, 0x05, "ssh:"),
+        (7, &made_ed, 0x41, "ssh:"),
+        (8, &made_ec, 0x01, "https://larsal.example"),
+    ] {
+        let (blob, file) = sk_file(made, &made.handle, flags, application);
+        let err = load(&app.keyring, &session(1, "V"), &sk_vault(n, file, false), n).unwrap_err();
+        assert_eq!(err, Error::NeedsBackend, "{n}");
+        assert_eq!(
+            err.message(&Names::default()),
+            "Key type needs a reviewed signing backend"
+        );
+        assert!(!app.keyring.is_loaded(&blob));
+        assert_eq!(app.client().call(&sign_request(&blob, b"x")), [5]);
+    }
+    assert!(app.listed().is_empty());
+    assert_eq!(sim.requests(), 0);
+    // The common demo keys (flags 01, application "ssh:") load now and,
+    // with no signer in this agent, get 5.
+    let plain = app_with(QUESTION_TIME, None);
+    for (n, bytes) in [(5u8, sk_ed25519()), (6, sk_ecdsa())] {
+        let v = sk_vault(n, bytes.clone(), false);
+        assert_eq!(load(&plain.keyring, &session(1, "V"), &v, n), Ok(()));
+        let blob = SshKey::read(&bytes).unwrap().public_blob().to_vec();
+        assert_eq!(plain.client().call(&sign_request(&blob, b"x")), [5]);
+    }
+}
+
+/// E24-S3d (LD-389): nothing is read from the key to choose a library or a
+/// path: a key whose application and comment name a FIFO signs, and the
+/// FIFO is never opened.
+#[test]
+fn e24_s3d_no_library_or_path_is_read_from_the_key() {
+    let _t = timed();
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = Dir::new("o");
+    let fifo = dir.join("provider.dylib");
+    assert!(run(tool("mkfifo", &dir.0).arg(&fifo)));
+    let opened = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&opened);
+    let path = fifo.clone();
+    // Opening a FIFO for writing waits until someone opens it to read.
+    let writer = thread::spawn(move || {
+        let _w = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let application = format!("ssh:{}", fifo.display());
+    let (sim, made) = sk_sim(SkKind::Ed25519, &application, false, |_| {});
+    let app = sk_app(QUESTION_TIME, &sim);
+    let blob = sk_loaded(&app, &made);
+    let sig = signature_of(&app.client().call(&sign_request(&blob, b"x"))).unwrap();
+    assert!(u2f_check(&made, b"x", &sig).is_some());
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !opened.load(std::sync::atomic::Ordering::SeqCst),
+        "the key's path was opened"
+    );
+    // Let the writer go: open it to read, without waiting (O_NONBLOCK).
+    let _r = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0004)
+        .open(&fifo)
+        .unwrap();
+    writer.join().unwrap();
+}
+
+// --------------------------------------- E24-S3d round 2 (R1, R2, R3)
+
+/// E24-S3d round 2, R1 (Checker 1's c1_no_touch_on_the_real_clock_tells_mi06_42,
+/// adopted): no touch, with the simulated device on the real clock as the
+/// app's IOKit bus is, so the request's deadline and the device's wait
+/// count the same time (no fake clock runs ahead). The deadline ends the
+/// wait as a timeout, for each sk type: the device saw the request, then
+/// CANCEL, then answered 2D, and the reply 5 came after; nothing signed;
+/// MI06-42 told (M06-18's words); the touch notice on, then off.
+#[test]
+fn e24_s3d_no_touch_on_the_real_clock_tells_mi06_42() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", true, |a| a.touch = Touch::Never);
+        let app = sk_app(Duration::from_secs(2), &sim);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        let replied = Instant::now();
+        let order: Vec<Seen> = sim
+            .dev(0)
+            .seen()
+            .into_iter()
+            .filter(|s| matches!(s, Seen::GetAssertion | Seen::Cancel | Seen::Reply(_)))
+            .collect();
+        assert_eq!(
+            order,
+            [Seen::GetAssertion, Seen::Cancel, Seen::Reply(0x2D)],
+            "{kind:?}"
+        );
+        assert!(
+            cancel_seen(&sim).unwrap() < replied,
+            "CANCEL, then the reply"
+        );
+        assert_eq!(sim.dev(0).signed, 0);
+        assert_eq!(notices(&app), [MI06_42], "{kind:?}");
+        assert_eq!(touches(&app), [true, false]);
+    }
+}
+
+/// E24-S3d round 2, R1 (b): a real cancel signal before the deadline (a
+/// lock), on the real clock: the wait ends as cancelled, not timed out:
+/// CANCEL before the deadline, 5, nothing signed, and no MI06-42 (nothing
+/// is told: the lock ended it).
+#[test]
+fn e24_s3d_a_lock_before_the_deadline_is_cancelled_without_mi06_42() {
+    let _t = timed();
+    let question_time = Duration::from_secs(10);
+    let (sim, made) = sk_sim(SkKind::EcdsaP256, "ssh:", true, |a| a.touch = Touch::Never);
+    let app = sk_app(question_time, &sim);
+    let blob = sk_loaded(&app, &made);
+    let reply = sign_in_background(&app, &blob);
+    device_waits(&sim);
+    app.keyring.lock(1);
+    assert_eq!(reply.join().unwrap(), [5]);
+    assert!(
+        cancel_bus(&sim).unwrap() < question_time,
+        "before the deadline"
+    );
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert_eq!(sim.dev(0).signed, 0);
+    assert_eq!(touches(&app), [true, false]);
+}
+
+/// E24-S3d round 2, R2: a device that signs at once with UP clear although
+/// presence was asked, for each sk type: 5, MI06-43 (its heading, no
+/// line); the device signed, Larsal passes nothing on.
+#[test]
+fn e24_s3d_a_reply_without_user_presence_fails_5() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |a| a.no_presence = true);
+        let app = sk_app(QUESTION_TIME, &sim);
+        let blob = sk_loaded(&app, &made);
+        assert_eq!(
+            app.client().call(&sign_request(&blob, b"x")),
+            [5],
+            "{kind:?}"
+        );
+        assert_eq!(sim.dev(0).signed, 1, "the device signed without presence");
+        assert_eq!(
+            notices(&app),
+            ["SecurityKey: Signature could not be made · "]
+        );
+    }
+}
+
+/// E24-S3d round 2, R3 (Checker 1's c1_a_no_touch_required_key_still_asks_presence,
+/// adopted): a key whose flags byte does not ask for presence (00, a
+/// no-touch key) still asks the device for it (INT-06.E24.17: actual
+/// presence) and signs with the device's flags and counter.
+#[test]
+fn e24_s3d_a_no_touch_required_key_still_asks_presence() {
+    let _t = timed();
+    for kind in [SkKind::Ed25519, SkKind::EcdsaP256] {
+        let (sim, made) = sk_sim(kind, "ssh:", false, |_| {});
+        let app = sk_app(QUESTION_TIME, &sim);
+        let (blob, file) = sk_file(&made, &made.handle, 0x00, "ssh:");
+        load(&app.keyring, &session(1, "V"), &sk_vault(5, file, false), 5).unwrap();
+        let sig = signature_of(&app.client().call(&sign_request(&blob, b"x"))).unwrap();
+        assert_eq!(
+            u2f_check(&made, b"x", &sig),
+            Some((0x01, 1_001)),
+            "{kind:?}"
+        );
+        assert_eq!(sim.dev(0).last.clone().unwrap().up, Some(true), "{kind:?}");
+    }
 }
