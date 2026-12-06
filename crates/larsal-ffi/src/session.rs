@@ -253,6 +253,22 @@ fn notice_of(slot: &Slot, shown: Option<u64>) -> Option<crate::browser::Notice> 
     crate::browser::Notice::of(slot.vault.as_deref()?, shown == Some(slot.id))
 }
 
+/// INT-01.46 (F-886): the `shown` notice when the shown vault changed from
+/// `before` to `state.shown`; `None` when it did not change.
+fn shown_notice(state: &State, before: Option<u64>) -> Option<crate::browser::Notice> {
+    if state.shown == before {
+        return None;
+    }
+    let vault = |id: Option<u64>| {
+        state
+            .slots
+            .iter()
+            .find(|s| Some(s.id) == id)
+            .and_then(|s| s.vault.as_deref())
+    };
+    crate::browser::Notice::shown([vault(before), vault(state.shown)])
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -400,6 +416,12 @@ static EVENTS: OnceLock<Arc<dyn LarsalEvents>> = OnceLock::new();
 /// channel `open`, a passed-in unlock) are announced to it.
 pub(crate) fn set_events(events: Arc<dyn LarsalEvents>) {
     let _ = EVENTS.set(events);
+}
+
+/// The window's events once it has set them ([`set_events`]); `None` in a
+/// run without the window (tests).
+pub(crate) fn events() -> Option<&'static dyn LarsalEvents> {
+    EVENTS.get().map(|e| &**e)
 }
 
 #[cfg(test)]
@@ -656,8 +678,10 @@ impl Session {
         )
     }
 
-    /// APP-09.15 (a) to (c) for one path; the vault's id.
-    fn open_path(&self, given: &Path) -> Result<u64, LarsalError> {
+    /// APP-09.15 (a) to (c) for one path; the vault's id. With `front` it
+    /// becomes the shown vault (a `shown` notice when that changes it,
+    /// INT-01.46), else the shown vault stays.
+    fn open_path(&self, given: &Path, front: bool) -> Result<u64, LarsalError> {
         let cannot = || LarsalError::CannotOpen(given.display().to_string());
         let path = std::fs::canonicalize(given).map_err(|_| cannot())?;
         // A folder or a special file is never read as a vault (APP-09.12).
@@ -701,8 +725,15 @@ impl Session {
                 id
             }
         };
-        state.shown = Some(id);
+        let before = state.shown;
+        if front {
+            state.shown = Some(id);
+        }
+        let notice = shown_notice(&state, before);
         drop(state);
+        if let Some(n) = notice {
+            n.tell("shown");
+        }
         // APP-01.14: the recent vaults (S-STATE-01).
         self.settings.note_opened(&path);
         Ok(id)
@@ -723,12 +754,7 @@ impl Session {
     /// `path` (APP-09.15); with `front` it becomes the shown vault, else the
     /// shown vault stays. The vault's id.
     pub(crate) fn open_beside(&self, path: &Path, front: bool) -> Result<u64, LarsalError> {
-        let shown = self.state().shown;
-        let id = self.open_path(path)?;
-        if !front {
-            self.state().shown = shown;
-        }
-        Ok(id)
+        self.open_path(path, front)
     }
 
     /// APP-06.24: one unlock with passed-in credentials, on this thread,
@@ -932,7 +958,7 @@ impl Session {
         self.run_open(path, password, (None, hardware), None)
     }
 
-    fn unlock_inner(
+    pub(crate) fn unlock_inner(
         &self,
         id: u64,
         password: Option<SecretString>,
@@ -1095,7 +1121,7 @@ impl Session {
         vault: Box<Vault>,
         keep: Keep,
     ) -> Result<u64, LarsalError> {
-        let id = self.open_path(path)?;
+        let id = self.open_path(path, true)?;
         let mut state = self.state();
         let slot = state.slot(id)?;
         slot.lock();
@@ -1211,7 +1237,7 @@ impl Session {
         if path.len() > MAX_PATH {
             return Err(LarsalError::TooLong);
         }
-        self.open_path(Path::new(&path))
+        self.open_path(Path::new(&path), true)
     }
 
     /// Shows vault `vault` (the vault switcher).
@@ -1221,7 +1247,13 @@ impl Session {
     pub fn switch_to(&self, vault: u64) -> Result<(), LarsalError> {
         let mut state = self.state();
         state.slot(vault)?;
+        let before = state.shown;
         state.shown = Some(vault);
+        let notice = shown_notice(&state, before);
+        drop(state);
+        if let Some(n) = notice {
+            n.tell("shown");
+        }
         Ok(())
     }
 
@@ -1279,6 +1311,8 @@ impl Session {
             slot.lock();
         }
         drop(state);
+        // APP-06.27: the bridge's unlock panel closes as a cancel (INT-02.11).
+        crate::bridge_vaults::locked_everything();
         self.ssh_locked(None);
         self.autotype_locked(None);
         #[cfg(feature = "sync")]
@@ -1336,12 +1370,20 @@ impl Session {
             .ok_or(LarsalError::UnknownVault)?;
         let notice = state.slots.get(at).and_then(|s| notice_of(s, state.shown));
         self.clipboard.clear();
-        state.slots.remove(at);
+        let removed = state.slots.remove(at);
+        let mut shown = None;
         if state.shown == Some(vault) {
             let next = at.saturating_sub(1);
             state.shown = state.slots.get(next).map(|s| s.id);
+            // INT-01.46 (F-886): the closed vault and the one shown now.
+            let now = state
+                .shown
+                .and_then(|id| state.slots.iter().find(|s| s.id == id))
+                .and_then(|s| s.vault.as_deref());
+            shown = crate::browser::Notice::shown([removed.vault.as_deref(), now]);
         }
         drop(state);
+        drop(removed);
         self.ssh_locked(Some(vault));
         self.autotype_locked(Some(vault));
         // SYN-03.4: never a run while locked.
@@ -1349,6 +1391,9 @@ impl Session {
         self.sync.locked(Some(vault));
         if let Some(n) = notice {
             n.tell("locked");
+        }
+        if let Some(n) = shown {
+            n.tell("shown");
         }
         Ok(())
     }
@@ -1574,7 +1619,7 @@ pub fn open(request: OpenRequest) {
     for path in paths {
         // APP-09.16: an empty line means no password component.
         let password = passwords.next().filter(|p| !p.is_empty());
-        match session.open_path(&path) {
+        match session.open_path(&path, true) {
             Ok(id) if password.is_some() || key_file.is_some() => {
                 unlocks.push((id, password));
             }
@@ -1808,6 +1853,7 @@ mod tests {
         fn bring_to_front(&self) {}
         fn session_changed(&self) {}
         fn lock_all(&self) {}
+        fn lock_vault(&self, _: u64) {}
         fn on_file(&self, path: String, work: Arc<FileWork>) {
             self.0.lock().unwrap().push((path, work));
         }

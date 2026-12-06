@@ -32,8 +32,11 @@ impl Handler for Nothing {
 
 static FOLDERS: AtomicU64 = AtomicU64::new(0);
 
-/// A test instance folder under /tmp, with Larsal's bridge socket and Larsal's
-/// instance socket when the test starts them.
+/// A test instance folder, with Larsal's bridge socket and Larsal's
+/// instance socket when the test starts them: under the run's own temp
+/// folder when that is under /private/tmp (a guarded run's), else under
+/// /tmp (as larsal-browser's int01_setup.rs makes its folders; E7-S6's
+/// C1-07).
 struct Folder {
     dir: PathBuf,
     app: Option<Server>,
@@ -43,7 +46,12 @@ struct Folder {
 impl Folder {
     fn new() -> Self {
         let n = FOLDERS.fetch_add(1, Ordering::SeqCst);
-        let dir = PathBuf::from(format!("/tmp/larsal-bridge-{}-{n}", std::process::id()));
+        let (own, pid) = (std::env::temp_dir(), std::process::id());
+        let dir = if own.starts_with("/private/tmp") && own.components().count() > 3 {
+            own.join(format!("bridge-{pid}-{n}"))
+        } else {
+            PathBuf::from(format!("/tmp/larsal-bridge-{pid}-{n}"))
+        };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();

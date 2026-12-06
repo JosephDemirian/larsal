@@ -57,12 +57,13 @@ extension MainWindowModel {
     /// changed vault's save runs on another thread and the lock goes on
     /// once it has waited `deadline`; a save still running then keeps its
     /// change in the recovery copy itself if it does not write (saving.rs).
-    /// A vault not saved goes to a recovery copy. ponytail: one wait per
+    /// A vault not saved goes to a recovery copy. `only`: that vault alone
+    /// (the browser bridge's lock, INT-01.35). ponytail: one wait per
     /// vault, so N stalled vaults wait N deadlines; one shared deadline if
     /// that ever matters.
-    func saveBeforeLock(within deadline: DispatchTimeInterval) {
+    func saveBeforeLock(within deadline: DispatchTimeInterval, only: UInt64? = nil) {
         let saveFirst = savesFirst
-        for vault in vaults where !vault.locked {
+        for vault in vaults where !vault.locked && (only == nil || only == vault.id) {
             guard ((try? session.saveStatus(vault: vault.id))?.changes ?? 0) > 0 else { continue }
             // nil: still saving when the deadline passed.
             if saveFirst, Self.saved(session, vault.id, vault.path, within: deadline) != false { continue }

@@ -20,7 +20,7 @@ struct BrowserAskTests {
         id: 3, vault: 1, kind: "connect", title: "Connect a new browser?",
         text: "A Larsal extension asks to connect to “Personal”. Name it so you know it later. "
             + "Only allow it if you just installed the extension.",
-        name: "Firefox on MacBook", words: "", rows: [], remember: nil, line: nil)
+        name: "Firefox on MacBook", words: "", rows: [], remember: nil, line: nil, hidden: false, vaults: [])
     static let row = BrowserQuestionRow(
         title: "GitHub", username: "alex-dev", titleHidden: false, usernameHidden: false, host: "github.com", icon: 0,
         customIcon: nil)
@@ -33,7 +33,7 @@ struct BrowserAskTests {
                 title: "GitHub (work bot)", username: "morgan-labs-ci", titleHidden: false, usernameHidden: false,
                 host: "github.com", icon: 0, customIcon: nil),
         ],
-        remember: "Remember for github.com", line: nil)
+        remember: "Remember for github.com", line: nil, hidden: false, vaults: [])
 
     private func shot(_ root: some View, _ name: String) async throws -> CGSize {
         try await Shots.write(root.fixedSize().font(.sans(14)).foregroundStyle(Tok.text), size: nil, frame: name)
@@ -104,6 +104,11 @@ struct BrowserAskTests {
         let plain = try await rowImage(empty)
         #expect(try await rowImage(title) != plain)
         #expect(try await rowImage(user) != plain)
+        // F-637: and against a row whose user name line is there but blank,
+        // so only the mask itself can make the difference (SM-V1c).
+        var blank = empty
+        blank.username = " "
+        #expect(try await rowImage(user) != rowImage(blank))
     }
 
     @Test("Parity dialogs-connect-a-browser: the dialog shows over the window; Deny and Connect answer and close it")

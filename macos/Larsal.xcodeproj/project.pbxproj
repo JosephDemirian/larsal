@@ -33,6 +33,7 @@
 				AutoTypeTyping.swift,
 				AuxWindows.swift,
 				BrowserAsk.swift,
+				BrowserUnlock.swift,
 				CapsLock.swift,
 				ContextMenus.swift,
 				Controls.swift,

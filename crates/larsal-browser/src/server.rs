@@ -24,7 +24,7 @@ pub const MAX_SOCKET_PATH: usize = 103;
 const TICK: Duration = Duration::from_millis(50);
 /// A peer that does not read its replies for this long is closed, so it
 /// never holds a reply or a notice for longer.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The time source of the channel: `Instant::now` in Larsal, a clock the test
 /// moves in tests (INT-01.14 without a 15-minute wait).
@@ -52,6 +52,11 @@ struct Shared {
     stop: AtomicBool,
     /// Each open connection, for replies, notices and the stop.
     open: Mutex<HashMap<u64, Arc<Conn>>>,
+    /// Notice writes: in progress, done, and ended by the write time
+    /// ([`Notifier::counts`]).
+    writing: AtomicU64,
+    written: AtomicU64,
+    timed_out: AtomicU64,
 }
 
 /// One open connection: writes take `write`, so frames never interleave;
@@ -191,6 +196,9 @@ impl Server {
             program,
             stop: AtomicBool::new(false),
             open: Mutex::new(HashMap::new()),
+            writing: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            timed_out: AtomicU64::new(0),
         });
         let worker = Arc::clone(&shared);
         let accept = thread::Builder::new()
@@ -216,16 +224,15 @@ impl Server {
     /// Sends [`Bridge::notice`]'s notices to their connections on this
     /// socket (INT-01.46: the [`Route::Port`] route only).
     pub fn notify(&self, event: &str, to: impl Fn(Option<&[u8; 32]>) -> bool) {
-        if self.shared.route != Route::Port {
-            return;
-        }
-        let notices = self.shared.bridge().notice(event, to);
-        for (conn, message) in notices {
-            let target = self.shared.open().get(&conn).cloned();
-            if let Some(target) = target {
-                let _ = write_frame(&target, &message);
-            }
-        }
+        self.notifier().notify(event, to);
+    }
+
+    /// A handle that sends this socket's notices without the [`Server`]
+    /// (F-880): its owner can let go of its own locks before a write that
+    /// may wait [`WRITE_TIMEOUT`] for a peer that stops reading.
+    #[must_use]
+    pub fn notifier(&self) -> Notifier {
+        Notifier(Arc::clone(&self.shared))
     }
 
     /// Stops serving (see the type's guarantees).
@@ -253,6 +260,72 @@ impl Drop for Server {
         if self.accept.is_some() {
             self.shutdown();
         }
+    }
+}
+
+/// [`Server::notifier`]: sends a socket's notices (INT-01.46), with no lock
+/// of its caller held.
+///
+/// Guarantees: a notice write that fails or meets [`WRITE_TIMEOUT`] closes
+/// that connection, so no later notice or reply is written to it and its
+/// session ends (C1-04 (d)); a stopped socket writes nothing.
+#[derive(Clone)]
+pub struct Notifier(Arc<Shared>);
+
+impl std::fmt::Debug for Notifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Notifier({:?})", self.0.route)
+    }
+}
+
+impl Notifier {
+    /// As [`Server::notify`].
+    pub fn notify(&self, event: &str, to: impl Fn(Option<&[u8; 32]>) -> bool) {
+        let shared = &self.0;
+        if shared.route != Route::Port || shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let notices = shared.bridge().notice(event, to);
+        for (conn, message) in notices {
+            let target = shared.open().get(&conn).cloned();
+            let Some(target) = target else {
+                continue;
+            };
+            shared.writing.fetch_add(1, Ordering::SeqCst);
+            let wrote = write_frame(&target, &message);
+            match &wrote {
+                Ok(()) => {
+                    shared.written.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    shared.timed_out.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => {}
+            }
+            shared.writing.fetch_sub(1, Ordering::SeqCst);
+            if wrote.is_err() {
+                shared.open().remove(&conn);
+                let _ = target.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Notice writes on this socket so far: (in progress, written, ended by
+    /// [`WRITE_TIMEOUT`]). For tests and diagnostics; no content.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64, u64) {
+        let s = &self.0;
+        (
+            s.writing.load(Ordering::SeqCst),
+            s.written.load(Ordering::SeqCst),
+            s.timed_out.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The connections open now.
+    #[must_use]
+    pub fn connections(&self) -> usize {
+        self.0.open().len()
     }
 }
 

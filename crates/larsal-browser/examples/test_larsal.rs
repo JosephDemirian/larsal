@@ -100,6 +100,14 @@ impl Vaults for Demo {
         "Test Mac".into()
     }
     fn notify(&self, _: &str) {}
+    /// INT-01.35 (E7-S4): the bridge's `lock` locks the one demo vault.
+    fn lock(&self, id: u64) {
+        if id == 1 {
+            self.unlocked.store(false, Ordering::SeqCst);
+        }
+    }
+    /// No icon downloads here (no network).
+    fn fetch_icon(&self, _: u64, _: Uuid) {}
 }
 
 fn demo_vault(site: &str) -> Vault {

@@ -1045,6 +1045,28 @@ const E24_FRAMES = [
 ];
 P.push({id:'e24-s1',title:'E24-S1 · Passkeys and SSH keys everywhere',line:'DRAFT · All frames are static layout/state proposals, with public demo data only. No generation, verification, transfer, signing, fill, copy or revocation runs. Source/API custody, signed OS behavior, private-buffer wiping, accessibility and capture proof remain OPEN. Existing frames are unchanged; fresh second Spec and independent Verify follow.',frames:E24_FRAMES.map(([state,title,text,body,foot,rules,icon])=>({id:`e24-s1-${state}`,t:`E24-S1 ${title}`,n:`${rules}. New case map in INT-04/INT-06 E24 appendices; both themes required. Proposal only.`,card:true,after:win=>{win.closest('figure').style.width='min-content';},html:()=>dlg('--teal',icon,title,text,body,foot,'wide').replace('class="dlg wide"','class="dlg wide" style="width:600px"')}))});
 // ---------- end E24-S1 proposal additions ----------
+// ---------- E7-S4 Browser requests (proposed) ----------
+// The bridge's unlock panel (W-17's panel with MI02-04) and the three questions of INT-02.25 to INT-02.27, in Rust's words, over demo data.
+const e7s4Fit = (win) => { win.closest('figure').style.width = 'min-content'; };
+// W-17's card in APP-06's words (UL-TITLE, UL-PW, UL-KEY), as the Swift panel: Cancel at its own width.
+const e7s4Unlock = () => unlockCard('Firefox asks to use this vault.')
+  .replace('<h1>Personal is locked</h1>', '<h1>Unlock Personal</h1>')
+  .replace('placeholder="Vault password"', 'placeholder="Password"')
+  .replace('Key file<small>None</small></span><button class="btn sm">Choose…</button>', 'Key file<small>No key file</small></span><button class="btn sm">Browse…</button>')
+  .replace('<button class="btn xl" style="flex:1">Cancel</button>', '<button class="btn xl">Cancel</button>');
+P.push({ id: 'e7-s4', title: 'E7-S4 Browser requests (proposed)',
+  line: 'Adds the unlock panel a browser opens when the shown vault is locked and S-BRW-10 is on: W-17\'s panel with MI02-04 above the lock screen\'s form, Cancel left of Unlock, no vault switcher; and, over the window, the question before an update (MI02-07: Not Now, Update), the question before a new group (MI02-08: Cancel, Create) and the vault picker of a new sign-in (MI02-09: Cancel, Save Here). One at a time on the bridge\'s dialog line (INT-02.15); each question ends after 60 seconds or when its vault locks; the panel has no time limit and closes on every lock of everything. None shows a password. Serves INT-02.11, INT-02.25, INT-02.26, INT-02.27, APP-06.27. Waiting: E7-S4.',
+  frames: [
+    { id: 'e7-s4-unlock-panel', t: 'E7-S4 Unlock panel for a browser', n: 'MI02-04 with the browser\'s name; centred on the active screen; Touch ID starts by itself when it is set up (APP-04)', w: 446,
+      html: () => `<div class="wiz"><div class="wtop"><div class="lights"><i></i><i></i><i></i></div><b>Unlock Personal</b></div><div class="wmain" style="padding:23px 25px">${e7s4Unlock()}</div></div>` },
+    { id: 'e7-s4-update-question', t: 'E7-S4 Update a sign-in', n: 'MI02-07 over the window; a protected title shows the mask, read “hidden”', card: true, after: e7s4Fit,
+      html: () => dlg('--teal', 'arrows-clockwise', 'Update the sign-in “GitHub” for github.com with what Firefox sent?', '', '', '<button class="btn lg">Not Now</button><button class="btn lg primary">Update</button>') },
+    { id: 'e7-s4-group-question', t: 'E7-S4 Make a group', n: 'MI02-08 before groups.create makes the missing levels', card: true, after: e7s4Fit,
+      html: () => dlg('--teal', 'folder-simple', 'Firefox wants to make the group “Shopping/Stores” in “Personal”.', '', '', cancel() + '<button class="btn lg primary">Create</button>') },
+    { id: 'e7-s4-vault-picker', t: 'E7-S4 Choose the vault of a new sign-in', n: 'MI02-09; one choice per vault the browser may use, the shown vault chosen (INT-02.27)', card: true, after: e7s4Fit,
+      html: () => dlg('--teal', 'keyhole', 'Save the sign-in in which vault?', '', `<div class="choices">${['Personal', 'Work', 'Family'].map((n, i) => `<button class="choice" aria-checked="${i === 0}">${rb(i === 0)}<span style="flex:1"><b>${n}</b></span></button>`).join('')}</div>`, cancel() + '<button class="btn lg primary">Save Here</button>') },
+  ] });
+// ---------- end E7-S4 proposal additions ----------
 
 // ---------- board ----------
 let PTHEME = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';

@@ -686,14 +686,18 @@ fn int01_6_a_planted_link_is_in_the_way() {
 fn int01_6_a_folder_others_may_write_is_in_the_way() {
     let s = Sockets::new();
     fs::create_dir(&s.group).unwrap();
-    for folder in [&s.temp, &s.group] {
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o777)).unwrap();
-    }
     let mut l = s.listeners(true, reader(true, Arc::default()));
-    let trouble = l.apply(true, true);
-    assert_eq!(trouble.len(), 2, "{trouble:?}");
-    assert!(trouble.iter().all(|t| t.id == "MI01-06"), "{trouble:?}");
-    assert_eq!(l.listening(), (false, false));
+    // E7-S6's C1-03 and C2R3-04: the group's write bit alone (0770) and
+    // the others' alone (0707) are each enough to be in the way.
+    for mode in [0o777, 0o770, 0o707] {
+        for folder in [&s.temp, &s.group] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let trouble = l.apply(true, true);
+        assert_eq!(trouble.len(), 2, "{mode:o}: {trouble:?}");
+        assert!(trouble.iter().all(|t| t.id == "MI01-06"), "{trouble:?}");
+        assert_eq!(l.listening(), (false, false), "{mode:o}");
+    }
     for folder in [&s.temp, &s.group] {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
     }

@@ -15,20 +15,24 @@
 //! `locked`) and `unlock` (the vaults `open` opened, again; `unlocked`, else
 //! `unlock error`). Demo data only; no secret is written: the words are the
 //! dialog's pairing words, the identity a public key, and a demo password
-//! goes into a secret type at once and is never told back.
+//! goes into a secret type at once and is never told back. Each input line
+//! is read straight into a wiping buffer and wiped once answered (E7-S6's
+//! C1-08, C2R3-06); an unknown line is told back by its first word only.
 
 use crate::instance;
-use crate::session::{Session, UnlockResult};
+use crate::session::{LarsalError, Session, UnlockResult};
 use larsal_browser::{Answer, Bridge, Prompts, Question, Request, SharedHandler};
 use larsal_crypto::base64::{self, Form};
-use larsal_crypto::secret::SecretString;
+use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_model::json::{Map, Value};
-use std::io::{BufRead, Write};
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The switch next to the test instance folder.
 pub const LINES_VARIABLE: &str = "LARSAL_TEST_BROWSER_LINES";
+/// The longest input line kept; the rest of a longer one is dropped.
+const MAX_LINE: usize = 4_096;
 
 /// True in a debug launch started by a test that asked for the seam.
 #[must_use]
@@ -104,7 +108,7 @@ fn answer(line: &Prompts, session: &Session, opened: &Opened, input: &str) -> St
                 .iter()
                 .map(|(id, password)| {
                     // An open vault answers Ignored and stays open.
-                    let _ = session.unlock(*id, Some(password.expose().to_owned()), None);
+                    let _ = unlock(session, *id, password);
                     *id
                 })
                 .collect();
@@ -117,22 +121,29 @@ fn answer(line: &Prompts, session: &Session, opened: &Opened, input: &str) -> St
             }
             .into();
         }
-        _ => return format!("unknown {input}"),
+        _ => return unknown(input),
     };
     match id {
         Ok(id) => format!("answered {id} {}", line.answer(id, given)),
-        Err(_) => format!("unknown {input}"),
+        Err(_) => unknown(input),
     }
+}
+
+/// An unknown line, told back by its first word only: a later word may be
+/// a password.
+fn unknown(input: &str) -> String {
+    format!("unknown {}", input.split(' ').next().unwrap_or_default())
 }
 
 /// `open <path> <password>` (LD-611): opens the demo vault at `path` in
 /// `session` and unlocks it, as the unlock form does.
 fn open(session: &Session, opened: &Opened, path: &str, password: &str) -> String {
-    let password = SecretString::new(password.to_owned());
-    let unlocked = session.open(path.to_owned()).ok().filter(|&id| {
-        let given = Some(password.expose().to_owned());
-        matches!(session.unlock(id, given, None), Ok(UnlockResult::Unlocked))
-    });
+    // From the wiping line straight into a secret of its own length.
+    let password = SecretString::from(password);
+    let unlocked = session
+        .open(path.to_owned())
+        .ok()
+        .filter(|&id| matches!(unlock(session, id, &password), Ok(UnlockResult::Unlocked)));
     match unlocked {
         Some(id) => {
             opened.all().push((id, password));
@@ -142,17 +153,66 @@ fn open(session: &Session, opened: &Opened, path: &str, password: &str) -> Strin
     }
 }
 
-/// Answers each line of `input` until it ends.
+/// Unlocks vault `id` with `password`, handed on as a secret (C1-08: no
+/// plain copy).
+fn unlock(
+    session: &Session,
+    id: u64,
+    password: &SecretString,
+) -> Result<UnlockResult, LarsalError> {
+    let given = Some(SecretString::from(password.expose()));
+    session.unlock_inner(id, given, (None, false), None, None)
+}
+
+/// One line of `input`, without its line end, read one byte at a time
+/// straight into a wiping buffer of [`MAX_LINE`] bytes, and its length;
+/// `None` at the end. One byte a time: no buffer holds a later line
+/// unwiped (C2-07, as F06 reads, cli.rs).
+fn read_line(input: &mut impl Read) -> Option<(SecretBytes, usize)> {
+    let mut buf = SecretBytes::zeroed(MAX_LINE);
+    let mut byte = SecretBytes::zeroed(1);
+    let (mut len, mut any) = (0usize, false);
+    loop {
+        if input.read(byte.expose_mut()).ok()? == 0 {
+            return any.then_some((buf, len));
+        }
+        any = true;
+        let b = byte.expose().first().copied().unwrap_or_default();
+        if b == b'\n' {
+            return Some((buf, len));
+        }
+        if let Some(slot) = buf.expose_mut().get_mut(len) {
+            *slot = b;
+            len = len.saturating_add(1);
+        }
+    }
+}
+
+/// Answers each line of `input` until it ends; each line is wiped once
+/// answered.
 fn serve(
     line: &Prompts,
     session: &Session,
     opened: &Opened,
-    input: impl BufRead,
+    mut input: impl Read,
     out: &dyn Fn(&str),
 ) {
-    for text in input.lines().map_while(Result::ok) {
-        out(&answer(line, session, opened, &text));
+    while let Some((text, len)) = read_line(&mut input) {
+        let bytes = text.expose().get(..len).unwrap_or_default();
+        let reply = match std::str::from_utf8(bytes) {
+            Ok(t) => answer(line, session, opened, t.strip_suffix('\r').unwrap_or(t)),
+            Err(_) => "unknown".to_owned(),
+        };
+        drop(text);
+        out(&reply);
     }
+}
+
+/// The seam's input thread: each line of `input` answered on the app's one
+/// session, `Session::shared()` (C2R3-05).
+fn read_input(line: &Prompts, input: impl Read, out: &dyn Fn(&str)) {
+    let (session, opened) = (Session::shared(), Opened::default());
+    serve(line, &session, &opened, input, out);
 }
 
 /// The dialog shown now, when it is a Connect dialog other than `last`.
@@ -184,8 +244,11 @@ pub fn start(line: Arc<Prompts>, bridge: Arc<Mutex<Bridge>>) {
         }
     });
     std::thread::spawn(move || {
-        let (session, opened) = (Session::shared(), Opened::default());
-        serve(&line, &session, &opened, std::io::stdin().lock(), &say);
+        // An unbuffered handle: std's stdin buffer would keep later lines
+        // unwiped (C2-07, as F06 reads).
+        if let Ok(input) = std::fs::File::open("/dev/stdin") {
+            read_input(&line, input, &say);
+        }
     });
 }
 
@@ -219,7 +282,7 @@ mod tests {
         let asking = Arc::clone(&line);
         let ask = std::thread::spawn(move || {
             let never = || false;
-            asking.ask(Duration::from_secs(30), &never, &never, &mut || {
+            asking.ask(Some(Duration::from_secs(30)), &never, &never, &mut || {
                 Some(connect("nutshell speech regretful pretense"))
             })
         });
@@ -246,7 +309,7 @@ mod tests {
             *said.lock().unwrap(),
             [
                 "unknown hello".to_owned(),
-                "unknown allow x Chrome".to_owned(),
+                "unknown allow".to_owned(),
                 format!("answered {id} true"),
             ]
         );
@@ -258,7 +321,7 @@ mod tests {
         let asking = Arc::clone(&line);
         let ask = std::thread::spawn(move || {
             let never = || false;
-            asking.ask(Duration::from_secs(30), &never, &never, &mut || {
+            asking.ask(Some(Duration::from_secs(30)), &never, &never, &mut || {
                 Some(connect("a b c d"))
             })
         });
@@ -358,7 +421,90 @@ mod tests {
         let wrong = say(&format!("open {} not-the-demo-pass", other.display()));
         assert_eq!(wrong, "open error");
         assert_eq!(say("open"), "unknown open");
-        assert_eq!(say("lock now"), "unknown lock now");
+        assert_eq!(say("lock now"), "unknown lock");
         assert_eq!(say("unlock"), "unlocked", "only the vaults open opened");
+    }
+
+    /// E7-S6's C1-08 and C2R3-06: an unknown line is told back by its first
+    /// word only, never a later word such as a password; a line is read in
+    /// full, without its line end, also its last one without a newline.
+    #[test]
+    fn c1_08_c2r3_06_an_unknown_line_tells_its_first_word_only() {
+        let line = Prompts::new(Arc::new(Instant::now), Box::new(|| {}));
+        let (session, opened) = (Session::new(), Opened::default());
+        let said = Mutex::new(Vec::new());
+        let input: &[u8] =
+            b"lock demo-secret-pass\r\nunlock now demo-secret-pass\n\nallow\xFF x\nfirst-word";
+        serve(&line, &session, &opened, input, &|l| {
+            said.lock().unwrap().push(l.to_owned());
+        });
+        let said = said.into_inner().unwrap();
+        assert_eq!(
+            said,
+            [
+                "unknown lock",
+                "unknown unlock",
+                "unknown ",
+                "unknown",
+                "unknown first-word"
+            ]
+        );
+        assert!(said.iter().all(|l| !l.contains("demo-secret-pass")));
+        let mut long = "x".repeat(MAX_LINE + 10).into_bytes();
+        long.extend_from_slice(b"\nlock\n");
+        let mut input = long.as_slice();
+        let (_, first) = read_line(&mut input).unwrap();
+        assert_eq!(first, MAX_LINE);
+        let (lock, n) = read_line(&mut input).unwrap();
+        assert_eq!(lock.expose().get(..n), Some(&b"lock"[..]));
+        assert!(read_line(&mut input).is_none());
+    }
+
+    /// C2-07: the seam reads its input one byte at a time, so no buffer
+    /// keeps a later line (a password) unwiped: every read it asks for is
+    /// of 1 byte; the lines are answered as before.
+    #[test]
+    fn c2_07_the_seam_reads_its_input_one_byte_at_a_time() {
+        struct Asked<'a>(&'a [u8], usize);
+        impl Read for Asked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = self.1.max(buf.len());
+                self.0.read(buf)
+            }
+        }
+        let line = Prompts::new(Arc::new(Instant::now), Box::new(|| {}));
+        let (session, opened) = (Session::new(), Opened::default());
+        let said = Mutex::new(Vec::new());
+        let mut input = Asked(b"deny x demo-secret-pass\nallow 5 Chrome\n", 0);
+        serve(&line, &session, &opened, &mut input, &|l| {
+            said.lock().unwrap().push(l.to_owned());
+        });
+        assert_eq!(*said.lock().unwrap(), ["unknown deny", "answered 5 false"]);
+        assert_eq!(input.1, 1, "a read of more than one byte");
+    }
+
+    /// E7-S6's C2R3-05: the seam's input thread acts on the app's one
+    /// session, `Session::shared()`: a vault its `open` opened is open
+    /// there.
+    #[test]
+    fn c2r3_05_the_seams_input_acts_on_the_shared_session() {
+        let dir = crate::test_dir::TempDir::new("e7s4-seam-shared");
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/option-a-personal.larsalvault");
+        let path = dir.join("c2r3-05-shared.larsalvault");
+        std::fs::copy(&demo, &path).unwrap();
+        let line = Prompts::new(Arc::new(Instant::now), Box::new(|| {}));
+        let said = Mutex::new(Vec::new());
+        let input = format!("open {} demo-pass-7\n", path.display());
+        read_input(&line, input.as_bytes(), &|l| {
+            said.lock().unwrap().push(l.to_owned());
+        });
+        let said = said.into_inner().unwrap();
+        let id: u64 = said[0].strip_prefix("opened ").unwrap().parse().unwrap();
+        let shared = Session::shared();
+        let found = shared.vaults().into_iter().find(|v| v.id == id);
+        let open = found.as_ref().is_some_and(|v| !v.locked);
+        let _ = shared.close(id);
+        assert!(open, "{said:?}: not open in the shared session");
     }
 }

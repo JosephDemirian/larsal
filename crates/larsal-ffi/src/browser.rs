@@ -38,9 +38,9 @@ fn live(browsers: Arc<Browsers>) -> Arc<Browsers> {
     browsers
 }
 
-/// INT-01.46: a `locked` or `unlocked` notice of one vault, made while the
-/// vault is open: the browser keys it stores (public keys) and whether it
-/// is the shown vault.
+/// INT-01.46: a `locked`, `unlocked` or `shown` notice, made while the
+/// vaults are open: the browser keys they store (public keys) and whether
+/// it goes whatever S-BRW-14 says (the shown vault's, and `shown`).
 pub(crate) struct Notice {
     keys: Vec<String>,
     shown: bool,
@@ -54,6 +54,20 @@ impl Notice {
             .map(|a| a.value)
             .collect();
         (!keys.is_empty()).then_some(Self { keys, shown })
+    }
+
+    /// INT-01.46 (F-886): the `shown` notice of one change of the shown
+    /// vault: to each session whose proven key the vault shown before or
+    /// the one shown now stores (each open, `None` while locked), once.
+    /// `None` when neither stores a browser key.
+    pub(crate) fn shown(vaults: [Option<&larsal_model::Vault>; 2]) -> Option<Self> {
+        let keys: Vec<String> = vaults
+            .into_iter()
+            .flatten()
+            .flat_map(larsal_core::settings::associations)
+            .map(|a| a.value)
+            .collect();
+        (!keys.is_empty()).then_some(Self { keys, shown: true })
     }
 
     /// Tells `event` to each bridge-socket session of the app's browser
@@ -81,7 +95,14 @@ impl Notice {
                 };
                 for b in all {
                     if self.shown || b.flag("browser.search_all_vaults") {
-                        b.state().listeners.notify(event, stored);
+                        // F-880: the socket's notifier is taken under the
+                        // state lock and written to after letting it go, so
+                        // a session that stops reading holds up neither the
+                        // settings page nor Quit.
+                        let notifier = b.state().listeners.notifier();
+                        if let Some(n) = notifier {
+                            n.notify(event, stored);
+                        }
                     }
                 }
             });
@@ -767,6 +788,39 @@ mod tests {
             self.open(&reply)
         }
 
+        /// Sends `content` and reads its reply and the notice Larsal sends
+        /// meanwhile, in either order.
+        fn ask_with_notice(&mut self, content: &str) -> (Value, Option<String>) {
+            self.nonce += 1;
+            let nonce = [self.nonce; 12];
+            self.seen.push(nonce);
+            let sealed = bridge::seal(&self.request, &nonce, content.as_bytes()).unwrap();
+            let message = format!(
+                r#"{{"type":"box","sid":"{}","nonce":"{}","box":"{}"}}"#,
+                self.sid,
+                b64(&nonce),
+                b64(&sealed)
+            );
+            send(&mut self.stream, &message);
+            // Each frame within 10 s: a missing one fails, never hangs.
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (mut reply, mut notice) = (None, None);
+            for _ in 0..2 {
+                let Some(got) = receive(&mut self.stream) else {
+                    break;
+                };
+                let opened = self.open(&got);
+                if opened.get("req").is_some() {
+                    reply = Some(opened);
+                } else {
+                    notice = Some(json::to_string(&opened));
+                }
+            }
+            (reply.expect("no reply"), notice)
+        }
+
         /// Opens a boxed message from Larsal: a reply or a notice.
         fn open(&self, message: &Value) -> Value {
             let opened =
@@ -886,23 +940,60 @@ mod tests {
         assert!(names.contains(&"ld609-shared-demo"), "{status}");
     }
 
-    /// T63, INT-01.46 (lead ruling 6 (b)): a lock and an unlock in Larsal's
-    /// session reach, through the bridge socket's notify, the session proven
-    /// with a key the vault stores, as boxed `locked` and `unlocked` notices
-    /// sealed with its reply key under fresh nonces (none of its requests'):
-    /// a lock, the Lock command's lock of every vault and a close each send
-    /// `locked`, an unlock `unlocked`. A session proven with another key gets
-    /// none.
+    /// The vault `id` stores the browser key `key` (INT-02.1), saved.
+    fn store_key(s: &Session, id: u64, key: &Secret) {
+        s.with_edit(id, |vault, _, _, _| {
+            let (key, now) = (b64(&key.public()), crate::views::now());
+            let created = "2026-11-01T00:00:00Z";
+            assert!(larsal_core::settings::add_association(
+                vault, "demo", &key, created, now
+            ));
+            Ok(())
+        })
+        .unwrap();
+        s.save(id).unwrap();
+    }
+
+    fn unlock_demo(s: &Session, id: u64) {
+        let done = s.unlock(id, Some(DEMO_PASSWORD.into()), None).unwrap();
+        assert_eq!(done, UnlockResult::Unlocked);
+    }
+
+    /// The notices `client` gets, `want.len()` of them (each within 10 s),
+    /// sorted: two notices of one change may arrive in either order.
+    fn notices(client: &mut Client, want: usize) -> Vec<String> {
+        let mut got: Vec<String> = (0..want)
+            .map(|_| client.notice(Duration::from_secs(10)).unwrap_or_default())
+            .collect();
+        got.sort();
+        got
+    }
+
+    /// The quiet period of a no-frame case: a wrong frame, when there is
+    /// one, comes within milliseconds of its action.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    /// T63, INT-01.46 (lead ruling 6 (b); E7-S6's C1-01 and C2R3-02): a lock
+    /// and an unlock in Larsal's session reach, through the bridge socket's
+    /// notify, the session proven with a key the vault stores, as boxed
+    /// `locked` and `unlocked` notices sealed with its reply key under fresh
+    /// nonces (none of its requests'): a lock, the Lock command's lock of
+    /// every vault and a close each send `locked`, an unlock `unlocked`. A
+    /// second open vault B that stores the proven key but is not shown
+    /// sends nothing while S-BRW-14 is off; with it on, B's unlock and lock
+    /// reach the proven session. A session proven with another key, and one
+    /// that proved no key, get none.
     #[test]
     fn t63_int01_46_a_lock_and_an_unlock_reach_the_proven_session() {
         let dir = socket_folder("n");
         let dir = &dir.0;
         let settings = store(dir);
         stored(dir, &settings, r#"{"browser.enabled":true}"#);
-        let b = Browsers::in_folder(settings, dir.display().to_string());
+        let b = Browsers::in_folder(Arc::clone(&settings), dir.display().to_string());
         b.apply();
         let socket = dir.join(larsal_browser::BRIDGE_SOCKET);
         let (mut proven, mut other) = (Client::hello(&socket), Client::hello(&socket));
+        let mut unproven = Client::hello(&socket);
         let (id, stranger) = (Secret::generate().unwrap(), Secret::generate().unwrap());
         proven.prove(&id);
         other.prove(&stranger);
@@ -911,34 +1002,532 @@ mod tests {
         demo_vault(&path);
         let s = Session::new();
         let v = s.open(path.display().to_string()).unwrap();
-        let unlock = || {
-            let done = s.unlock(v, Some(DEMO_PASSWORD.into()), None).unwrap();
-            assert_eq!(done, UnlockResult::Unlocked);
-        };
-        unlock();
+        unlock_demo(&s, v);
+        store_key(&s, v, &id);
+        let wait = Duration::from_secs(10);
+        s.lock(v).unwrap();
+        assert_eq!(proven.notice(wait), notice("locked"), "lock");
+        unlock_demo(&s, v);
+        assert_eq!(proven.notice(wait), notice("unlocked"), "unlock");
+        s.lock_all();
+        assert_eq!(proven.notice(wait), notice("locked"), "lock every vault");
+        unlock_demo(&s, v);
+        assert_eq!(proven.notice(wait), notice("unlocked"), "unlock again");
+        // C2R3-02: B stores the proven key and is not shown; S-BRW-14 off.
+        let path_b = dir.join("notice-b.larsalvault");
+        demo_vault(&path_b);
+        let vb = s.open_beside(&path_b, false).unwrap();
+        unlock_demo(&s, vb);
+        store_key(&s, vb, &id);
+        s.lock(vb).unwrap();
+        assert_eq!(
+            proven.notice(QUIET),
+            None,
+            "B locked, not shown, S-BRW-14 off"
+        );
+        stored(
+            dir,
+            &settings,
+            r#"{"browser.enabled":true,"browser.search_all_vaults":true}"#,
+        );
+        unlock_demo(&s, vb);
+        assert_eq!(proven.notice(wait), notice("unlocked"), "B, S-BRW-14 on");
+        s.lock(vb).unwrap();
+        assert_eq!(proven.notice(wait), notice("locked"), "B, S-BRW-14 on");
+        // Closing the shown vault also changes the shown vault (F-886).
+        s.close(v).unwrap();
+        let close = notices(&mut proven, 2);
+        assert_eq!(
+            close,
+            [notice("locked"), notice("shown")].map(Option::unwrap)
+        );
+        assert_eq!(other.notice(QUIET), None, "a session of another key");
+        assert_eq!(unproven.notice(QUIET), None, "a session that proved no key");
+        b.stop();
+    }
+
+    /// INT-01.46 and MOD-13.8 (E7-S6's C1-02): an unlock that meets the
+    /// forced key change prompt sends no notice while the prompt waits, and
+    /// exactly one `unlocked` once it ends.
+    #[test]
+    fn c1_02_int01_46_an_unlock_through_the_forced_prompt_sends_one_unlocked() {
+        let dir = socket_folder("k");
+        let dir = &dir.0;
+        let settings = store(dir);
+        stored(dir, &settings, r#"{"browser.enabled":true}"#);
+        let b = Browsers::in_folder(settings, dir.display().to_string());
+        b.apply();
+        let mut proven = Client::hello(&dir.join(larsal_browser::BRIDGE_SOCKET));
+        let id = Secret::generate().unwrap();
+        proven.prove(&id);
+        let path = dir.join("forced-demo.larsalvault");
+        demo_vault(&path);
+        let s = Session::new();
+        let v = s.open(path.display().to_string()).unwrap();
+        unlock_demo(&s, v);
+        store_key(&s, v, &id);
         s.with_edit(v, |vault, _, _, _| {
-            let (key, now) = (b64(&id.public()), crate::views::now());
-            let created = "2026-11-01T00:00:00Z";
-            assert!(larsal_core::settings::add_association(
-                vault, "demo", &key, created, now
-            ));
+            vault.meta.master_key_change_force_once = true;
             Ok(())
         })
         .unwrap();
         s.save(v).unwrap();
         let wait = Duration::from_secs(10);
         s.lock(v).unwrap();
-        assert_eq!(proven.notice(wait), notice("locked"), "lock");
-        unlock();
-        assert_eq!(proven.notice(wait), notice("unlocked"), "unlock");
-        s.lock_all();
-        assert_eq!(proven.notice(wait), notice("locked"), "lock every vault");
-        unlock();
-        assert_eq!(proven.notice(wait), notice("unlocked"), "unlock again");
-        s.close(v).unwrap();
-        assert_eq!(proven.notice(wait), notice("locked"), "close");
-        let quiet = Duration::from_millis(500);
-        assert_eq!(other.notice(quiet), None, "a session of another key");
+        assert_eq!(proven.notice(wait), notice("locked"));
+        unlock_demo(&s, v);
+        assert!(s.vaults()[0].key_change.is_some(), "the forced prompt");
+        assert_eq!(
+            proven.notice(QUIET),
+            None,
+            "a notice while the prompt waits"
+        );
+        s.with_edit(v, |vault, _, _, _| {
+            vault.meta.master_key_change_force_once = false;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.end_key_change(v).unwrap());
+        assert_eq!(proven.notice(wait), notice("unlocked"), "after the prompt");
+        assert_eq!(proven.notice(QUIET), None, "a second unlocked");
         b.stop();
+    }
+
+    /// T55 INT-01.35 (lead ruling 8): `lock` over the bridge socket locks
+    /// the shown vault of Larsal's session as an automatic trigger, leaves
+    /// another unlocked vault open and answers `{}`; a `locked` notice
+    /// reaches the proven session.
+    #[test]
+    fn t55_int01_35_a_bridge_lock_locks_the_shown_vault_and_tells_locked() {
+        let dir = socket_folder("l");
+        let dir = &dir.0;
+        let settings = store(dir);
+        stored(dir, &settings, r#"{"browser.enabled":true}"#);
+        let s = Session::new();
+        let vaults = crate::bridge_vaults::handler(Arc::downgrade(&s));
+        let b = live(Arc::new(Browsers::with(
+            settings,
+            &dir.join("home"),
+            dir,
+            None,
+            vaults,
+        )));
+        b.apply();
+        let mut proven = Client::hello(&dir.join(larsal_browser::BRIDGE_SOCKET));
+        let id = Secret::generate().unwrap();
+        proven.prove(&id);
+        let (pv, pw) = (
+            dir.join("lock-v.larsalvault"),
+            dir.join("lock-w.larsalvault"),
+        );
+        demo_vault(&pv);
+        demo_vault(&pw);
+        let v = s.open(pv.display().to_string()).unwrap();
+        unlock_demo(&s, v);
+        store_key(&s, v, &id);
+        let w = s.open_beside(&pw, false).unwrap();
+        unlock_demo(&s, w);
+        let (reply, told) = proven.ask_with_notice(r#"{"type":"lock","req":3}"#);
+        assert_eq!(json::to_string(&reply), r#"{"req":3,"type":"lock"}"#);
+        assert_eq!(told, notice("locked"));
+        let locked: Vec<(u64, bool)> = s.vaults().iter().map(|i| (i.id, i.locked)).collect();
+        assert_eq!(locked, [(v, true), (w, false)]);
+        b.stop();
+    }
+
+    /// F-01 (INT-01.35, APP-02.16; Checker 1's probe_f1): the bridge's
+    /// `lock` with no window, after a `logins.save` not yet saved, with
+    /// `save.on_lock` and `save.after_every_change` as `on` says. The vault
+    /// file, the recovery folder's names, whether the vault is locked, and
+    /// the notice. `tag`: two characters, as every socket folder's (the
+    /// socket path has 104 bytes, in a guarded run's long temp folder too).
+    fn bridge_lock_after_a_save(tag: &str, on: bool) -> (bool, Vec<String>, bool, Option<String>) {
+        let dir = socket_folder(tag);
+        let dir = &dir.0;
+        let settings = store(dir);
+        stored(dir, &settings, r#"{"browser.enabled":true}"#);
+        let s = Session::new();
+        let vaults = crate::bridge_vaults::handler(Arc::downgrade(&s));
+        let b = live(Arc::new(Browsers::with(
+            settings,
+            &dir.join("home"),
+            dir,
+            None,
+            vaults,
+        )));
+        b.apply();
+        let mut proven = Client::hello(&dir.join(larsal_browser::BRIDGE_SOCKET));
+        let id = Secret::generate().unwrap();
+        proven.prove(&id);
+        let pv = dir.join(format!("{tag}-v.larsalvault"));
+        demo_vault(&pv);
+        let v = s.open(pv.display().to_string()).unwrap();
+        unlock_demo(&s, v);
+        store_key(&s, v, &id);
+        let folder = dir.join(format!("{tag}-settings"));
+        s.settings.use_folder(folder.display().to_string());
+        let flag = |key: &str| crate::larsal_settings::LarsalSetting {
+            key: key.into(),
+            value: crate::larsal_settings::LarsalSettingValue::Flag { on },
+        };
+        s.save_settings(vec![flag("save.on_lock"), flag("save.after_every_change")])
+            .unwrap();
+        let before = std::fs::read(&pv).unwrap();
+        proven.ask(
+            r#"{"type":"logins.save","req":4,"url":"https://f01.example.com/login","username":"f01-user","password":"f01-pass"}"#,
+        );
+        assert_eq!(
+            s.save_status(v).unwrap().changes,
+            1,
+            "a change not saved yet"
+        );
+        let (_, told) = proven.ask_with_notice(r#"{"type":"lock","req":5}"#);
+        let rewritten = std::fs::read(&pv).unwrap() != before;
+        let copies: Vec<String> = std::fs::read_dir(folder.join("recovery"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let locked = s.vaults().iter().any(|i| i.id == v && i.locked);
+        b.stop();
+        (rewritten, copies, locked, told)
+    }
+
+    /// F-01 (INT-01.35, APP-02.16): with a save setting on, the bridge's
+    /// lock saves the change first: the file is rewritten, no recovery copy
+    /// (so no false MSG-LOCK-RECOVERY), the vault locked, `locked` told.
+    #[test]
+    fn f_01_int01_35_a_bridge_lock_saves_first_and_keeps_no_recovery_copy() {
+        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fs", true);
+        assert!(rewritten, "the change was not saved");
+        assert!(
+            copies.is_empty(),
+            "a recovery copy after a save that worked: {copies:?}"
+        );
+        assert!(locked);
+        assert_eq!(told, notice("locked"));
+    }
+
+    /// F-01, C2-06 (APP-02.16): with both save settings off, the change
+    /// goes to a recovery copy, the file stays, and the vault locks.
+    #[test]
+    fn f_01_int01_35_a_bridge_lock_without_a_save_setting_keeps_a_recovery_copy() {
+        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fc", false);
+        assert!(!rewritten, "saved with both save settings off");
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(locked);
+        assert_eq!(told, notice("locked"));
+    }
+
+    // ---- C1-04 (F-880): a session that stops reading holds up nothing ----
+
+    /// A bridge socket with one session proven with `id` that stops
+    /// reading, and Larsal's notices to it queued until a write blocks:
+    /// the browsers, the socket's notifier, the stalled client.
+    fn stalled(dir: &Path, id: &Secret) -> (Arc<Browsers>, larsal_browser::Notifier, Client) {
+        let settings = store(dir);
+        stored(dir, &settings, r#"{"browser.enabled":true}"#);
+        let b = Browsers::in_folder(settings, dir.display().to_string());
+        b.apply();
+        let mut client = Client::hello(&dir.join(larsal_browser::BRIDGE_SOCKET));
+        client.prove(id);
+        let n = b.state().listeners.notifier().unwrap();
+        let key = b64(&id.public());
+        // Each notice is about 100 bytes; the socket takes some 16 KB.
+        for round in 0..40 {
+            // From a thread of the test's own, so a `tell` that waited for
+            // its write (C1-04 (b)'s mutant) never stops the test here.
+            let keys = vec![key.clone()];
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let notice = Notice {
+                        keys: keys.clone(),
+                        shown: true,
+                    };
+                    notice.tell("locked");
+                }
+            });
+            // Settled: no write ended for 200 ms.
+            let mut last = n.counts();
+            let mut still = 0;
+            while still < 10 {
+                std::thread::sleep(Duration::from_millis(20));
+                let now = n.counts();
+                still = if now.1 == last.1 { still + 1 } else { 0 };
+                last = now;
+            }
+            if last.0 >= 1 {
+                assert_eq!(last.2, 0, "a write met the time limit already");
+                return (b, n, client);
+            }
+            assert!(round < 39, "no write blocked: {last:?}");
+        }
+        unreachable!()
+    }
+
+    /// Waits (at most 10 s) until no notice write is in progress, for 200 ms.
+    fn idle(n: &larsal_browser::Notifier) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        let mut still = 0;
+        while still < 10 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+            still = if n.counts().0 == 0 { still + 1 } else { 0 };
+        }
+    }
+
+    /// What C1-04 (a) and (c) measured, for proof/ (no time is asserted).
+    fn measured(what: &str, took: Duration) {
+        eprintln!(
+            "C1-04 {what}: returned in {} ms (against 1 s; write limit {} s)",
+            took.as_millis(),
+            larsal_browser::WRITE_TIMEOUT.as_secs()
+        );
+    }
+
+    /// INT-01.46, C1-04 (a) (F-880): a notice is written outside the
+    /// browser settings' state lock: while a write to a session that stops
+    /// reading is blocked, the settings page answers, before the write's
+    /// time limit ends it.
+    #[test]
+    fn c1_04_a_int01_46_the_settings_page_answers_while_a_notice_write_waits() {
+        let dir = socket_folder("sa");
+        let id = Secret::generate().unwrap();
+        let (b, n, _client) = stalled(&dir.0, &id);
+        let started = Instant::now();
+        let _ = b.page();
+        let took = started.elapsed();
+        let after = n.counts();
+        measured("(a) page()", took);
+        assert!(after.0 >= 1, "the write ended before page() returned");
+        assert_eq!(after.2, 0, "page() waited for the write's time limit");
+        b.stop();
+    }
+
+    /// INT-01.46, C1-04 (b): a lock never waits for its notice: the lock of
+    /// a vault that stores the stalled session's key returns while the
+    /// earlier notice write is still blocked.
+    #[test]
+    fn c1_04_b_int01_46_a_lock_never_waits_for_a_notice() {
+        let dir = socket_folder("sb");
+        let id = Secret::generate().unwrap();
+        let path = dir.0.join("stall-demo.larsalvault");
+        demo_vault(&path);
+        let s = Session::new();
+        let v = s.open(path.display().to_string()).unwrap();
+        unlock_demo(&s, v);
+        store_key(&s, v, &id);
+        let (b, n, _client) = stalled(&dir.0, &id);
+        let started = Instant::now();
+        s.lock(v).unwrap();
+        let took = started.elapsed();
+        let after = n.counts();
+        measured("(b) lock", took);
+        assert!(after.0 >= 1, "the write ended before the lock returned");
+        assert_eq!(after.2, 0, "the lock waited for the notice's write");
+        b.stop();
+    }
+
+    /// INT-01.14, C1-04 (c): Quit's stop returns while a notice write is
+    /// blocked, and stops taking sessions at once: after it the socket
+    /// answers no hello.
+    #[test]
+    fn c1_04_c_int01_14_quit_returns_while_a_notice_write_waits() {
+        let dir = socket_folder("sc");
+        let id = Secret::generate().unwrap();
+        let (b, n, _client) = stalled(&dir.0, &id);
+        let started = Instant::now();
+        b.stop();
+        let took = started.elapsed();
+        let after = n.counts();
+        measured("(c) stop()", took);
+        assert_eq!(after.2, 0, "stop() waited for the write's time limit");
+        let socket = dir.0.join(larsal_browser::BRIDGE_SOCKET);
+        let answered = UnixStream::connect(&socket).is_ok_and(|mut s| {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let hello = r#"{"type":"hello","versions":[1],"key":"AA=="}"#;
+            let mut frame = u32::try_from(hello.len()).unwrap().to_le_bytes().to_vec();
+            frame.extend_from_slice(hello.as_bytes());
+            let _ = s.write_all(&frame);
+            s.read(&mut [0u8; 4]).is_ok_and(|got| got > 0)
+        });
+        assert!(!answered, "the socket answered after stop()");
+    }
+
+    /// INT-01.46, C1-04 (d): a notice write that meets the time limit
+    /// closes that connection: the client reads what was sent, then the
+    /// end; a later notice is written only to a live session.
+    #[test]
+    fn c1_04_d_int01_46_a_timed_out_notice_write_closes_its_connection() {
+        let dir = socket_folder("sd");
+        let id = Secret::generate().unwrap();
+        let (b, n, mut client) = stalled(&dir.0, &id);
+        // The write's time limit (5 s) passes.
+        let limit = Instant::now() + 3 * larsal_browser::WRITE_TIMEOUT;
+        while n.counts().2 == 0 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(n.counts().2 >= 1, "no write met the time limit");
+        // Drain: every frame sent, then the end of the stream. macOS refuses
+        // the read time limit (EINVAL) on a socket its peer has shut down
+        // already; then the reads end by themselves. On a live socket it is
+        // set, so a connection left open fails the test, never hangs it.
+        let _ = client.stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 4096];
+        let ended = loop {
+            match client.stream.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        assert!(
+            ended,
+            "the connection stayed open after the timed-out write"
+        );
+        assert_eq!(n.connections(), 0);
+        // Every queued notice of the stall is done before a new session.
+        idle(&n);
+        let mut live = Client::hello(&dir.0.join(larsal_browser::BRIDGE_SOCKET));
+        live.prove(&id);
+        let before = n.counts().1;
+        Notice {
+            keys: vec![b64(&id.public())],
+            shown: true,
+        }
+        .tell("unlocked");
+        assert_eq!(live.notice(Duration::from_secs(10)), notice("unlocked"));
+        idle(&n);
+        assert_eq!(
+            n.counts().1,
+            before + 1,
+            "a notice written to the closed one"
+        );
+        b.stop();
+    }
+
+    // ---- F-886: the `shown` notice ----
+
+    /// A bridge socket, a session `Session::new()` with three unlocked
+    /// demo vaults V (shown, stores key 0), W (stores key 1) and X (stores
+    /// none), and three sessions: proven with key 0, with key 1, and with
+    /// a key no vault stores. Nothing is told while it is made.
+    struct Shown {
+        dir: Short,
+        b: Arc<Browsers>,
+        s: Arc<Session>,
+        vaults: [u64; 3],
+        clients: [Client; 3],
+    }
+
+    fn shown_bench(tag: &str) -> Shown {
+        let dir = socket_folder(tag);
+        let settings = store(&dir.0);
+        stored(&dir.0, &settings, r#"{"browser.enabled":true}"#);
+        let b = Browsers::in_folder(settings, dir.0.display().to_string());
+        b.apply();
+        let socket = dir.0.join(larsal_browser::BRIDGE_SOCKET);
+        let keys = [(); 3].map(|()| Secret::generate().unwrap());
+        let clients = [0, 1, 2].map(|i| {
+            let mut c = Client::hello(&socket);
+            c.prove(&keys[i]);
+            c
+        });
+        let s = Session::new();
+        let vaults = [0usize, 1, 2].map(|i| {
+            let path = dir.0.join(format!("shown-{i}.larsalvault"));
+            demo_vault(&path);
+            let id = s.open_beside(&path, i == 0).unwrap();
+            unlock_demo(&s, id);
+            if i < 2 {
+                store_key(&s, id, &keys[i]);
+            }
+            id
+        });
+        Shown {
+            dir,
+            b,
+            s,
+            vaults,
+            clients,
+        }
+    }
+
+    impl Shown {
+        /// After the case: no client gets anything more.
+        fn quiet(mut self) {
+            for (i, c) in self.clients.iter_mut().enumerate() {
+                assert_eq!(c.notice(QUIET), None, "client {i}: one more notice");
+            }
+            self.b.stop();
+            drop(self.dir);
+        }
+    }
+
+    fn shown() -> Option<String> {
+        notice("shown")
+    }
+
+    /// INT-01.46 (F-886): a switch of the shown vault sends `shown` once to
+    /// each session whose proven key the vault shown before or the one
+    /// shown now stores, and to no other session.
+    #[test]
+    fn f886_int01_46_a_switch_tells_shown_to_the_sessions_of_either_vault() {
+        let mut t = shown_bench("sw");
+        let [v, w, x] = t.vaults;
+        let wait = Duration::from_secs(10);
+        t.s.switch_to(w).unwrap();
+        assert_eq!(t.clients[0].notice(wait), shown(), "V to W: V's session");
+        assert_eq!(t.clients[1].notice(wait), shown(), "V to W: W's session");
+        t.s.switch_to(x).unwrap();
+        assert_eq!(t.clients[1].notice(wait), shown(), "W to X: W's session");
+        assert_eq!(t.clients[0].notice(QUIET), None, "W to X: V's session");
+        t.s.switch_to(v).unwrap();
+        assert_eq!(t.clients[0].notice(wait), shown(), "X to V: V's session");
+        t.quiet();
+    }
+
+    /// INT-01.46 (F-886): showing the vault already shown, or opening a
+    /// vault beside it, changes nothing and sends nothing.
+    #[test]
+    fn f886_int01_46_no_change_of_the_shown_vault_tells_nothing() {
+        let t = shown_bench("sn");
+        let [v, _, _] = t.vaults;
+        t.s.switch_to(v).unwrap();
+        let path = t.dir.0.join("shown-beside.larsalvault");
+        demo_vault(&path);
+        t.s.open_beside(&path, false).unwrap();
+        t.quiet();
+    }
+
+    /// INT-01.46 (F-886): opening a vault in front changes the shown vault:
+    /// the session of the vault shown before gets `shown`, once.
+    #[test]
+    fn f886_int01_46_opening_in_front_tells_shown() {
+        let mut t = shown_bench("so");
+        let path = t.dir.0.join("shown-front.larsalvault");
+        demo_vault(&path);
+        t.s.open(path.display().to_string()).unwrap();
+        assert_eq!(t.clients[0].notice(Duration::from_secs(10)), shown());
+        t.quiet();
+    }
+
+    /// INT-01.46 (F-886): closing the shown vault shows the one before it:
+    /// the closed vault's session gets `locked` and `shown`, the newly
+    /// shown vault's session `shown`, each once.
+    #[test]
+    fn f886_int01_46_closing_the_shown_vault_tells_shown() {
+        let mut t = shown_bench("sx");
+        let [v, w, _] = t.vaults;
+        t.s.switch_to(w).unwrap();
+        assert_eq!(notices(&mut t.clients[0], 1), [shown().unwrap()]);
+        assert_eq!(notices(&mut t.clients[1], 1), [shown().unwrap()]);
+        t.s.close(w).unwrap();
+        assert_eq!(t.s.vaults().iter().find(|i| i.shown).map(|i| i.id), Some(v));
+        let closed = notices(&mut t.clients[1], 2);
+        assert_eq!(closed, [notice("locked").unwrap(), shown().unwrap()]);
+        assert_eq!(notices(&mut t.clients[0], 1), [shown().unwrap()]);
+        t.quiet();
     }
 }

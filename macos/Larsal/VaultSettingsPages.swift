@@ -110,7 +110,9 @@ struct SettingsBrowser: View {
                     : browsers.map { browser in
                         AnyView(
                             DetailRow(title: "") {
-                                Text(verbatim: Self.connected(browser))
+                                // F-636: Rust sends the stored text's first line, at most
+                                // 64 characters; one line here.
+                                Text(verbatim: Self.connected(browser)).lineLimit(1)
                             } control: {
                                 RedButton(title: "Disconnect") { model.sheet = .confirm(.disconnect(browser.name)) }
                                     .accessibilityLabel(Text(verbatim: "Disconnect " + browser.name))

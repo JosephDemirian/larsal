@@ -52,6 +52,13 @@ pub trait LarsalEvents: Send + Sync {
     /// what could not be saved, then the lock (APP-02.15).
     fn lock_all(&self);
 
+    /// INT-01.35, an automatic trigger for one vault (APP-02.14,
+    /// APP-02.16): the browser bridge's `lock` of the shown vault `vault`.
+    /// Return at once, then lock it as `lock_all` does every vault: the
+    /// step 8 save by the settings (at most 1 s, F-101), a recovery copy of
+    /// what was not saved, then the lock.
+    fn lock_vault(&self, vault: u64);
+
     /// LD-277 (4), APP-05.24: run `work` (an F06 passed-in unlock's read of
     /// the vault file at `path`) off the main thread, inside a coordinated
     /// read, once the file is on this Mac.
@@ -365,6 +372,8 @@ mod tests {
         fn lock_all(&self) {
             self.1.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn lock_vault(&self, _: u64) {}
 
         fn on_file(&self, _: String, work: Arc<session::FileWork>) {
             work.run();

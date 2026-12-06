@@ -16,7 +16,7 @@
 //!   when it is Larsal's (`name` is [`HOST`]).
 
 use crate::channel::{Bridge, Route};
-use crate::server::{Clock, Program, Server};
+use crate::server::{Clock, Notifier, Program, Server};
 use larsal_model::json::{self, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -502,6 +502,13 @@ impl Listeners {
         if let Some(port) = &self.port {
             port.notify(event, to);
         }
+    }
+
+    /// The bridge socket's [`Notifier`], while it listens: its owner takes
+    /// it under its own lock and writes after letting go (F-880).
+    #[must_use]
+    pub fn notifier(&self) -> Option<Notifier> {
+        self.port.as_ref().map(Server::notifier)
     }
 
     /// Makes the listeners follow S-BRW-01 (`enabled`) and the Safari

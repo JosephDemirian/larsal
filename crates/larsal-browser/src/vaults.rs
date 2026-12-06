@@ -13,11 +13,16 @@
 //!   resolution (LD-126 (1), (3), LD-326 (1)).
 //! - Nothing waits while holding a vault: a prompt waits in [`Prompts`]
 //!   and reads the vault again when its turn comes (INT-02.15).
+//! - E7-S4: `unlock`'s panel (INT-02.11), `lock` (INT-01.35), saving and
+//!   updating sign-ins and groups (INT-02.24 to INT-02.27). A password
+//!   comes from the request's secrets (LD-308 (6)) and goes into the entry
+//!   without a plain copy.
 
 use crate::channel::{Request, SharedHandler};
 use crate::matching::{Page, Site, order, url_host};
 use crate::prompts::{
-    Access, Answer, CONNECT_TIME, Connect, Outcome, PROMPT_TIME, Prompts, Question, Row,
+    Access, Answer, Ask, CONNECT_TIME, Connect, Outcome, PROMPT_TIME, Prompts, Question, Row,
+    Unlock, VaultPick,
 };
 use crate::psl::registrable_domain;
 use crate::site::{self, Lists, State};
@@ -25,10 +30,13 @@ use larsal_core::expiry::is_expired;
 use larsal_core::refs::{self, COPY_BUDGET, Context, EntryIndex};
 use larsal_core::time::Instant;
 use larsal_crypto::base64::{self, Form};
+use larsal_crypto::secret::SecretString;
 use larsal_model::json::{Map, Value};
 use larsal_model::{Entry, Field, Group, Icon, Time, Uuid, Vault};
 use std::cell::Cell;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 /// The error numbers of INT-01.40 this side sends.
 mod code {
@@ -38,7 +46,9 @@ mod code {
     pub const UNKNOWN: u8 = 12;
     pub const NOT_A_PAGE: u8 = 14;
     pub const NONE: u8 = 15;
+    pub const NOT_MADE: u8 = 17;
     pub const BAD_ID: u8 = 18;
+    pub const PLACEHOLDER: u8 = 34;
     pub const BUSY: u8 = 42;
     pub const TOO_LARGE: u8 = 43;
 }
@@ -65,6 +75,19 @@ const ONLY_HTTP: &str = "BrowserOnlyHttpAuth";
 const NOT_HTTP: &str = "BrowserNotHttpAuth";
 const OMIT_WWW: &str = "BrowserOmitWww";
 const RESTRICT: &str = "BrowserRestrictKey";
+/// INT-02.24: the most bytes of a saved user name or password.
+pub const MAX_SECRET: usize = 65_536;
+/// INT-02.24: the most characters of a saved title.
+pub const MAX_TITLE: usize = 1_024;
+/// INT-02.25: the most reference steps an update follows.
+pub const MAX_STEPS: usize = 10;
+/// INT-02.26: the default group of new sign-ins.
+const SIGN_INS: &str = "Browser Sign-ins";
+/// INT-02.18, APP-01.23: the mask a hidden value shows as.
+const MASK: &str = "\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}";
+/// How often a second `unlock` looks at its session while it waits for
+/// the first one's panel (INT-02.11).
+const TICK: Duration = Duration::from_millis(25);
 
 /// The S-BRW settings a request reads (APP-01); [`Options::default`] is
 /// the card's defaults.
@@ -73,6 +96,8 @@ const RESTRICT: &str = "BrowserRestrictKey";
 pub struct Options {
     /// S-BRW-09 "Show a notification" (on).
     pub notify: bool,
+    /// S-BRW-10 ask to unlock a locked vault (on).
+    pub ask_unlock: bool,
     /// S-BRW-11 match scheme (on).
     pub match_scheme: bool,
     /// S-BRW-12 best matches only (off).
@@ -83,23 +108,30 @@ pub struct Options {
     pub search_all: bool,
     /// S-BRW-15 never ask before giving access (off).
     pub never_ask: bool,
+    /// S-BRW-16 update without asking (off).
+    pub update_silently: bool,
     /// S-BRW-17 HTTP sign-in without asking (off).
     pub skip_http_ask: bool,
     /// S-BRW-18 extra fields (on).
     pub extra_fields: bool,
+    /// S-ENTRY-11 website icon downloads (off; MOD-06, SN-02).
+    pub icons: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             notify: true,
+            ask_unlock: true,
             match_scheme: true,
             best_only: false,
             allow_expired: false,
             search_all: false,
             never_ask: false,
+            update_silently: false,
             skip_http_ask: false,
             extra_fields: true,
+            icons: false,
         }
     }
 }
@@ -144,6 +176,11 @@ pub trait Vaults: Send + Sync {
     fn computer(&self) -> String;
     /// Posts notification `text` (INT-02.31).
     fn notify(&self, text: &str);
+    /// Locks vault `id` as an automatic trigger (INT-01.35, APP-02.14).
+    fn lock(&self, id: u64);
+    /// Downloads the website icon of entry `entry` of vault `id` (MOD-06);
+    /// called only while S-ENTRY-11 is on (INT-02.24).
+    fn fetch_icon(&self, id: u64, entry: Uuid);
 }
 
 /// A vault a request may use (INT-02.10): its id, its vault id and the
@@ -268,6 +305,22 @@ impl Target {
             f,
             http_auth: r.get("http_auth").and_then(Value::as_bool) == Some(true),
             line,
+        })
+    }
+
+    /// The page of a save or an update (INT-02.24, INT-02.25): `url` and
+    /// `form_url`; they carry no `top_url` (INT-01.30), so no line.
+    fn page(r: &Map, o: &Options) -> Result<Self, u8> {
+        let url = text(r, "url").ok_or(code::NOT_A_PAGE)?;
+        let page = Page::read(url, text(r, "form_url"), o.match_scheme)?;
+        let p = page.host().unwrap_or_default();
+        let f = page.form_host().filter(|f| *f != p);
+        Ok(Self {
+            page,
+            p,
+            f,
+            http_auth: false,
+            line: None,
         })
     }
 
@@ -480,12 +533,38 @@ fn read_ids(r: &Map) -> Result<Vec<(String, Uuid)>, u8> {
     Ok(out)
 }
 
+/// INT-02.11: the unlock panel a second `unlock` waits for.
+#[derive(Default)]
+struct Panel {
+    /// The vault whose panel is asked for, its round, and how many
+    /// `unlock` requests of live sessions wait for it besides the first.
+    open: Option<(u64, u64, Arc<AtomicUsize>)>,
+    /// The rounds so far.
+    rounds: u64,
+    /// The last rounds that ended, and whether their vault was unlocked
+    /// then; at most [`crate::MAX_WAITING`] per session can wait, so a
+    /// short list covers every one still waiting.
+    ended: std::collections::VecDeque<(u64, bool)>,
+}
+
+/// A joined `unlock` while it waits for the panel ([`VaultSide::panel`]):
+/// one of the round's count until it leaves.
+struct Joined<'a>(&'a AtomicUsize);
+
+impl Drop for Joined<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The vault side (see the module docs).
 pub struct VaultSide {
     vaults: Arc<dyn Vaults>,
     prompts: Arc<Prompts>,
     /// Browser, host and time of the last notifications (INT-02.31).
     notices: Mutex<Vec<(String, String, Time)>>,
+    panel: Mutex<Panel>,
+    panel_done: Condvar,
 }
 
 impl std::fmt::Debug for VaultSide {
@@ -502,6 +581,8 @@ impl VaultSide {
             vaults,
             prompts,
             notices: Mutex::default(),
+            panel: Mutex::default(),
+            panel_done: Condvar::new(),
         }
     }
 
@@ -629,7 +710,7 @@ impl VaultSide {
             q
         };
         let outcome = self.prompts.ask(
-            CONNECT_TIME,
+            Some(CONNECT_TIME),
             &|| r.session.ended(),
             &|| !self.unlocked(shown.id),
             &mut make,
@@ -717,15 +798,31 @@ impl VaultSide {
         Ok(reply)
     }
 
-    /// INT-02.11, the part without the unlock panel: the vault id at once
-    /// when the shown vault is unlocked; error 1 otherwise.
-    fn unlock(&self, r: &Request<'_>) -> Result<Map, u8> {
+    /// INT-02.11: `unlock`. No association needed. The shown vault
+    /// unlocked: the answer at once. Locked: error 1 at once with S-BRW-10
+    /// off; else the unlock panel for it, no time limit, and the answer
+    /// when the panel closes. The reply holds the vault id only when the
+    /// vault stores the session's proven key. A second `unlock` while the
+    /// panel is asked for waits for the same panel and gets the same
+    /// answer. A lock of everything ends every `unlock` still waiting:
+    /// error 6, no panel (APP-06.27).
+    fn unlock(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        let locks = self.prompts.locks();
         let shown = self
             .vaults
             .list()
             .into_iter()
-            .find(|v| v.shown && v.unlocked)
+            .find(|v| v.shown)
             .ok_or(code::LOCKED)?;
+        if !shown.unlocked {
+            if !o.ask_unlock {
+                return Err(code::LOCKED);
+            }
+            let _wait = r.session.wait().ok_or(code::BUSY)?;
+            if !self.panel(r, shown.id, locks) {
+                return Err(code::DENIED);
+            }
+        }
         let mut reply = Map::new();
         if let Some(key) = r.identity {
             self.vaults.with(shown.id, &mut |v, _| {
@@ -736,6 +833,88 @@ impl VaultSide {
             });
         }
         Ok(reply)
+    }
+
+    /// Shows the unlock panel of vault `id`, or waits for the one already
+    /// asked for: whether `id` was unlocked when it closed. `locks`: the
+    /// line's count of locks of everything when the request came; after
+    /// another one the panel is no longer made. The panel closes for a
+    /// session end only when no other waiting `unlock`'s session lives
+    /// (INT-02.11, INT-01.45).
+    fn panel(&self, r: &Request<'_>, id: u64, locks: u64) -> bool {
+        let mut p = self.panel.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, round, joined)) = p.open.clone().filter(|(v, ..)| *v == id) {
+            joined.fetch_add(1, Ordering::SeqCst);
+            let _left = Joined(&joined);
+            loop {
+                if let Some((_, ok)) = p.ended.iter().find(|(done, _)| *done == round) {
+                    return *ok;
+                }
+                if r.session.ended() {
+                    return false;
+                }
+                p = self
+                    .panel_done
+                    .wait_timeout(p, TICK)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        p.rounds = p.rounds.wrapping_add(1);
+        let round = p.rounds;
+        let joined = Arc::new(AtomicUsize::new(0));
+        p.open = Some((id, round, Arc::clone(&joined)));
+        drop(p);
+        let purpose = format!("{} asks to use this vault.", r.browser);
+        let mut make = || {
+            (!self.unlocked(id) && self.prompts.locks() == locks).then(|| {
+                Question::Unlock(Unlock {
+                    vault: id,
+                    purpose: purpose.clone(),
+                })
+            })
+        };
+        // No time limit (INT-01.45); the panel closes when the vault
+        // unlocks by any way.
+        let outcome = self.prompts.ask(
+            None,
+            &|| r.session.ended() && joined.load(Ordering::SeqCst) == 0,
+            &|| self.unlocked(id),
+            &mut make,
+        );
+        let ok = match outcome {
+            Outcome::Answered(Answer::Yes) | Outcome::NotNeeded | Outcome::Ended => {
+                self.unlocked(id)
+            }
+            _ => false,
+        };
+        let mut p = self.panel.lock().unwrap_or_else(PoisonError::into_inner);
+        if p.open.as_ref().is_some_and(|(_, n, _)| *n == round) {
+            p.open = None;
+        }
+        if p.ended.len() >= 64 {
+            p.ended.pop_front();
+        }
+        p.ended.push_back((round, ok));
+        drop(p);
+        self.panel_done.notify_all();
+        ok
+    }
+
+    /// INT-01.35: `lock` locks the shown vault, as an automatic trigger;
+    /// other vaults stay as they are. Already locked: success
+    /// (APP-02.15 step 1).
+    fn lock(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        self.usable(r, o)?;
+        if let Some(shown) = self
+            .vaults
+            .list()
+            .into_iter()
+            .find(|v| v.shown && v.unlocked)
+        {
+            self.vaults.lock(shown.id);
+        }
+        Ok(Map::new())
     }
 
     /// INT-02.13 to INT-02.20: `logins.find`.
@@ -957,7 +1136,7 @@ impl VaultSide {
         };
         let vaults: Vec<u64> = uses.iter().map(|u| u.id).collect();
         let outcome = self.prompts.ask(
-            PROMPT_TIME,
+            Some(PROMPT_TIME),
             &|| r.session.ended(),
             &|| vaults.iter().any(|id| !self.unlocked(*id)),
             &mut make,
@@ -1203,6 +1382,359 @@ impl VaultSide {
         Ok(entries(found.into_iter()))
     }
 
+    /// A vault's name for a dialog: its own name, else its file name.
+    fn display_name(&self, id: u64) -> String {
+        let file = self
+            .vaults
+            .list()
+            .into_iter()
+            .find(|v| v.id == id)
+            .map(|v| v.name)
+            .unwrap_or_default();
+        let mut name = file.clone();
+        self.vaults.with(id, &mut |v, _| {
+            if !v.meta.name.is_empty() {
+                name.clone_from(&v.meta.name);
+            }
+            Changed::Nothing
+        });
+        name
+    }
+
+    /// The usable vault a request names by `vault` (INT-02.26), else the
+    /// shown one when usable, else the first usable one.
+    fn chosen<'u>(&self, uses: &'u [Use], r: &Map) -> Result<&'u Use, u8> {
+        let shown = self
+            .vaults
+            .list()
+            .into_iter()
+            .find(|v| v.shown)
+            .map(|v| v.id);
+        text(r, "vault")
+            .and_then(|vid| uses.iter().find(|u| u.vid == vid))
+            .or_else(|| uses.iter().find(|u| Some(u.id) == shown))
+            .or_else(|| uses.first())
+            .ok_or(code::NOT_PROVEN)
+    }
+
+    /// INT-02.27: the vault picker over `uses`; the index of the vault
+    /// chosen. Cancel: error 1; the time, a lock or a closed session: 6.
+    fn pick(&self, r: &Request<'_>, uses: &[Use]) -> Result<usize, u8> {
+        let _wait = r.session.wait().ok_or(code::BUSY)?;
+        let shown = self
+            .vaults
+            .list()
+            .into_iter()
+            .find(|v| v.shown)
+            .map(|v| v.id);
+        let mut make = || {
+            let rows: Vec<(u64, String)> = uses
+                .iter()
+                .filter(|u| self.unlocked(u.id))
+                .map(|u| (u.id, self.display_name(u.id)))
+                .collect();
+            let first = rows
+                .iter()
+                .find(|row| Some(row.0) == shown)
+                .or_else(|| rows.first())
+                .map(|row| row.0)?;
+            Some(Question::Pick(VaultPick {
+                vault: first,
+                title: "Save the sign-in in which vault?".into(),
+                vaults: rows,
+            }))
+        };
+        let ids: Vec<u64> = uses.iter().map(|u| u.id).collect();
+        let outcome = self.prompts.ask(
+            Some(PROMPT_TIME),
+            &|| r.session.ended(),
+            &|| ids.iter().any(|id| !self.unlocked(*id)),
+            &mut make,
+        );
+        match outcome {
+            Outcome::Answered(Answer::Vault(id)) => uses
+                .iter()
+                .position(|u| u.id == id && self.unlocked(id))
+                .ok_or(code::DENIED),
+            Outcome::Answered(Answer::Deny { .. }) => Err(code::LOCKED),
+            Outcome::Busy => Err(code::BUSY),
+            _ => Err(code::DENIED),
+        }
+    }
+
+    /// INT-02.24: `logins.save`. No Larsal dialog but the vault picker.
+    fn save(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        let uses = self.usable(r, o)?;
+        let t = Target::page(r.content, o)?;
+        let user = text(r.content, "username").unwrap_or_default();
+        let pass = secret(r, "password");
+        let title = text(r.content, "title");
+        sizes(user, pass, title)?;
+        let now = self.vaults.now();
+        let mut refused = false;
+        for u in &uses {
+            self.vaults.with(u.id, &mut |v, _| {
+                refused |= refuses(v, now, user, pass);
+                Changed::Nothing
+            });
+        }
+        if refused {
+            return Err(code::PLACEHOLDER);
+        }
+        let at = if o.search_all && uses.len() > 1 {
+            self.pick(r, &uses)?
+        } else {
+            0
+        };
+        let u = uses.get(at).ok_or(code::LOCKED)?;
+        let asked_group = text(r.content, "group").and_then(site::read_entry_id);
+        let url = t.page.saved_url();
+        let title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(t.p.as_str());
+        let mut made: Result<Uuid, u8> = Err(code::LOCKED);
+        self.vaults.with(u.id, &mut |v, _| {
+            if refuses(v, now, user, pass) {
+                made = Err(code::PLACEHOLDER);
+                return Changed::Nothing;
+            }
+            let (group, new_group) =
+                match asked_group.filter(|g| larsal_core::recycle::can_create_in(v, *g)) {
+                    Some(g) => (g, false),
+                    None => match default_group(v, now) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            made = Err(e);
+                            return Changed::Nothing;
+                        }
+                    },
+                };
+            made = add_sign_in(
+                v,
+                group,
+                now,
+                [("Title", title), ("UserName", user), ("URL", url.as_str())],
+                pass,
+            );
+            if made.is_ok() || new_group {
+                Changed::Data
+            } else {
+                Changed::Nothing
+            }
+        });
+        let id = made?;
+        if o.icons && r.content.get("icon").and_then(Value::as_bool) == Some(true) {
+            self.vaults.fetch_icon(u.id, id);
+        }
+        let mut entry = Map::new();
+        entry.insert("vault".into(), u.vid.as_str().into());
+        entry.insert("id".into(), site::entry_id(id).into());
+        let mut reply = Map::new();
+        reply.insert("entry".into(), Value::Object(entry));
+        Ok(reply)
+    }
+
+    /// INT-02.25: the entry `logins.update` changes, read on the vault as it
+    /// is now: the entry kept for this page, then the entry its password
+    /// reference leads to. Error 18 for either.
+    fn holder(
+        &self,
+        uses: &[Use],
+        ids: &[(String, Uuid)],
+        t: &Target,
+        o: &Options,
+        meter: &Cell<usize>,
+    ) -> Result<(usize, Uuid), u8> {
+        let kept = self.picks(uses, ids, t, o, true, meter);
+        let pick = kept.first().ok_or(code::BAD_ID)?;
+        let u = uses.get(pick.at).ok_or(code::BAD_ID)?;
+        let mut holder = Err(code::BAD_ID);
+        self.vaults.with(u.id, &mut |v, _| {
+            holder = follow(v, pick.id);
+            Changed::Nothing
+        });
+        holder.map(|h| (pick.at, h))
+    }
+
+    /// INT-02.25: `logins.update`.
+    fn update(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        let uses = self.usable(r, o)?;
+        let vault = text(r.content, "vault").ok_or(code::BAD_ID)?;
+        let id = text(r.content, "id")
+            .and_then(site::read_entry_id)
+            .ok_or(code::BAD_ID)?;
+        let ids = [(vault.to_owned(), id)];
+        let t = Target::page(r.content, o)?;
+        let user = text(r.content, "username").unwrap_or_default();
+        let pass = secret(r, "password");
+        sizes(user, pass, None)?;
+        let meter = Cell::new(COPY_BUDGET);
+        let (at, holder) = self.holder(&uses, &ids, &t, o, &meter)?;
+        let u = uses.get(at).ok_or(code::BAD_ID)?;
+        let now = self.vaults.now();
+        let mut found: Result<(bool, Option<String>), u8> = Err(code::BAD_ID);
+        self.vaults.with(u.id, &mut |v, dir| {
+            found = if refuses(v, now, user, pass) {
+                Err(code::PLACEHOLDER)
+            } else {
+                let index = EntryIndex::new(v);
+                let ctx = display(v, dir, now, &meter, &index);
+                let title = live(v, id).and_then(|e| shown(e, "Title", &ctx));
+                live(v, holder)
+                    .ok_or(code::BAD_ID)
+                    .map(|e| (differs(e, user, pass), title))
+            };
+            Changed::Nothing
+        });
+        let (differs, title) = found?;
+        if !differs {
+            let mut reply = Map::new();
+            reply.insert("updated".into(), false.into());
+            return Ok(reply);
+        }
+        if !o.update_silently {
+            let _wait = r.session.wait().ok_or(code::BUSY)?;
+            let shown_title = title.as_deref().unwrap_or(MASK);
+            let words = format!(
+                "Update the sign-in \u{201C}{shown_title}\u{201D} for {} with what {} sent?",
+                t.p, r.browser
+            );
+            let mut make = || {
+                Some(Question::Update(Ask {
+                    vault: u.id,
+                    text: words.clone(),
+                    hidden: title.is_none(),
+                }))
+            };
+            let outcome = self.prompts.ask(
+                Some(PROMPT_TIME),
+                &|| r.session.ended(),
+                &|| !self.unlocked(u.id),
+                &mut make,
+            );
+            match outcome {
+                Outcome::Answered(Answer::Yes) => {}
+                Outcome::Busy => return Err(code::BUSY),
+                _ => return Err(code::DENIED),
+            }
+        }
+        // The vault as it is now: the entry is still kept, and the reference
+        // still leads where it did.
+        let (at, holder) = self.holder(&uses, &ids, &t, o, &meter)?;
+        let u = uses.get(at).ok_or(code::BAD_ID)?;
+        let mut done: Result<bool, u8> = Err(code::BAD_ID);
+        self.vaults.with(u.id, &mut |v, _| {
+            let protect = v.meta.memory_protection.for_field("Password");
+            done = larsal_core::edit::edit_entry(v, holder, now, |e| {
+                e.set_field(
+                    "Password".into(),
+                    Field {
+                        value: SecretString::from(pass),
+                        protected: protect || e.field("Password").is_some_and(|f| f.protected),
+                    },
+                );
+                if !larsal_core::edit::holds_reference(e.value("UserName")) {
+                    let protected = e.field("UserName").is_some_and(|f| f.protected);
+                    e.set_field(
+                        "UserName".into(),
+                        Field {
+                            value: SecretString::from(user),
+                            protected,
+                        },
+                    );
+                }
+            })
+            .map_err(|_| code::BAD_ID);
+            if done.is_ok() {
+                Changed::Data
+            } else {
+                Changed::Nothing
+            }
+        });
+        done?;
+        let mut reply = Map::new();
+        reply.insert("updated".into(), true.into());
+        Ok(reply)
+    }
+
+    /// INT-02.26: `groups.list`, the tree without the recycle bin.
+    fn groups(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        let uses = self.usable(r, o)?;
+        let u = self.chosen(&uses, r.content)?;
+        let mut tree = Value::Null;
+        self.vaults.with(u.id, &mut |v, _| {
+            tree = group_tree(&v.root, larsal_core::recycle::bin_id(v));
+            Changed::Nothing
+        });
+        let mut reply = Map::new();
+        reply.insert("groups".into(), Value::Array(vec![tree]));
+        Ok(reply)
+    }
+
+    /// INT-02.26: `groups.create` with `path` (INT-04.24's path rules).
+    fn create(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
+        let uses = self.usable(r, o)?;
+        let u = self.chosen(&uses, r.content)?;
+        let path = text(r.content, "path").ok_or(code::BAD_ID)?;
+        let names = path_names(path).ok_or(code::BAD_ID)?;
+        let found = |me: &Self| {
+            let mut out = None;
+            me.vaults.with(u.id, &mut |v, _| {
+                out = find_path(v, &names).ok().map(|g| group_reply(v, g));
+                Changed::Nothing
+            });
+            out
+        };
+        if let Some(reply) = found(self) {
+            return Ok(reply);
+        }
+        // INT-01.40 row 17: a level past LD-106's limit cannot be made; no
+        // question for it.
+        if names.len() > larsal_core::edit::MAX_GROUP_LEVEL {
+            return Err(code::NOT_MADE);
+        }
+        let _wait = r.session.wait().ok_or(code::BUSY)?;
+        let words = format!(
+            "{} wants to make the group \u{201C}{path}\u{201D} in \u{201C}{}\u{201D}.",
+            r.browser,
+            self.display_name(u.id)
+        );
+        let mut make = || {
+            found(self).is_none().then(|| {
+                Question::Group(Ask {
+                    vault: u.id,
+                    text: words.clone(),
+                    hidden: false,
+                })
+            })
+        };
+        let outcome = self.prompts.ask(
+            Some(PROMPT_TIME),
+            &|| r.session.ended(),
+            &|| !self.unlocked(u.id),
+            &mut make,
+        );
+        match outcome {
+            Outcome::Answered(Answer::Yes) => {}
+            Outcome::NotNeeded => return found(self).ok_or(code::DENIED),
+            Outcome::Busy => return Err(code::BUSY),
+            _ => return Err(code::DENIED),
+        }
+        let now = self.vaults.now();
+        let mut made: Result<Map, u8> = Err(code::NOT_MADE);
+        self.vaults.with(u.id, &mut |v, _| {
+            let (made_any, result) = make_path(v, &names, now);
+            made = result.map(|g| group_reply(v, g));
+            if made_any {
+                Changed::Data
+            } else {
+                Changed::Nothing
+            }
+        });
+        made
+    }
+
     /// INT-02.9: `logins.recent`.
     fn recent(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
         let uses = self.usable(r, o)?;
@@ -1228,6 +1760,244 @@ impl VaultSide {
         found.truncate(MAX_RECENT);
         Ok(entries(found.into_iter().map(|f| f.1)))
     }
+}
+
+/// A secret field of the request (LD-308 (6)), empty when absent; borrowed,
+/// never copied out of its wiping type.
+fn secret<'a>(r: &'a Request<'_>, key: &str) -> &'a str {
+    r.secrets.get(key).map_or("", SecretString::expose)
+}
+
+/// INT-02.24's limits: error 43.
+fn sizes(user: &str, pass: &str, title: Option<&str>) -> Result<(), u8> {
+    if user.len() > MAX_SECRET
+        || pass.len() > MAX_SECRET
+        || title.is_some_and(|t| t.chars().count() > MAX_TITLE)
+    {
+        Err(code::TOO_LARGE)
+    } else {
+        Ok(())
+    }
+}
+
+/// MOD-08.28's test (D-08-5) in vault `v` for the user name and the
+/// password: error 34 when either is refused.
+fn refuses(v: &Vault, now: Time, user: &str, pass: &str) -> bool {
+    refs::browser_refuses(v, user, now) || refs::browser_refuses(v, pass, now)
+}
+
+/// INT-02.25: neither the user name nor the password differs. A user name
+/// that is a reference stays, so it never differs.
+fn differs(e: &Entry, user: &str, pass: &str) -> bool {
+    let name = e.value("UserName");
+    e.value("Password") != pass || (!larsal_core::edit::holds_reference(name) && name != user)
+}
+
+/// INT-02.25: from entry `start`, the entry its password reference leads
+/// to, at most [`MAX_STEPS`] steps. A reference Larsal cannot follow (a
+/// missing target, one in the recycle bin, a loop, any form but
+/// `{REF:P@I:‹id›}` as the whole value): error 18.
+fn follow(v: &Vault, start: Uuid) -> Result<Uuid, u8> {
+    let mut at = start;
+    for step in 0..=MAX_STEPS {
+        if larsal_core::recycle::entry_in_bin(v, at) {
+            return Err(code::BAD_ID);
+        }
+        let e = live(v, at).ok_or(code::BAD_ID)?;
+        let password = e.value("Password");
+        if !larsal_core::edit::holds_reference(password) {
+            return Ok(at);
+        }
+        if step == MAX_STEPS {
+            break;
+        }
+        at = password_reference(password).ok_or(code::BAD_ID)?;
+    }
+    Err(code::BAD_ID)
+}
+
+/// `{REF:P@I:‹32 hex digits›}` as the whole value (MOD-08.13: any letter
+/// case), and the id it names.
+fn password_reference(value: &str) -> Option<Uuid> {
+    let head = value.get(..9)?;
+    if !head.eq_ignore_ascii_case("{REF:P@I:") {
+        return None;
+    }
+    let hex = value.get(9..)?.strip_suffix('}')?;
+    site::read_entry_id(&hex.to_ascii_lowercase())
+}
+
+/// INT-02.26: the first group named "Browser Sign-ins" in tree order outside
+/// the recycle bin, else a new one under the root with icon 1, made without
+/// a question; and whether it was made.
+fn default_group(v: &mut Vault, now: Time) -> Result<(Uuid, bool), u8> {
+    let bin = larsal_core::recycle::bin_id(v);
+    let mut stack = vec![&v.root];
+    while let Some(g) = stack.pop() {
+        if Some(g.uuid) == bin {
+            continue;
+        }
+        if g.name == SIGN_INS {
+            return Ok((g.uuid, false));
+        }
+        stack.extend(g.groups.iter().rev());
+    }
+    let mut g = larsal_core::edit::new_group(v).map_err(|_| code::DENIED)?;
+    g.name = SIGN_INS.into();
+    g.icon = Icon::Standard(1);
+    let root = v.root.uuid;
+    larsal_core::edit::add_group(v, root, g, now)
+        .map(|id| (id, true))
+        .map_err(|_| code::DENIED)
+}
+
+/// INT-02.24: the new entry in `group`: the given fields, the password,
+/// icon 1, everything else as a new entry (MOD-01). The password goes from
+/// its secret straight into the entry's wiping field.
+fn add_sign_in(
+    v: &mut Vault,
+    group: Uuid,
+    now: Time,
+    fields: [(&str, &str); 3],
+    pass: &str,
+) -> Result<Uuid, u8> {
+    let mut e = larsal_core::edit::new_entry(v, group, false).map_err(|_| code::DENIED)?;
+    let protect = v.meta.memory_protection.clone();
+    for (name, value) in fields {
+        e.set_field(
+            name.into(),
+            Field {
+                value: SecretString::from(value),
+                protected: protect.for_field(name),
+            },
+        );
+    }
+    e.set_field(
+        "Password".into(),
+        Field {
+            value: SecretString::from(pass),
+            protected: protect.for_field("Password"),
+        },
+    );
+    e.icon = Icon::Standard(1);
+    larsal_core::edit::add_entry(v, group, e, now).map_err(|e| match e {
+        larsal_core::Error::FieldTooLarge => code::TOO_LARGE,
+        _ => code::DENIED,
+    })
+}
+
+/// INT-02.26: a group and its children in stored order, without the
+/// recycle bin. ponytail: recursive; a vault's groups nest as deep as its
+/// reader allows (MOD-02's depth limit).
+fn group_tree(g: &Group, bin: Option<Uuid>) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), site::entry_id(g.uuid).into());
+    m.insert("name".into(), g.name.as_str().into());
+    let children = g
+        .groups
+        .iter()
+        .filter(|c| Some(c.uuid) != bin)
+        .map(|c| group_tree(c, bin))
+        .collect();
+    m.insert("children".into(), Value::Array(children));
+    Value::Object(m)
+}
+
+/// INT-04.24's path rules: relative to the root, `/` between levels, a
+/// leading or trailing `/` optional, names exact. An empty level names
+/// nothing (`None`).
+fn path_names(path: &str) -> Option<Vec<&str>> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    let names: Vec<&str> = path.split('/').collect();
+    names.iter().all(|n| !n.is_empty()).then_some(names)
+}
+
+/// The group `names` leads to from the root, the first match at each level
+/// in stored order, outside the recycle bin; else the deepest group found
+/// and how many levels it covers.
+fn find_path(v: &Vault, names: &[&str]) -> Result<Uuid, (Uuid, usize)> {
+    let bin = larsal_core::recycle::bin_id(v);
+    let mut g = &v.root;
+    for (i, name) in names.iter().enumerate() {
+        match g
+            .groups
+            .iter()
+            .find(|c| c.name == *name && Some(c.uuid) != bin)
+        {
+            Some(c) => g = c,
+            None => return Err((g.uuid, i)),
+        }
+    }
+    Ok(g.uuid)
+}
+
+/// INT-02.26's Create: every missing level of `names`, each with a new
+/// random id and `BrowserHideEntry` = `false`; whether any was made, and
+/// the last level. A level that cannot be made: the levels made here go
+/// again, the vault is as it was, error 17 (INT-01.40).
+fn make_path(v: &mut Vault, names: &[&str], now: Time) -> (bool, Result<Uuid, u8>) {
+    let (mut parent, have) = match find_path(v, names) {
+        Ok(g) => return (false, Ok(g)),
+        Err(found) => found,
+    };
+    let (top, mut first) = (parent, None);
+    for name in names.iter().skip(have) {
+        let Ok(mut g) = larsal_core::edit::new_group(v) else {
+            return unmake(v, top, first);
+        };
+        g.name = (*name).to_owned();
+        g.custom_data.items.push(larsal_model::CustomDataItem {
+            key: HIDE.into(),
+            value: SecretString::from("false"),
+            last_modified: Some(now),
+            unknown: Vec::new(),
+        });
+        match larsal_core::edit::add_group(v, parent, g, now) {
+            Ok(id) => {
+                parent = id;
+                first.get_or_insert(id);
+            }
+            Err(_) => return unmake(v, top, first),
+        }
+    }
+    (first.is_some(), Ok(parent))
+}
+
+/// [`make_path`]'s failure: group `first`, the first level it made under
+/// `top`, goes with every level below it.
+fn unmake(v: &mut Vault, top: Uuid, first: Option<Uuid>) -> (bool, Result<Uuid, u8>) {
+    let mut stack = vec![&mut v.root];
+    while let Some(g) = stack.pop() {
+        if g.uuid == top {
+            g.groups.retain(|c| Some(c.uuid) != first);
+            break;
+        }
+        stack.extend(g.groups.iter_mut());
+    }
+    (false, Err(code::NOT_MADE))
+}
+
+/// `{"group":{"id","name"}}` for group `id` of `v`.
+fn group_reply(v: &Vault, id: Uuid) -> Map {
+    let mut stack = vec![&v.root];
+    let mut name = String::new();
+    while let Some(g) = stack.pop() {
+        if g.uuid == id {
+            name.clone_from(&g.name);
+            break;
+        }
+        stack.extend(g.groups.iter());
+    }
+    let mut group = Map::new();
+    group.insert("id".into(), site::entry_id(id).into());
+    group.insert("name".into(), name.into());
+    let mut reply = Map::new();
+    reply.insert("group".into(), Value::Object(group));
+    reply
 }
 
 /// The host of an entry URL, with or without its scheme.
@@ -1284,19 +2054,55 @@ impl SharedHandler for VaultSide {
             "status" => Ok(self.status(r)),
             "connect" => self.connect(r),
             "check" => self.check(r),
-            "unlock" => self.unlock(r),
+            "unlock" => self.unlock(r, &o),
+            "lock" => self.lock(r, &o),
             "disconnect" => self.disconnect(r, &o),
             "logins.find" => self.find(r, &o),
             "logins.get" => self.get(r, &o),
             "code.get" => self.code(r, &o),
             "logins.search" => self.search(r, &o),
             "logins.recent" => self.recent(r, &o),
-            // Later stories (E7-S4, E7-S5, INT-01.34 to INT-01.36): the
-            // association check first, then "unknown".
+            "logins.save" => self.save(r, &o),
+            "logins.update" => self.update(r, &o),
+            "groups.list" => self.groups(r, &o),
+            "groups.create" => self.create(r, &o),
+            // Later stories (E7-S5, INT-01.34 to INT-01.36): the association
+            // check first, then "unknown".
             _ => {
                 self.usable(r, &o)?;
                 Err(code::UNKNOWN)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn groups(g: &Group) -> usize {
+        g.groups.iter().map(|c| groups(c).saturating_add(1)).sum()
+    }
+
+    /// F-03 (INT-01.40 row 17): a level Create cannot make (past LD-106's
+    /// limit) takes back every level this Create made, and answers 17; the
+    /// vault is as it was.
+    #[test]
+    fn f_03_int01_40_make_path_takes_back_its_levels_and_answers_17() {
+        let now = Time::from_unix(1_793_178_720).unwrap();
+        let mut v = Vault::new(Group::new(Uuid([0x80; 16]), "V".into(), now), now);
+        let web = Group::new(Uuid([0x81; 16]), "Web".into(), now);
+        let root = v.root.uuid;
+        larsal_core::edit::add_group(&mut v, root, web, now).unwrap();
+        let mut names = vec!["Web"];
+        names.extend(std::iter::repeat_n("L", larsal_core::edit::MAX_GROUP_LEVEL));
+        assert_eq!(make_path(&mut v, &names, now), (false, Err(17)));
+        assert_eq!(groups(&v.root), 1, "every level made here is gone");
+        assert_eq!(v.root.groups[0].groups.len(), 0);
+        // One level less fits: made, the last one returned.
+        names.pop();
+        let (made, last) = make_path(&mut v, &names, now);
+        assert!(made && last.is_ok());
+        assert_eq!(groups(&v.root), larsal_core::edit::MAX_GROUP_LEVEL);
     }
 }

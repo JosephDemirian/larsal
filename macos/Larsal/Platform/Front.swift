@@ -35,6 +35,12 @@ nonisolated final class WindowEvents: LarsalEvents {
         Task { @MainActor [window] in window.lockAll() }
     }
 
+    /// INT-01.35, the browser bridge's `lock` of the shown vault (F-01): an
+    /// automatic trigger for that vault only (APP-02.16), as `lockAll`.
+    func lockVault(vault: UInt64) {
+        Task { @MainActor [window] in window.lockAutomatically(vault) }
+    }
+
     /// LD-277 (4): an F06 passed-in unlock reads its file in a coordinated
     /// read off the main thread, once the file is on this Mac.
     func onFile(path: String, work: FileWork) {

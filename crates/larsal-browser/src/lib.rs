@@ -60,10 +60,14 @@ pub use matching::{
     extra_url_order, note, order,
 };
 pub use prompts::{
-    Access, Answer, CONNECT_TIME, Connect, MAX_QUEUE, Outcome, PROMPT_TIME, Prompts, Question, Row,
+    Access, Answer, Ask, CONNECT_TIME, Connect, MAX_QUEUE, Outcome, PROMPT_TIME, Prompts, Question,
+    Row, Unlock, VaultPick,
 };
 pub use psl::{list_version, registrable_domain};
-pub use server::{Clock, MAX_CONNECTIONS, MAX_FRAME, MAX_SOCKET_PATH, Program, Server, read_frame};
+pub use server::{
+    Clock, MAX_CONNECTIONS, MAX_FRAME, MAX_SOCKET_PATH, Notifier, Program, Server, WRITE_TIMEOUT,
+    read_frame,
+};
 pub use setup::{
     ADDON_ID, BRIDGE_SOCKET, Browser, GROUP, HOST, Listeners, MI01_04, Manifests, RELAYS,
     SAFARI_SOCKET, STORE_IDS, Signature, Signed, Trouble, requirement,
@@ -73,5 +77,6 @@ pub use site::{
     read_entry_id, record_use, valid_name, vault_id,
 };
 pub use vaults::{
-    Changed, MAX_FOUND, MAX_IDS, MAX_RECENT, MAX_SEARCH, OpenVault, Options, VaultSide, Vaults,
+    Changed, MAX_FOUND, MAX_IDS, MAX_RECENT, MAX_SEARCH, MAX_SECRET, MAX_STEPS, MAX_TITLE,
+    OpenVault, Options, VaultSide, Vaults,
 };

@@ -18,6 +18,10 @@
 //!
 //! Not for secrets: strings are plain `String`s, freed unwiped. Imports,
 //! which hold passwords, have their own reader (larsal-core `import/json.rs`).
+//! The one exception is [`from_slice_secret`] (LD-308 (6)): the string
+//! values of the top-level members it names never become a plain `String`;
+//! each is read straight into a [`SecretString`] built at its raw length,
+//! so it never grows and leaves no unwiped copy.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,6 +30,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use larsal_crypto::secret::SecretString;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -38,6 +43,10 @@ pub const MAX_DEPTH: usize = 127;
 
 /// An object's members, sorted by key.
 pub type Map = BTreeMap<String, Value>;
+
+/// The secret members [`from_slice_secret`] took out of the top-level
+/// object, by key.
+pub type Secrets = BTreeMap<String, SecretString>;
 
 /// One JSON value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -296,6 +305,22 @@ pub fn from_slice_unique(bytes: &[u8]) -> Result<Value, Error> {
     read(bytes, true)
 }
 
+/// As [`from_slice_unique`], but the string value of each top-level member
+/// named in `secret` is read straight into a [`SecretString`] and returned
+/// apart, never in the [`Value`] (LD-308 (6)): its buffer is made at the
+/// field's raw length (escapes only shrink), so it never grows, and it is
+/// wiped on drop, also when reading fails after it. A named member whose
+/// value is not a string stays in the [`Value`]. A key repeated across the
+/// two is refused.
+///
+/// # Errors
+/// As [`from_slice`].
+pub fn from_slice_secret(bytes: &[u8], secret: &[&str]) -> Result<(Value, Secrets), Error> {
+    let mut found = Secrets::new();
+    let value = read_with(bytes, true, secret, &mut found)?;
+    Ok((value, found))
+}
+
 /// The compact form: no whitespace, members in key order.
 #[must_use]
 pub fn to_string(value: &Value) -> String {
@@ -386,6 +411,15 @@ fn quote(s: &str, out: &mut String) {
 }
 
 fn read(bytes: &[u8], unique: bool) -> Result<Value, Error> {
+    read_with(bytes, unique, &[], &mut Secrets::new())
+}
+
+fn read_with(
+    bytes: &[u8],
+    unique: bool,
+    secret: &[&str],
+    found: &mut Secrets,
+) -> Result<Value, Error> {
     if bytes.len() > MAX_INPUT {
         return Err(Error { at: MAX_INPUT });
     }
@@ -394,6 +428,8 @@ fn read(bytes: &[u8], unique: bool) -> Result<Value, Error> {
         at: 0,
         depth: 0,
         unique,
+        secret,
+        found,
     };
     let value = r.value()?;
     r.space();
@@ -408,6 +444,9 @@ struct Reader<'a> {
     at: usize,
     depth: usize,
     unique: bool,
+    /// The top-level members read as secrets ([`from_slice_secret`]).
+    secret: &'a [&'a str],
+    found: &'a mut Secrets,
 }
 
 impl Reader<'_> {
@@ -512,9 +551,20 @@ impl Reader<'_> {
             let key = self.string()?;
             self.space();
             self.expect(b':')?;
-            let value = self.value()?;
-            if map.insert(key, value).is_some() && self.unique {
-                return Err(Error { at });
+            self.space();
+            if self.depth == 1 && self.peek() == Some(b'"') && self.secret.contains(&key.as_str()) {
+                let value = self.secret_string()?;
+                let repeated = map.contains_key(&key);
+                if self.found.insert(key, value).is_some() || repeated {
+                    return Err(Error { at });
+                }
+            } else {
+                let value = self.value()?;
+                // Only a top-level key can repeat a secret one.
+                let repeated = self.depth == 1 && self.found.contains_key(&key);
+                if (map.insert(key, value).is_some() || repeated) && self.unique {
+                    return Err(Error { at });
+                }
             }
             self.space();
             match self.peek() {
@@ -599,6 +649,58 @@ impl Reader<'_> {
         }
     }
 
+    /// [`Reader::string`] for a secret (LD-308 (6)): the buffer is made
+    /// once at the raw length to the closing quote and only filled within
+    /// it; on any error it is wiped as it drops.
+    fn secret_string(&mut self) -> Result<SecretString, Error> {
+        let start = self.at;
+        let mut raw = 0usize;
+        let mut escaped = false;
+        for &b in self.b.get(start.saturating_add(1)..).unwrap_or_default() {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => break,
+                _ => {}
+            }
+            raw = raw.saturating_add(1);
+        }
+        let mut out = String::with_capacity(raw);
+        let filled = self.fill_secret(&mut out);
+        let secret = SecretString::new(out);
+        filled.map(|()| secret)
+    }
+
+    fn fill_secret(&mut self, out: &mut String) -> Result<(), Error> {
+        let start = self.at;
+        self.bump();
+        loop {
+            let run_start = self.at;
+            while matches!(self.peek(), Some(b) if b != b'"' && b != b'\\' && b >= 0x20) {
+                self.bump();
+            }
+            let run = self
+                .b
+                .get(run_start..self.at)
+                .and_then(|r| std::str::from_utf8(r).ok())
+                .ok_or(Error { at: start })?;
+            push_within(out, run, start)?;
+            match self.peek() {
+                Some(b'"') => {
+                    self.bump();
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.bump();
+                    let c = self.escape()?;
+                    let mut buf = [0u8; 4];
+                    push_within(out, c.encode_utf8(&mut buf), start)?;
+                }
+                _ => return Err(self.err()),
+            }
+        }
+    }
+
     /// The character of the escape after a backslash.
     fn escape(&mut self) -> Result<char, Error> {
         let at = self.at;
@@ -647,6 +749,20 @@ impl Reader<'_> {
         self.at = self.at.saturating_add(4);
         Ok(n)
     }
+}
+
+/// Appends `text` only when it fits `out`'s capacity, so a secret's buffer
+/// never moves (it cannot: escapes only shrink the raw text).
+fn push_within(out: &mut String, text: &str, at: usize) -> Result<(), Error> {
+    let fits = out
+        .len()
+        .checked_add(text.len())
+        .is_some_and(|n| n <= out.capacity());
+    if !fits {
+        return Err(Error { at });
+    }
+    out.push_str(text);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -808,5 +924,47 @@ mod tests {
             a.push(Value::Null);
         }
         assert_eq!(w["l"].as_array().map(Vec::len), Some(3));
+    }
+
+    /// LD-308 (6): the named top-level members come apart as secrets, at
+    /// their raw length, decoded; nothing else changes; `{:?}` hides them.
+    #[test]
+    fn ld308_6_secret_members_are_read_into_secret_strings() {
+        let text = r#"{"type":"logins.save","password":"pé\"x\\y","username":"u","n":{"password":"inner"}}"#;
+        let (v, secrets) = from_slice_secret(text.as_bytes(), &["password"]).unwrap();
+        let p = &secrets["password"];
+        assert_eq!(p.expose(), "p\u{e9}\"x\\y");
+        assert_eq!(format!("{p:?}"), "[hidden]");
+        assert_eq!(v.get("password"), None);
+        assert_eq!(v["username"].as_str(), Some("u"));
+        assert_eq!(v["n"]["password"].as_str(), Some("inner"));
+        // A plain string, no escape: raw length, so the buffer never grew.
+        let (_, s) =
+            from_slice_secret(r#"{"password":"demo-pé"}"#.as_bytes(), &["password"]).unwrap();
+        assert_eq!(s["password"].expose(), "demo-p\u{e9}");
+        // Not a string: stays in the value.
+        let (v, s) = from_slice_secret(br#"{"password":7}"#, &["password"]).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(v["password"].as_i64(), Some(7));
+        // Repeated, either way round, and broken secrets are refused.
+        for bad in [
+            r#"{"password":"a","password":"b"}"#,
+            r#"{"password":1,"password":"b"}"#,
+            r#"{"password":"b","password":1}"#,
+            r#"{"password":"a"#,
+            "{\"password\":\"a\u{1}\"}",
+            r#"{"password":"\uD800"}"#,
+            r#"{"password":"\q"}"#,
+        ] {
+            assert!(
+                from_slice_secret(bad.as_bytes(), &["password"]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(from_slice_secret(b"{\"password\":\"\xff\"}", &["password"]).is_err());
+        // Without names it is from_slice_unique.
+        let (v, s) = from_slice_secret(text.as_bytes(), &[]).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(v, from_slice_unique(text.as_bytes()).unwrap());
     }
 }

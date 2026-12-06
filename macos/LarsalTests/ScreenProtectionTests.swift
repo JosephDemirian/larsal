@@ -17,9 +17,9 @@ struct ScreenProtectionTests {
         /// The main window SwiftUI makes: `WindowChromeView` adopts it as
         /// its content moves in.
         case chrome
-        /// A window subclass Larsal sets up in `file`: adopted before it is
-        /// ordered in.
-        case adoptedBeforeShown(file: String)
+        /// A window subclass Larsal sets up in each of `files`: adopted
+        /// before it is ordered in.
+        case adoptedBeforeShown(files: [String])
         /// Made by AppKit or SwiftUI for Larsal: each run loop pass, and the
         /// sheet and popover notices.
         case swept(@MainActor () -> NSWindow)
@@ -65,10 +65,10 @@ struct ScreenProtectionTests {
             marker: #"ScreenProtection\.shared\.alert\(\)"#,
             files: ["main.swift", "AutoType.swift", "AutoTypeTyping.swift", "OpenURL.swift"], way: .made),
         Kind(
-            name: "Window subclasses (the Auto-Type picker and unlock panels)",
+            name: "Window subclasses (the Auto-Type picker and unlock panels, the bridge's unlock panel)",
             marker: #"contentRect:|\bclass\s+\w+\s*:\s*NS(Window|Panel)\b"#,
-            files: ["ScreenProtection.swift", "AutoTypePicker.swift"],
-            way: .adoptedBeforeShown(file: "AutoTypePicker.swift")),
+            files: ["ScreenProtection.swift", "AutoTypePicker.swift", "BrowserUnlock.swift"],
+            way: .adoptedBeforeShown(files: ["AutoTypePicker.swift", "BrowserUnlock.swift"])),
         Kind(name: "Popovers", marker: #"\.popover\("#, files: nil, way: .swept(panel)),
         Kind(
             name: "SwiftUI alerts (a sheet)", marker: #"(?<!shared)\.alert\("#, files: nil,
@@ -140,12 +140,14 @@ struct ScreenProtectionTests {
                     // WindowChromeView adopts for the shared protection.
                     guard !allowed else { continue }
                     #expect(try Self.firstFrame(Self.raw(), chrome: true) == NSWindow.SharingType.none, "\(kind.name)")
-                case .adoptedBeforeShown(let file):
-                    let code = try #require(try Self.sources().first { $0.file == file }?.code)
-                    let shows = Self.shows(code)
-                    #expect(!shows.isEmpty, "\(file) shows")
-                    for show in shows where !show.adopted {
-                        Issue.record("\(kind.name): \(file) shows \(show.window) before adopting it")
+                case .adoptedBeforeShown(let files):
+                    for file in files {
+                        let code = try #require(try Self.sources().first { $0.file == file }?.code)
+                        let shows = Self.shows(code)
+                        #expect(!shows.isEmpty, "\(file) shows")
+                        for show in shows where !show.adopted {
+                            Issue.record("\(kind.name): \(file) shows \(show.window) before adopting it")
+                        }
                     }
                 case .swept(let make):
                     let window = make()

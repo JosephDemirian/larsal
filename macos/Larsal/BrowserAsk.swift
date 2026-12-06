@@ -2,10 +2,12 @@ import AppKit
 import LarsalCore
 import SwiftUI
 
-/// The bridge's dialogs (INT-02.15): the Connect dialog (INT-02.4) and the
-/// site access prompt (INT-02.18). Rust holds the line and every word;
-/// titles and user names are plain text (AT-E01), never a protected value:
-/// one Rust hides comes empty with its mark and shows the mask.
+/// The bridge's dialogs (INT-02.15): the Connect dialog (INT-02.4), the
+/// site access prompt (INT-02.18), the unlock panel (INT-02.11), the update
+/// question (MI02-07), the group question (MI02-08) and the vault picker
+/// (MI02-09). Rust holds the line and every word; titles and user names are
+/// plain text (AT-E01), never a protected value or a password: one Rust
+/// hides comes empty with its mark, or as the mask, and reads "hidden".
 extension MainWindowModel {
     /// Reads the questions of Larsal's SSH agent and of the bridge.
     func refreshAsks() {
@@ -14,11 +16,16 @@ extension MainWindowModel {
     }
 
     /// Reads the bridge's dialog: a new one shows, an ended one (answered,
-    /// timed out, its vault locked, its session gone) closes.
+    /// timed out, its vault locked, its session gone) closes. The unlock
+    /// panel shows alone, as Auto-Type's does (APP-06.27); the others over
+    /// the window.
     func refreshBrowser() {
         let question = session.browserQuestion()
-        if question?.id != browserAsk?.id {
-            browserAsk = question
+        let unlock = question?.kind == "unlock"
+        BrowserUnlocks.show(unlock ? question : nil, window: self)
+        let ask = unlock ? nil : question
+        if ask?.id != browserAsk?.id {
+            browserAsk = ask
         }
     }
 
@@ -33,6 +40,22 @@ extension MainWindowModel {
     func answerBrowserAccess(allow: Bool, checked: [Bool], remember: Bool) {
         guard let ask = browserAsk else { return }
         session.answerBrowserAccess(id: ask.id, allow: allow, checked: checked, remember: remember)
+        browserAsk = nil
+    }
+
+    /// MI02-07's Update or MI02-08's Create (`yes`); Not Now, Cancel or
+    /// Escape otherwise (INT-02.25, INT-02.26).
+    func answerBrowserQuestion(_ yes: Bool) {
+        guard let ask = browserAsk else { return }
+        session.answerBrowserQuestion(id: ask.id, yes: yes)
+        browserAsk = nil
+    }
+
+    /// The vault picker's Save Here with `vault`; `nil` is Cancel or Escape
+    /// (INT-02.27).
+    func answerBrowserPick(_ vault: UInt64?) {
+        guard let ask = browserAsk else { return }
+        session.answerBrowserPick(id: ask.id, vault: vault)
         browserAsk = nil
     }
 }
@@ -186,6 +209,61 @@ struct BrowserAccessRow: View {
     }
 }
 
+/// Frames `e7-s4-update-question` and `e7-s4-group-question` (proposed):
+/// MI02-07 with Not Now and the primary Update, or MI02-08 with Cancel and
+/// the primary Create; Rust's one sentence, never a password. A title Rust
+/// hides (INT-02.18) comes as the mask and reads "hidden".
+struct BrowserQuestionDialog: View {
+    let window: MainWindowModel
+    let ask: BrowserQuestion
+
+    var body: some View {
+        let update = ask.kind == "update"
+        // DialogCard reads its `user` in the title "hidden" while user names
+        // are masked: here the mask Rust put in place of the title.
+        DialogCard(
+            tint: "teal", glyph: update ? "arrows-clockwise" : "folder-simple", title: ask.text,
+            user: ask.hidden ? Masked.text : nil
+        ) {
+            EmptyView()
+        } foot: {
+            SheetButton(title: update ? "Not Now" : "Cancel", cancel: true) { window.answerBrowserQuestion(false) }
+            SheetButton(title: update ? "Update" : "Create", kind: .primary) { window.answerBrowserQuestion(true) }
+        }
+        .environment(\.maskUserNames, ask.hidden)
+    }
+}
+
+/// Frame `e7-s4-vault-picker` (proposed): MI02-09 over one choice per usable
+/// vault, the shown vault chosen at first (INT-02.27; Rust's `vault`), Cancel
+/// and the primary Save Here.
+struct BrowserPickDialog: View {
+    let window: MainWindowModel
+    let ask: BrowserQuestion
+    @State private var chosen: UInt64
+
+    init(window: MainWindowModel, ask: BrowserQuestion) {
+        self.window = window
+        self.ask = ask
+        _chosen = State(initialValue: ask.vault)
+    }
+
+    var body: some View {
+        DialogCard(tint: "teal", glyph: "keyhole", title: ask.title) {
+            DialogBody {
+                VStack(spacing: 8) {
+                    ForEach(ask.vaults, id: \.id) { row in
+                        Choice(isOn: chosen == row.id, title: row.name) { chosen = row.id }
+                    }
+                }
+            }
+        } foot: {
+            SheetButton(title: "Cancel", cancel: true) { window.answerBrowserPick(nil) }
+            SheetButton(title: "Save Here", kind: .primary) { window.answerBrowserPick(chosen) }
+        }
+    }
+}
+
 /// The bridge's dialog over the whole window, as SSH key use shows.
 struct BrowserAskSheet: View {
     let window: MainWindowModel
@@ -195,20 +273,22 @@ struct BrowserAskSheet: View {
         ZStack(alignment: .top) {
             Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
             Group {
-                if ask.kind == "connect" {
-                    BrowserConnectDialog(window: window, ask: ask)
-                } else {
-                    BrowserAccessDialog(window: window, ask: ask)
+                switch ask.kind {
+                case "connect": BrowserConnectDialog(window: window, ask: ask)
+                case "access": BrowserAccessDialog(window: window, ask: ask)
+                case "pick": BrowserPickDialog(window: window, ask: ask)
+                default: BrowserQuestionDialog(window: window, ask: ask)
                 }
             }
             .id(ask.id)
             .padding(.top, 52)
         }
         .onExitCommand {
-            if ask.kind == "connect" {
-                window.answerBrowserConnect(nil)
-            } else {
-                window.answerBrowserAccess(allow: false, checked: [], remember: false)
+            switch ask.kind {
+            case "connect": window.answerBrowserConnect(nil)
+            case "access": window.answerBrowserAccess(allow: false, checked: [], remember: false)
+            case "pick": window.answerBrowserPick(nil)
+            default: window.answerBrowserQuestion(false)
             }
         }
     }

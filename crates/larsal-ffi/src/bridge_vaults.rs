@@ -6,12 +6,20 @@
 //! [`Session::answer_browser_access`], as for SSH key use (INT-06.34).
 //! The words come from Rust; titles and user names are plain text
 //! (AT-E01), never a password.
+//!
+//! E7-S4 adds four kinds to the same line: the unlock panel (`unlock`,
+//! INT-02.11, S-BRW-10; no time limit, closed as a cancel by a lock of
+//! everything, APP-06.27), the update question (`update`, MI02-07), the
+//! create-group question (`group`, MI02-08) and the vault picker (`pick`,
+//! MI02-09), answered with [`Session::answer_browser_unlock`],
+//! [`Session::answer_browser_question`] and [`Session::answer_browser_pick`].
 
 use crate::session::{self, Session};
+use crate::start::LarsalEvents;
 use larsal_browser::{
     Answer, Changed, OpenVault, Options, Prompts, Question, SharedHandler, VaultSide, Vaults,
 };
-use larsal_model::{Time, Vault};
+use larsal_model::{Time, Uuid, Vault};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
@@ -27,7 +35,12 @@ pub(crate) fn line() -> &'static Arc<Prompts> {
             Arc::new(Instant::now),
             Box::new(|| {
                 session::changed();
-                if line().current().is_some() {
+                // The unlock panel shows alone, as Auto-Type's does
+                // (APP-06.27); the other dialogs over the window.
+                if line()
+                    .current()
+                    .is_some_and(|(_, q)| !matches!(q, Question::Unlock(_)))
+                {
                     session::front();
                 }
             }),
@@ -117,13 +130,16 @@ impl Vaults for SessionVaults {
         let flag = |key: &str| s.settings.flag(key.to_owned());
         Options {
             notify: flag("browser.notify"),
+            ask_unlock: flag("browser.unlock_on_request"),
             match_scheme: flag("browser.match_scheme"),
             best_only: flag("browser.best_match_only"),
             allow_expired: flag("browser.allow_expired"),
             search_all: flag("browser.search_all_vaults"),
             never_ask: flag("browser.never_ask_access"),
+            update_silently: flag("browser.never_ask_update"),
             skip_http_ask: flag("browser.skip_http_auth_ask"),
             extra_fields: flag("browser.extra_fields"),
+            icons: flag("icons.download"),
         }
     }
 
@@ -140,6 +156,52 @@ impl Vaults for SessionVaults {
         // ponytail: MI02-13 is made and rate-limited in larsal-browser; posting
         // it needs macOS's notification permission prompt, a visible step
         // (W-08). Post it here once that step is approved.
+    }
+
+    /// INT-01.35 as an automatic trigger for the shown vault (APP-02.14,
+    /// APP-02.16): it never asks ([`lock_vault`]).
+    fn lock(&self, id: u64) {
+        let Some(s) = self.0.upgrade() else {
+            return;
+        };
+        lock_vault(&s, id, session::events());
+    }
+
+    /// MOD-06.11's download for one new entry, on a thread of its own: the
+    /// reply does not wait for the network.
+    fn fetch_icon(&self, id: u64, entry: Uuid) {
+        let session = self.0.clone();
+        let entry = larsal_browser::entry_id(entry);
+        std::thread::spawn(move || {
+            if let Some(s) = session.upgrade() {
+                let _ = s.fetch_site_icons(id, vec![entry]);
+            }
+        });
+    }
+}
+
+/// INT-01.35's lock of vault `id`, an automatic trigger (APP-02.16, F-01).
+/// With the window's `events`, the window locks it as APP-09.12's lock
+/// does (LD-217 (4)): its step 8 save in a coordinated write, waited for at
+/// most 1 s (F-101), a recovery copy of what was not saved, the lock; this
+/// returns at once. Without (tests, no window), step 8 here: a change is
+/// saved when `save.on_lock` or `save.after_every_change` is on; what that
+/// does not save (both off, a failed save, a file changed on disk) goes to
+/// a recovery copy; then the lock.
+fn lock_vault(s: &Session, id: u64, events: Option<&dyn LarsalEvents>) {
+    if let Some(events) = events {
+        events.lock_vault(id);
+        return;
+    }
+    if s.save_status(id).is_ok_and(|st| st.changes > 0) {
+        let flag = |key: &str| s.settings.flag(key.to_owned());
+        let saves = flag("save.on_lock") || flag("save.after_every_change");
+        if !(saves && s.save(id).is_ok_and(|st| st.changes == 0)) {
+            let _ = s.write_recovery_copy(id);
+        }
+    }
+    if s.lock(id).is_ok() {
+        session::changed();
     }
 }
 
@@ -164,9 +226,21 @@ pub struct BrowserQuestionRow {
     pub custom_icon: Option<String>,
 }
 
+/// One vault of the vault picker (INT-02.27).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BrowserVaultRow {
+    /// The session's vault id, for the answer.
+    pub id: u64,
+    /// The vault's name.
+    pub name: String,
+}
+
 /// The bridge dialog on screen: the Connect dialog (`connect`, frame
-/// `dialogs-connect-a-browser`) or the site access prompt (`access`,
-/// frame `dialogs-browser-asks-for-an-entry`).
+/// `dialogs-connect-a-browser`), the site access prompt (`access`,
+/// frame `dialogs-browser-asks-for-an-entry`), the unlock panel
+/// (`unlock`, W-17's panel with MI02-04), the update question (`update`,
+/// MI02-07), the create-group question (`group`, MI02-08) or the vault
+/// picker (`pick`, MI02-09).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BrowserQuestion {
     /// For the answer.
@@ -189,6 +263,11 @@ pub struct BrowserQuestion {
     pub remember: Option<String>,
     /// Access: MI02-05 or MI02-06 above the rows (INT-02.19).
     pub line: Option<String>,
+    /// Update: the text shows the mask in place of a hidden title
+    /// (INT-02.18); VoiceOver reads it "hidden".
+    pub hidden: bool,
+    /// Pick: one row per usable vault; `vault` is the one selected first.
+    pub vaults: Vec<BrowserVaultRow>,
 }
 
 fn question(id: u64, q: Question) -> BrowserQuestion {
@@ -204,6 +283,8 @@ fn question(id: u64, q: Question) -> BrowserQuestion {
             rows: Vec::new(),
             remember: None,
             line: None,
+            hidden: false,
+            vaults: Vec::new(),
         },
         Question::Access(a) => BrowserQuestion {
             id,
@@ -228,8 +309,52 @@ fn question(id: u64, q: Question) -> BrowserQuestion {
                 .collect(),
             remember: a.remember,
             line: a.line,
+            hidden: false,
+            vaults: Vec::new(),
+        },
+        Question::Unlock(u) => plain(id, u.vault, "unlock", String::new(), u.purpose, false),
+        Question::Update(a) => plain(id, a.vault, "update", String::new(), a.text, a.hidden),
+        Question::Group(a) => plain(id, a.vault, "group", String::new(), a.text, false),
+        Question::Pick(p) => BrowserQuestion {
+            vaults: p
+                .vaults
+                .into_iter()
+                .map(|(id, name)| BrowserVaultRow { id, name })
+                .collect(),
+            ..plain(id, p.vault, "pick", p.title, String::new(), false)
         },
     }
+}
+
+/// A question of `kind` with a title and a text only.
+fn plain(
+    id: u64,
+    vault: u64,
+    kind: &str,
+    title: String,
+    text: String,
+    hidden: bool,
+) -> BrowserQuestion {
+    BrowserQuestion {
+        id,
+        vault,
+        kind: kind.into(),
+        title,
+        text,
+        name: String::new(),
+        words: String::new(),
+        rows: Vec::new(),
+        remember: None,
+        line: None,
+        hidden,
+        vaults: Vec::new(),
+    }
+}
+
+/// APP-06.27: a lock of every vault closes the bridge's unlock panel as a
+/// cancel; every `unlock` waiting on it gets error 6 (INT-02.11).
+pub(crate) fn locked_everything() {
+    line().cancel_unlock();
 }
 
 #[uniffi::export]
@@ -255,6 +380,36 @@ impl Session {
         } else {
             Answer::Deny { remember }
         };
+        line().answer(id, answer);
+    }
+
+    /// The unlock panel's end (INT-02.11): `unlocked` when it unlocked its
+    /// vault, false for Cancel or Escape. Rust checks the vault again: only
+    /// an unlocked vault answers the browser.
+    pub fn answer_browser_unlock(&self, id: u64, unlocked: bool) {
+        let answer = if unlocked {
+            Answer::Yes
+        } else {
+            Answer::Deny { remember: false }
+        };
+        line().answer(id, answer);
+    }
+
+    /// MI02-07's "Update" or MI02-08's "Create" (`yes`); "Not Now",
+    /// "Cancel" or Escape otherwise (INT-02.25, INT-02.26).
+    pub fn answer_browser_question(&self, id: u64, yes: bool) {
+        let answer = if yes {
+            Answer::Yes
+        } else {
+            Answer::Deny { remember: false }
+        };
+        line().answer(id, answer);
+    }
+
+    /// The vault picker's "Save Here" with `vault`, or `None` for Cancel
+    /// (INT-02.27).
+    pub fn answer_browser_pick(&self, id: u64, vault: Option<u64>) {
+        let answer = vault.map_or(Answer::Deny { remember: false }, Answer::Vault);
         line().answer(id, answer);
     }
 
@@ -292,7 +447,7 @@ mod tests {
     use super::*;
     use crate::session::UnlockResult;
     use crate::test_dir::TempDir;
-    use larsal_browser::{Live, Request};
+    use larsal_browser::{Ask, Live, Outcome, Request, VaultPick};
     use larsal_model::json::{self, Map, Value};
     use std::path::Path;
 
@@ -327,12 +482,15 @@ mod tests {
 
     fn send(h: &dyn SharedHandler, live: &Live, kind: &str, fields: &str) -> Result<Map, u8> {
         let text = format!(r#"{{"type":"{kind}","req":1{fields}}}"#);
-        let Ok(Value::Object(content)) = json::from_str(&text) else {
+        let Ok((Value::Object(content), secrets)) =
+            json::from_slice_secret(text.as_bytes(), &["password"])
+        else {
             panic!("{text}")
         };
         h.handle(&Request {
             kind,
             content: &content,
+            secrets: &secrets,
             browser: "Firefox",
             identity: Some(&K),
             session: live,
@@ -351,7 +509,7 @@ mod tests {
         let folder = TempDir::new("bridge-options");
         std::fs::write(
             folder.join("settings.json"),
-            r#"{"browser.notify":false,"browser.match_scheme":false,"browser.best_match_only":true,"browser.allow_expired":true,"browser.search_all_vaults":true,"browser.never_ask_access":true,"browser.skip_http_auth_ask":true,"browser.extra_fields":false}"#,
+            r#"{"browser.notify":false,"browser.unlock_on_request":false,"browser.match_scheme":false,"browser.best_match_only":true,"browser.allow_expired":true,"browser.search_all_vaults":true,"browser.never_ask_access":true,"browser.never_ask_update":true,"browser.skip_http_auth_ask":true,"browser.extra_fields":false,"icons.download":true}"#,
         )
         .unwrap();
         s.settings.use_folder(folder.to_string_lossy().into_owned());
@@ -359,13 +517,16 @@ mod tests {
             side.options(),
             Options {
                 notify: false,
+                ask_unlock: false,
                 match_scheme: false,
                 best_only: true,
                 allow_expired: true,
                 search_all: true,
                 never_ask: true,
+                update_silently: true,
                 skip_http_ask: true,
                 extra_fields: false,
+                icons: true,
             }
         );
     }
@@ -683,5 +844,117 @@ mod tests {
             (q.rows[0].icon, q.rows[0].custom_icon.as_deref()),
             (42, None)
         );
+    }
+
+    // ---- E7-S4 round 2: F-01's hand-off, F-02's answers, C2-03 ----
+
+    /// Counts what the window is handed.
+    #[derive(Default)]
+    struct Window(std::sync::Mutex<Vec<u64>>);
+
+    impl LarsalEvents for Window {
+        fn bring_to_front(&self) {}
+        fn session_changed(&self) {}
+        fn lock_all(&self) {}
+        fn lock_vault(&self, vault: u64) {
+            self.0.lock().unwrap().push(vault);
+        }
+        fn on_file(&self, _: String, _: Arc<session::FileWork>) {}
+    }
+
+    /// F-01 (INT-01.35, APP-02.16, LD-217 (4)): with the window, the
+    /// bridge's lock goes to it once, with the shown vault's id; Rust
+    /// neither saves nor locks the vault itself.
+    #[test]
+    fn f_01_int01_35_with_the_window_the_lock_goes_to_it_and_rust_neither_saves_nor_locks() {
+        let (s, v, folder) = demo("lock-window");
+        let path = folder.join("lock-window.larsalvault");
+        assert!(bridge_door(&s, v, &mut |vault, _| {
+            vault.meta.description = "a change not saved".into();
+            Changed::Data
+        }));
+        let before = std::fs::read(&path).unwrap();
+        let window = Window::default();
+        lock_vault(&s, v, Some(&window));
+        assert_eq!(*window.0.lock().unwrap(), [v]);
+        assert_eq!(s.save_status(v).unwrap().changes, 1, "Rust saved");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            s.vaults().iter().any(|i| i.id == v && !i.locked),
+            "Rust locked"
+        );
+    }
+
+    /// Puts `q` on the app's dialog line from a thread, waits until the
+    /// window would show it, lets `answer` answer it through the session,
+    /// and gives what the request got.
+    fn asked(s: &Arc<Session>, q: Question, answer: impl FnOnce(&Session, u64)) -> Outcome {
+        let request = std::thread::spawn(move || {
+            line().ask(
+                Some(std::time::Duration::from_secs(60)),
+                &|| false,
+                &|| false,
+                &mut || Some(q.clone()),
+            )
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let id = loop {
+            if let Some(shown) = s.browser_question() {
+                break shown.id;
+            }
+            assert!(Instant::now() < deadline, "the question never showed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        answer(s, id);
+        request.join().unwrap()
+    }
+
+    /// F-02 (INT-02.25 to INT-02.27): the window's answers reach the
+    /// request: Update or Create is Yes, Not Now or Cancel Deny; Save Here
+    /// is its vault, the picker's Cancel Deny.
+    #[test]
+    fn f_02_int02_25_27_each_answer_of_the_window_reaches_its_request() {
+        let _turn = turn();
+        let s = Session::new();
+        let ask = |text: &str| Ask {
+            vault: 1,
+            text: text.into(),
+            hidden: false,
+        };
+        let update = Question::Update(ask("Update the sign-in?"));
+        let group = Question::Group(ask("Make the group?"));
+        let pick = Question::Pick(VaultPick {
+            vault: 1,
+            title: "Save the sign-in in which vault?".into(),
+            vaults: vec![(1, "Personal".into()), (2, "Work".into())],
+        });
+        let deny = Outcome::Answered(Answer::Deny { remember: false });
+        for q in [update, group] {
+            let yes = asked(&s, q.clone(), |s, id| s.answer_browser_question(id, true));
+            assert_eq!(yes, Outcome::Answered(Answer::Yes), "{q:?}");
+            let no = asked(&s, q.clone(), |s, id| s.answer_browser_question(id, false));
+            assert_eq!(no, deny, "{q:?}");
+        }
+        let here = asked(&s, pick.clone(), |s, id| s.answer_browser_pick(id, Some(2)));
+        assert_eq!(here, Outcome::Answered(Answer::Vault(2)));
+        let cancel = asked(&s, pick, |s, id| s.answer_browser_pick(id, None));
+        assert_eq!(cancel, deny);
+        assert!(s.browser_question().is_none());
+    }
+
+    /// C2-03 (APP-06.27, INT-02.11): `Session::lock_all` reaches the
+    /// bridge's line: the unlock panel's request gets Deny, the question is
+    /// gone.
+    #[test]
+    fn c2_03_app06_27_lock_all_closes_the_bridges_unlock_panel() {
+        let _turn = turn();
+        let s = Session::new();
+        let panel = Question::Unlock(larsal_browser::Unlock {
+            vault: 1,
+            purpose: "Firefox asks to use this vault.".into(),
+        });
+        let got = asked(&s, panel, |s, _| s.lock_all());
+        assert_eq!(got, Outcome::Answered(Answer::Deny { remember: false }));
+        assert!(s.browser_question().is_none());
     }
 }

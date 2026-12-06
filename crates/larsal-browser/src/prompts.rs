@@ -1,8 +1,8 @@
 //! Larsal's bridge dialogs (INT-02.15): at most one shows at a time, across
 //! every session; the others wait in arrival order, at most
 //! [`MAX_QUEUE`]. A dialog ends by its answer, by its time limit (then
-//! Deny without remembering), or when its request is gone: its session
-//! ended or its vault locked (SR-16). Nothing here holds a vault: the
+//! Deny without remembering; the unlock panel has none, INT-01.45), or when
+//! its request is gone: its session ended or its vault locked (SR-16). Nothing here holds a vault: the
 //! caller makes each question when its turn comes, so a question asked
 //! after an earlier answer sees what that answer remembered.
 //!
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 pub const MAX_QUEUE: usize = 16;
 /// The Connect dialog's time (INT-02.4, INT-01.45).
 pub const CONNECT_TIME: Duration = Duration::from_secs(120);
-/// The site access prompt's time (INT-02.15, INT-01.45).
+/// The time of the site access prompt, the update and create-group
+/// questions and the vault picker (INT-02.15, INT-01.45).
 pub const PROMPT_TIME: Duration = Duration::from_secs(60);
 /// How often a waiting request looks at its session, its vault and the
 /// clock.
@@ -35,6 +36,16 @@ pub enum Question {
     /// The site access prompt (INT-02.18, frame
     /// `dialogs-browser-asks-for-an-entry`).
     Access(Access),
+    /// The unlock panel for the shown vault (INT-02.11, APP-06; S-BRW-10):
+    /// no time limit; it closes by the user, a lock of everything
+    /// (APP-06.27), the vault unlocking, or the session ending.
+    Unlock(Unlock),
+    /// MI02-07 with "Not Now" and "Update" (INT-02.25).
+    Update(Ask),
+    /// MI02-08 with "Cancel" and "Create" (INT-02.26).
+    Group(Ask),
+    /// The vault picker MI02-09 with "Cancel" and "Save Here" (INT-02.27).
+    Pick(VaultPick),
 }
 
 impl Question {
@@ -44,8 +55,43 @@ impl Question {
         match self {
             Self::Connect(c) => c.vault,
             Self::Access(a) => a.vault,
+            Self::Unlock(u) => u.vault,
+            Self::Update(a) | Self::Group(a) => a.vault,
+            Self::Pick(p) => p.vault,
         }
     }
+}
+
+/// INT-02.11: the unlock panel of the shown vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unlock {
+    /// The vault to unlock, as [`crate::Vaults`] names it.
+    pub vault: u64,
+    /// MI02-04, "‹browser› asks to use this vault."
+    pub purpose: String,
+}
+
+/// A question with two buttons (MI02-07, MI02-08). Never a password; a
+/// protected title shows as the mask (INT-02.18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// The vault it changes.
+    pub vault: u64,
+    /// The question's words.
+    pub text: String,
+    /// The text holds the mask of a hidden value in place of the title.
+    pub hidden: bool,
+}
+
+/// INT-02.27: "Save the sign-in in which vault?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPick {
+    /// The vault selected at first: the shown one when usable.
+    pub vault: u64,
+    /// MI02-09.
+    pub title: String,
+    /// One row per usable vault, in open order: its id and its name.
+    pub vaults: Vec<(u64, String)>,
 }
 
 /// INT-02.4: "Connect a new browser?".
@@ -120,6 +166,11 @@ pub enum Answer {
         /// The Remember box.
         remember: bool,
     },
+    /// "Update" (MI02-07), "Create" (MI02-08), or the unlock panel
+    /// unlocked its vault.
+    Yes,
+    /// "Save Here" with this vault (INT-02.27).
+    Vault(u64),
 }
 
 /// How a request's turn at the dialog ended.
@@ -142,7 +193,8 @@ struct Showing {
     id: u64,
     /// `None` while its question is being made.
     question: Option<Question>,
-    until: Instant,
+    /// `None`: no time limit (the unlock panel, INT-01.45).
+    until: Option<Instant>,
     answer: Option<Answer>,
 }
 
@@ -151,6 +203,9 @@ struct Line {
     next: u64,
     waiting: VecDeque<u64>,
     shown: Option<Showing>,
+    /// Locks of everything so far (APP-06.27): an unlock panel asked for
+    /// before one is no longer made (INT-02.11).
+    locks: u64,
 }
 
 /// The line of bridge dialogs (see the module docs).
@@ -198,6 +253,12 @@ impl Prompts {
         Some((shown.id, shown.question.clone()?))
     }
 
+    /// How many locks of everything there have been ([`Prompts::cancel_unlock`]).
+    #[must_use]
+    pub fn locks(&self) -> u64 {
+        self.line().locks
+    }
+
     /// Answers dialog `id`; false when it is no longer on screen.
     pub fn answer(&self, id: u64, answer: Answer) -> bool {
         let mut line = self.line();
@@ -214,14 +275,32 @@ impl Prompts {
         true
     }
 
+    /// A lock of every vault (APP-06.27): the unlock panel on screen, if
+    /// any, closes as a cancel, and [`Prompts::locks`] counts one more, so
+    /// an unlock still waiting in the line shows no panel (INT-02.11).
+    pub fn cancel_unlock(&self) {
+        let mut line = self.line();
+        line.locks = line.locks.wrapping_add(1);
+        if let Some(shown) = line
+            .shown
+            .as_mut()
+            .filter(|s| matches!(s.question, Some(Question::Unlock(_))) && s.answer.is_none())
+        {
+            shown.answer = Some(Answer::Deny { remember: false });
+            drop(line);
+            self.turn.notify_all();
+        }
+    }
+
     /// Waits for this request's turn, shows the question `make` gives then
     /// (`None`: no longer needed), and waits for its answer, at most
-    /// `limit` from when it shows. `gone` tells that the session ended;
-    /// `locked` that the vault locked. The caller holds no vault while
-    /// waiting: `make` runs with no lock of the line held.
+    /// `limit` from when it shows (`None`: no limit, the unlock panel).
+    /// `gone` tells that the session ended; `locked` that the vault locked
+    /// (for the unlock panel: that it unlocked). The caller holds no vault
+    /// while waiting: `make` runs with no lock of the line held.
     pub fn ask(
         &self,
-        limit: Duration,
+        limit: Option<Duration>,
         gone: &dyn Fn() -> bool,
         locked: &dyn Fn() -> bool,
         make: &mut dyn FnMut() -> Option<Question>,
@@ -238,7 +317,14 @@ impl Prompts {
             let mine = line.shown.as_ref().is_some_and(|s| s.id == id);
             let ended = if gone() {
                 Some(Outcome::Gone)
-            } else if locked() || (mine && line.shown.as_ref().is_some_and(|s| now >= s.until)) {
+            } else if locked()
+                || (mine
+                    && line
+                        .shown
+                        .as_ref()
+                        .and_then(|s| s.until)
+                        .is_some_and(|until| now >= until))
+            {
                 Some(Outcome::Ended)
             } else {
                 None
@@ -263,7 +349,7 @@ impl Prompts {
                 line.shown = Some(Showing {
                     id,
                     question: None,
-                    until: now,
+                    until: None,
                     answer: None,
                 });
                 drop(line);
@@ -277,7 +363,7 @@ impl Prompts {
                 };
                 if let Some(shown) = line.shown.as_mut() {
                     shown.question = Some(question);
-                    shown.until = (self.clock)().checked_add(limit).unwrap_or(now);
+                    shown.until = limit.map(|l| (self.clock)().checked_add(l).unwrap_or(now));
                 }
                 drop(line);
                 (self.changed)();

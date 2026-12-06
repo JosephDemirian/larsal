@@ -43,8 +43,20 @@ pub struct BrowserKey {
     pub created: Option<i64>,
     /// The `_CREATED_` value as stored when it is not ISO 8601 (the
     /// reference writes the locale's short date and time), shown as it is
-    /// (INT-02.1, D-INT02-2); `None` when missing or read into `created`.
+    /// (INT-02.1, D-INT02-2): its first line, at most 64 characters
+    /// (F-636); `None` when missing or read into `created`.
     pub created_text: Option<String>,
+}
+
+/// F-636: a stored `_CREATED_` text as Browser Keys shows it: its first
+/// line, cut at 64 characters.
+fn first_line(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .collect()
 }
 
 /// What the five pages show. No secret.
@@ -416,7 +428,10 @@ impl VaultSettings {
                     .map(|a| {
                         let created = a.created.as_deref().and_then(crate::edit::iso_utc);
                         BrowserKey {
-                            created_text: a.created.filter(|_| created.is_none()),
+                            created_text: a
+                                .created
+                                .filter(|_| created.is_none())
+                                .map(|t| first_line(&t)),
                             created,
                             name: a.name,
                         }
@@ -881,7 +896,10 @@ mod tests {
     }
 
     /// INT-02.1, T02 (D-INT02-2): Browser Keys gets a `_CREATED_` value
-    /// that is not ISO 8601 as stored, and an ISO 8601 one as its time.
+    /// that is not ISO 8601 as stored, and an ISO 8601 one as its time;
+    /// a stored text of more lines or over 64 characters comes as its
+    /// first line cut at 64 characters (F-636): a short first line before
+    /// CR LF, and a first line of 70 characters.
     #[test]
     fn t02_int02_1_a_created_value_not_in_iso_8601_comes_as_stored() {
         let folder = crate::test_dir::TempDir::new("e7s2-t02");
@@ -912,6 +930,10 @@ mod tests {
                 "2026-10-24T08:11:00Z",
                 t
             ));
+            let lines = "10/24/26 8:11 PM\r\nsecond line";
+            assert!(settings::add_association(v, "lines", key, lines, t));
+            let long = format!("{}\nsecond line", "\u{e9}".repeat(70));
+            assert!(settings::add_association(v, "long", key, &long, t));
             Ok(())
         })
         .unwrap();
@@ -936,5 +958,10 @@ mod tests {
                 created_text: None,
             }
         );
+        assert_eq!(
+            find("lines").created_text.as_deref(),
+            Some("10/24/26 8:11 PM")
+        );
+        assert_eq!(find("long").created_text, Some("\u{e9}".repeat(64)));
     }
 }

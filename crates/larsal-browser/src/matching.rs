@@ -441,6 +441,17 @@ impl Page {
         self.form.as_ref().map(|w| w.host.text())
     }
 
+    /// The URL a saved sign-in keeps (INT-02.24, D-INT02-14): scheme,
+    /// host, port and path as written, without the query, the fragment and
+    /// the user info.
+    #[must_use]
+    pub fn saved_url(&self) -> String {
+        self.text
+            .split_once('?')
+            .map_or(self.text.as_str(), |(before, _)| before)
+            .to_owned()
+    }
+
     /// Whether `entry` fits this page and, when it does, its rank from 0 to
     /// 100 (INT-03.14): the highest rate of its URLs that fit (INT-03.2 to
     /// INT-03.13). URLs resolve in `ctx` (MOD-08): the main URL only when it

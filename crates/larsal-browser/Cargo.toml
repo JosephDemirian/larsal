@@ -20,5 +20,9 @@ larsal-model = { workspace = true }
 # E7-S6: `code-sign`, the peer program check of signed builds (INT-01.7).
 larsal-platform = { workspace = true, features = ["code-sign"] }
 
+[dev-dependencies]
+# E7-S4: the wipe probe of LD-308 (6) (tests/ld308_secret_reader.rs).
+larsal-platform = { workspace = true, features = ["test-memory"] }
+
 [lints]
 workspace = true

@@ -6,7 +6,7 @@
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::bridge::{self, KEY, NONCE, Secret};
 use larsal_crypto::secret::{SecretBytes, ct_eq};
-use larsal_model::json::{self, Map, Value};
+use larsal_model::json::{self, Map, Secrets, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -107,8 +107,12 @@ pub enum Route {
 pub struct Request<'a> {
     /// Its `type`, one of INT-01.30's.
     pub kind: &'a str,
-    /// The whole content object (`type`, `req` and the request fields).
+    /// The whole content object (`type`, `req` and the request fields),
+    /// without its secrets.
     pub content: &'a Map,
+    /// The request's secret fields (`password`), read straight into
+    /// wiping types (LD-308 (6)); never in `content`.
+    pub secrets: &'a Secrets,
     /// The hello's `browser` name, or `Browser` (INT-01.20).
     pub browser: &'a str,
     /// The identification key this session proved (INT-01.28), if any. For
@@ -254,6 +258,7 @@ pub struct Work {
     kind: &'static str,
     req: u64,
     request: Map,
+    secrets: Secrets,
     browser: &'static str,
     identity: Option<[u8; KEY]>,
     keys: ([u8; KEY], [u8; KEY]),
@@ -272,6 +277,7 @@ impl Work {
         let result = self.handler.handle(&Request {
             kind: self.kind,
             content: &self.request,
+            secrets: &self.secrets,
             browser: self.browser,
             identity: self.identity.as_ref(),
             session: &self.live,
@@ -368,7 +374,7 @@ impl Bridge {
     /// other (INT-01.44).
     pub fn begin(&mut self, conn: u64, route: Route, message: &[u8], now: Instant) -> Step {
         self.expire(now);
-        let Some(Value::Object(plain)) = read(message) else {
+        let Some((Value::Object(plain), _)) = read(message) else {
             let blank = message.iter().all(u8::is_ascii_whitespace);
             return Step::Reply(plain_error(if blank { code::EMPTY } else { code::UNKNOWN }));
         };
@@ -572,11 +578,12 @@ impl Bridge {
         let opened = answer(session, &content, &nonce);
         drop(content);
         match opened {
-            Ok((kind, req, request)) => Step::Work(Box::new(Work {
+            Ok((kind, req, request, secrets)) => Step::Work(Box::new(Work {
                 handler: Arc::clone(handler),
                 kind,
                 req,
                 request,
+                secrets,
                 browser: session.browser,
                 identity: session.identity,
                 keys: (session.app, session.client),
@@ -621,15 +628,14 @@ fn answer(
     session: &mut Session,
     content: &SecretBytes,
     nonce: &[u8; NONCE],
-) -> Result<(&'static str, u64, Map), Map> {
+) -> Result<(&'static str, u64, Map, Secrets), Map> {
     if content.len() > MAX_CONTENT {
         return Err(error_map(code::TOO_LARGE));
     }
-    // ponytail: larsal-model's reader keeps strings in plain `String`s; Larsal
-    // wipes them on free through larsal-ffi's zeroing allocator. The first
-    // request that carries a password (`logins.save`, `logins.update`)
-    // needs a reader that keeps values in SecretString.
-    let Some(Value::Object(request)) = read(content.expose()) else {
+    // LD-308 (6): `password` (logins.save, logins.update) never becomes a
+    // plain `String`; other strings are wiped on free by larsal-ffi's
+    // zeroing allocator (LD-193).
+    let Some((Value::Object(request), secrets)) = read(content.expose()) else {
         return Err(error_map(code::UNKNOWN));
     };
     let kind = request.get("type").and_then(Value::as_str);
@@ -642,7 +648,7 @@ fn answer(
         Some(_) => check(session, &request, kind, nonce),
     };
     match (result, req) {
-        (Ok(kind), Some(req)) => Ok((kind, req, request)),
+        (Ok(kind), Some(req)) => Ok((kind, req, request, secrets)),
         (result, req) => {
             let mut reply = error_map(result.err().unwrap_or(code::UNKNOWN));
             if let Some(kind) = kind {
@@ -717,12 +723,16 @@ fn prove(session: &mut Session, request: &Map, nonce: &[u8; NONCE]) -> Result<()
 /// Strict RFC 8259 JSON (INT-01.25): UTF-8, one value, at most
 /// [`MAX_DEPTH`] levels and [`MAX_VALUES`] commas and opening brackets, no
 /// repeated member name.
-fn read(bytes: &[u8]) -> Option<Value> {
+fn read(bytes: &[u8]) -> Option<(Value, Secrets)> {
     if too_complex(bytes) {
         return None;
     }
-    json::from_slice_unique(bytes).ok()
+    json::from_slice_secret(bytes, &SECRET_FIELDS).ok()
 }
+
+/// The request fields read as secrets (LD-308 (6)), wherever the `type`
+/// stands in the text.
+const SECRET_FIELDS: [&str; 1] = ["password"];
 
 /// Whether the brackets outside strings nest deeper than [`MAX_DEPTH`], or
 /// the commas and opening brackets outside strings number more than
