@@ -246,7 +246,7 @@ APP-06.26 **Auto-open and shared groups.** Larsal skips auto-open when the `Auto
 APP-06.27 **The unlock sheet and the unlock panel.**
 - The sheet covers the main window, which stays visible and disabled behind it. The panel is a small window centred on the active screen; showing it brings Larsal to the front without showing the main window when that is hidden.
 - Both show M06-40 or the owning card's purpose text above the form, and a "Cancel" button left of "Unlock". "Cancel" or Escape closes them: the request that asked is told "cancelled" (MOD-11, APP-02.16, APP-05.29, INT-02, INT-05), nothing else changes.
-- When a browser or Auto-Type request may use any of several locked vaults, the panel shows the mockup's vault switcher (UL-SWITCH) listing only those vaults; switching reloads the form for that vault (APP-06.9). The reference shows one tab per vault.
+- The panel unlocks the shown vault only (INT-02.11, INT-05.25 step 5) and has no vault switcher. The reference shows one tab per vault.
 - Touch ID starts by itself 0.1 seconds after the panel appears (APP-04.10).
 - Any lock-everything event of APP-02 (screen lock, sleep, user switch, the lock flag, lock everything) closes the panel and the sheet as a cancel.
 - Only one panel at a time. A second outside request while one shows waits for it (INT-02 owns the queue).
@@ -422,7 +422,7 @@ Unit tests use `larsal-ffi`'s unlock controller with a fake `larsal-format` (scr
 | T55 APP-06.25 link prefix | URL is the vault link prefix plus an absolute path | Unlock | That path opens |
 | T56 APP-06.26 | `AutoOpen` is the target of an imported shared group (INT-08 test fixture) | Unlock | No auto-open runs |
 | T57 APP-06.27 cancel | Merge source sheet | Press Escape | Sheet closed; MOD-11 told "cancelled"; target unchanged |
-| T58 APP-06.27 several | Browser request for any of two locked vaults | Panel shows | The switcher lists the two vaults only |
+| T58 APP-06.27 one vault | Browser `unlock` with V shown and locked, W locked | Panel shows | The panel is V's, with MI02-04; no switcher |
 | T59 APP-06.27 lock | Panel shown | Fake sleep | Panel closed; request cancelled |
 | T60 APP-06.28 | Main window form | Press Escape twice | Nothing happens; the vault stays open, locked |
 | T61 APP-06.29 VoiceOver | VoiceOver on (AT-K06) | Wrong password | VoiceOver reads M06-06; every control has its mockup name |

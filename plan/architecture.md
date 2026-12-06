@@ -162,7 +162,7 @@ The vault data types. No file access, no crypto calls.
 | `uuid.rs` | 16-byte ids |
 | `unknown.rs` | Unknown document parts, kept exactly as read so a save loses nothing |
 | `invariants.rs` | Unique ids, one root, at most one recycle bin, no group cycles |
-| `json.rs` | Larsal's own JSON reader and writer (RFC 8259, at most 16 MiB and 127 levels), for Larsal's own settings files, saved searches, site access, last-use items and the instance line; not for secrets (E0-S7 step 3c, LD-260) |
+| `json.rs` | Larsal's own JSON reader and writer (RFC 8259, at most 16 MiB and 127 levels), for Larsal's own settings files, saved searches, site access, last-use items and the instance line; not for secrets (E0-S7 step 3c, LD-260), with one exception: `from_slice_secret` reads the string value of each named top-level member (the browser channel's `password`) straight into a `SecretString` made once at its raw length and returns it apart from the `Value` (LD-308 (6), E7-S4) |
 
 ### larsal-format
 
@@ -236,7 +236,7 @@ The bindings crate: the only crate that exports anything to Swift. UniFFI 0.32.2
 | File | What it does |
 |---|---|
 | `lib.rs` | `uniffi::setup_scaffolding!`; the UniFFI Objects `Session` and `Vault`, which Swift holds only as handles |
-| `start.rs` | Start-up (APP-09.1): `start` runs steps 1 to 9 before any window (Rust prints every message and keeps the F06 passwords), `launch_finished` steps 11 to 13 and opens the channel to requests (Finder and Dock opens wait in Swift, then go through `Session.open`, LD-277 (3)); the Swift `LarsalEvents` callback brings the window to front |
+| `start.rs` | Start-up (APP-09.1): `start` runs steps 1 to 9 before any window (Rust prints every message and keeps the F06 passwords), `launch_finished` steps 11 to 13 and opens the channel to requests (Finder and Dock opens wait in Swift, then go through `Session.open`, LD-277 (3)); the Swift `LarsalEvents` callback brings the window to front, and its `lock_vault` takes the browser bridge's lock of the shown vault as an automatic trigger (INT-01.35, APP-02.16; E7-S4) |
 | `instance.rs` | One instance: lock file, socket and its request channel (APP-09.7 to APP-09.14) |
 | `cli.rs` | Flags F01 to F11, help, version, debug info, file arguments, `--password-stdin` lines (APP-09.2 to APP-09.6, APP-09.16) |
 | `session.rs` | The `Session` Object (E5-S2): open vaults, locked or unlocked, which vault is shown; open, unlock, lock, close, switch; the hooks that open files and lock all |
