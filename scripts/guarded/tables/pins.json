@@ -1,5 +1,5 @@
 {
- "reviewed_commit": "e15d9829815129b1f2e417316c4402f1cb50f536",
+ "reviewed_commit": "ec52efbf158f3117f16388a0827eeb98a8bf0348",
  "note": "Every row above base. Each hash is the path's git tree or blob hash at the reviewed commit, apart from the rows labelled F-334, whose hash is the one at that round's merge commit. A commit whose hash differs runs that row at base and the run ends NEEDS_REVIEW. A change to this table is part of a story's commit, and its C1 and C2 review it.",
  "reviews": {
   "R2b": {
@@ -146,6 +146,11 @@
    "what": "Pins moved by the picked diff of E13-S8 run 1 (crates/larsal-ffi/src/lib.rs, src/e13s8, crates/larsal-server/tests) and by the lead fix (crates/larsal-ffi/src/e13s8/flow.rs, proof.rs); no route, program, need or Swift count moves (E13-S8's private tool copy moved pins only). Its proof: the lead's two-part run of record of candidate-m33.",
    "source": "commit e15d9829815129b1f2e417316c4402f1cb50f536",
    "limits": "Content equality to E13-S8's reviewed diff, applied by levers/pick_patch.py as a three-way pick from its base 8af2ec4; the lead fix adds one argument to four test calls; not a new review of any grant."
+  },
+  "m34": {
+   "what": "Pins moved by the picked diff of E7-S6b run 1 (macos/Larsal, macos/Larsal.xcodeproj, macos/LarsalTests) and native-expected.txt 557 19 -> 562 19 (5 new Swift tests); no route, program or need moves; no pin for macos/LarsalRelease.plist (Release only, never built by a native run). Its proof: the lead's two-part run of record of candidate-m34.",
+   "source": "commit ec52efbf158f3117f16388a0827eeb98a8bf0348",
+   "limits": "Content equality to E7-S6b's reviewed diff, applied by levers/pick_patch.py as a three-way pick from its base 8e3a9d2; not a new review of any grant."
   }
  },
  "byte_checks": {
@@ -244,20 +249,20 @@
  },
  "rows": {
   "needs:ibtool-nsird": {
-   "review": "m31",
+   "review": "m34",
    "why": "The project file and the asset catalog are all the asset tool reads.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "macos/Larsal/Resources/Assets.xcassets": "2ea5e279dbbceafd21583af19f4f36e5e7b4daf6"
    },
    "checks": []
   },
   "needs:larsal-lsd": {
-   "review": "m33",
+   "review": "m34",
    "why": "The app code that checks in, how it starts hidden, and the app09 program that starts it.",
    "pins": {
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/src/lib.rs": "a0efed99394825ef89a572376368c77ddde82e52",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-ffi/tests/app09.rs": "d5348500928a95893454a72e6e938bc3ef2a94d0"
@@ -265,20 +270,20 @@
    "checks": []
   },
   "needs:larsal-nsird": {
-   "review": "m31",
+   "review": "m34",
    "why": "The one atomic create, ScreenProtection.swift line 134.",
    "pins": {
     "macos/Larsal/Platform/ScreenProtection.swift": "161bcffac7118d0e49739da33b40e9fdc9a76a0b",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:larsal-window": {
-   "review": "m33",
+   "review": "m34",
    "why": "The app code, HiddenLaunch and ScreenProtection among it, how it starts hidden, and the app09 program that starts it. What decides whether key events are posted is pinned too: autotype.rs holds the post flag and autotype_typing.rs sets it and picks the real keyboard or the recorder; instance.rs and lib.rs answer hidden; typing.rs asks before each key; keyboard.rs calls CGEventPost; Cargo.toml holds the build profiles and .cargo/config.toml chooses where crates come from; a line added to either could turn debug assertions off, and hidden() is always false without them. The whole autotype crate is pinned, so a new key event caller there takes the line too. macos/Larsal holds the Swift call.",
    "pins": {
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/src/lib.rs": "a0efed99394825ef89a572376368c77ddde82e52",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-ffi/tests/app09.rs": "d5348500928a95893454a72e6e938bc3ef2a94d0",
@@ -293,26 +298,26 @@
    "checks": []
   },
   "needs:swbuild-nsird": {
-   "review": "m31",
+   "review": "m34",
    "why": "The project file decides what the build service runs and writes.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:swbuild-tmp": {
-   "review": "m31",
+   "review": "m34",
    "why": "The project file decides what the build service runs.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:swbuild-xattr": {
-   "review": "m31",
+   "review": "m34",
    "why": "The project file decides what the build service runs.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
@@ -326,66 +331,66 @@
    "checks": []
   },
   "needs:unix-bind": {
-   "review": "m32",
+   "review": "m34",
    "why": "Where the single-instance channel and the browser channel are bound, and the tests that use them.",
    "pins": {
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-browser/src/server.rs": "eb4c3ba3e26b7465f7e7c20446bf48e109ed0b9d",
     "crates/larsal-ffi/tests/app09.rs": "d5348500928a95893454a72e6e938bc3ef2a94d0",
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d"
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732"
    },
    "checks": []
   },
   "needs:unix-connect": {
-   "review": "m32",
+   "review": "m34",
    "why": "Where the channels are connected to, and the tests that do it.",
    "pins": {
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-browser/src/server.rs": "eb4c3ba3e26b7465f7e7c20446bf48e109ed0b9d",
     "crates/larsal-ffi/tests/app09.rs": "d5348500928a95893454a72e6e938bc3ef2a94d0",
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d"
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732"
    },
    "checks": []
   },
   "needs:xcodebuild-lsd": {
-   "review": "m31",
+   "review": "m34",
    "why": "xcodebuild asks the type database when it writes the result bundle of the scheme the project names.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:xcodebuild-nsird": {
-   "review": "m31",
+   "review": "m34",
    "why": "The project file decides what xcodebuild runs and writes.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:xcodebuild-ptmx": {
-   "review": "m31",
+   "review": "m34",
    "why": "xcodebuild makes its pseudo terminal for the test runner the project names.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:xcodebuild-ttys": {
-   "review": "m31",
+   "review": "m34",
    "why": "xcodebuild makes its pseudo terminal for the test runner the project names.",
    "pins": {
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7"
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f"
    },
    "checks": []
   },
   "needs:xctest-lsd": {
-   "review": "m32",
+   "review": "m34",
    "why": "As the pasteboard row: this service turns the legacy board type into the modern one when a test reads its private board.",
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/src/session.rs": "1b747b4d0805a3855dacefb055fdfc7175d4de01",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
@@ -393,20 +398,20 @@
    "checks": []
   },
   "needs:xctest-nsird": {
-   "review": "m31",
+   "review": "m34",
    "why": "The T72 test that makes this atomic write.",
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d"
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732"
    },
    "checks": []
   },
   "needs:xctest-pasteboard": {
-   "review": "m32",
+   "review": "m34",
    "why": "The tests, the app code they run, the project that names them, session.rs where a session picks its board, and the platform files where general and private are chosen. N1b read these sources; no one reads a later change unless this pin stops it.",
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/src/session.rs": "1b747b4d0805a3855dacefb055fdfc7175d4de01",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
@@ -414,12 +419,12 @@
    "checks": []
   },
   "needs:xctest-window": {
-   "review": "m33",
+   "review": "m34",
    "why": "The tests that make real windows, the app code they run, and the project that names them. N1b read these sources. What decides whether key events are posted is pinned too: autotype.rs holds the post flag and autotype_typing.rs sets it and picks the real keyboard or the recorder; instance.rs and lib.rs answer hidden; typing.rs asks before each key; keyboard.rs calls CGEventPost; Cargo.toml holds the build profiles and .cargo/config.toml chooses where crates come from; a line added to either could turn debug assertions off, and hidden() is always false without them. The whole autotype crate is pinned, so a new key event caller there takes the line too. macos/Larsal holds the Swift call.",
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/src/autotype.rs": "3f6b84400b2bb6f5025a7af720ea9eaee7d2f962",
     "crates/larsal-ffi/src/autotype_typing.rs": "d4133ad94e3f135724345f83d9921e832dd53c1a",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
@@ -978,12 +983,12 @@
    }
   },
   "needs:xctest-loopback-in": {
-   "review": "m33",
+   "review": "m34",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
@@ -993,12 +998,12 @@
    }
   },
   "needs:xctest-loopback-out": {
-   "review": "m32",
+   "review": "m34",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/sync.rs": "14769bd6fa32adc0da02d11af225c22309e05ee2",
@@ -1008,13 +1013,13 @@
    }
   },
   "needs:xctest-securityserver": {
-   "review": "m31",
+   "review": "m34",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
-    "macos/LarsalTests": "4c0f50597de03fad6ee8be24f528bdc8306e0d9d",
-    "macos/Larsal": "dbfa668d20d228d8c19f6f728e4394ec4add7679",
-    "macos/Larsal.xcodeproj": "99492fffa9d91323bb9184973d2c8d89034a01b7",
+    "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
+    "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
+    "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
     "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
     "crates/larsal-ffi/src/sync.rs": "14769bd6fa32adc0da02d11af225c22309e05ee2",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
