@@ -117,9 +117,9 @@ struct ScreenProtectionTests {
     @Test(
         "APP-10.1, APP-10.5: the launch starts protection with Rust's F07 before any window, with M10-01 in the banner")
     func startedAtLaunch() throws {
-        let code = try #require(try Self.sources().first { $0.file == "AppDelegate.swift" }?.code)
+        let code = try #require(try Self.sources().first { $0.file == "AppDelegateLaunch.swift" }?.code)
         let after = try #require(code.components(separatedBy: "func applicationWillFinishLaunching").dropFirst().first)
-        let launch = after.components(separatedBy: "\n    func ").first ?? ""
+        let launch = after.components(separatedBy: "\n    @objc func ").first ?? ""
         #expect(launch.contains("ScreenProtection.shared.start(allowCapture: allowsScreenCapture())"))
         #expect(launch.contains("ScreenProtection.shared.refused = "))
         #expect(launch.contains("banner = ScreenProtection.refusedText"))

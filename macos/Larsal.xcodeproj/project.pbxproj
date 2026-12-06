@@ -28,6 +28,7 @@
 				LarsalSettingsWindow.swift,
 				LarsalCommands.swift,
 				LarsalCommandsVault.swift,
+				AppDelegate.swift,
 				AutoType.swift,
 				AutoTypePicker.swift,
 				AutoTypeTyping.swift,
@@ -476,6 +477,7 @@
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = LarsalRelease.plist; /* APP-09.25, E7-S6b: the URL scheme, merged into Release only */
 				INFOPLIST_KEY_CFBundleDisplayName = Larsal;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

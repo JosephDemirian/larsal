@@ -6,6 +6,15 @@ import os
 /// The Swift parts of card APP-09. These files are compiled into LarsalTests too
 /// (target membership in the Xcode project).
 struct PlatformTests {
+    /// The 10 forms other than `app.larsal.desktop://open` and a file URL
+    /// (URLSchemeTests calls the app delegate with them too, E7-S6b).
+    static let otherForms = [
+        "app.larsal.desktop://other", "app.larsal.desktop://open/", "app.larsal.desktop://open/vault",
+        "app.larsal.desktop://open?file=/tmp/spec-app09/a.larsalvault", "app.larsal.desktop://open#top",
+        "app.larsal.desktop://user@open", "app.larsal.desktop://open:1", "app.larsal.desktop:open",
+        "larsal://open", "https://open/",
+    ]
+
     @Test("APP-09.23, APP-09.25: file URLs become paths in order; other URLs are ignored")
     func fileURLsBecomePaths() {
         let urls = [
@@ -21,18 +30,12 @@ struct PlatformTests {
     func onlyTheOpenURLBringsLarsalToFront() {
         var fronts = 0
         URLOpen.handle([URL(string: "app.larsal.desktop://open")!]) { fronts += 1 }
-        #expect(fronts == 1)
-        let others = [
-            "app.larsal.desktop://other", "app.larsal.desktop://open/", "app.larsal.desktop://open/vault",
-            "app.larsal.desktop://open?file=/tmp/spec-app09/a.larsalvault", "app.larsal.desktop://open#top",
-            "app.larsal.desktop://user@open", "app.larsal.desktop://open:1", "app.larsal.desktop:open",
-            "larsal://open", "https://open/",
-        ]
-        for text in others {
+        #expect(fronts == 1, "APP-09.25: app.larsal.desktop://open brings Larsal to the front")
+        for text in Self.otherForms {
             URLOpen.handle([URL(string: text)!]) { fronts += 1 }
         }
         URLOpen.handle([URL(fileURLWithPath: "/tmp/spec-app09/a.larsalvault")]) { fronts += 1 }
-        #expect(fronts == 1)
+        #expect(fronts == 1, "APP-09.25: another host, a path, a query or a fragment does nothing")
     }
 
     @Test("APP-09.26-a, AT-E06: a drop opens vault files only")

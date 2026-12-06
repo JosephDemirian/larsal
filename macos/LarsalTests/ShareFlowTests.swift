@@ -208,7 +208,8 @@ struct ShareFlowTests {
         window.refresh()
         try await ShareDemo.until { !main.disk.shareWatches.isEmpty }
         #expect(main.sharing.marks[home] == true && !main.disk.shareWatches.isEmpty, "on again at once")
-        let code = try #require(try ScreenProtectionTests.sources().first { $0.file == "AppDelegate.swift" }?.code)
+        let code = try #require(
+            try ScreenProtectionTests.sources().first { $0.file == "AppDelegateLaunch.swift" }?.code)
         let applied = code.components(separatedBy: "func settingsApplied").dropFirst().first ?? ""
         #expect((applied.components(separatedBy: "\n    }").first ?? "").contains("window.refresh()"))
         window.lockAll()

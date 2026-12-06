@@ -3,8 +3,8 @@ import LarsalCore
 
 /// Files macOS asks Larsal to open (APP-09.23).
 enum FileOpen {
-    /// The paths of the file URLs, in order. Every other URL is dropped: Larsal
-    /// has no URL scheme and ignores URL-open events (APP-09.25).
+    /// The paths of the file URLs, in order. Every other URL is left out; the
+    /// app delegate hands those of Larsal's one scheme to URLOpen (APP-09.25).
     static func paths(_ urls: [URL]) -> [String] {
         urls.filter(\.isFileURL).map { $0.path(percentEncoded: false) }
     }
@@ -25,10 +25,10 @@ enum FileOpen {
 /// LD-557, D-INT11-1 (a): the URL the popup's Open Larsal buttons ask for.
 /// Only `app.larsal.desktop://open` brings Larsal to the front; every other
 /// form (another host, a path, a query, a fragment) does nothing, and no
-/// part of a URL is read. Not called yet: until Info.plist declares the
-/// scheme (a LaunchServices grant), APP-09.25 holds and the app delegate
-/// ignores URL-open events.
+/// part of a URL is read. The app delegate hands it each URL of the scheme,
+/// which only a release build declares (APP-09.25, E7-S6b: LarsalRelease.plist).
 enum URLOpen {
+    static let scheme = "app.larsal.desktop"
     static let open = "app.larsal.desktop://open"
 
     /// `front` is `Front.bring`; tests pass a counter.
