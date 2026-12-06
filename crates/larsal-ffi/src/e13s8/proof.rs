@@ -1715,9 +1715,16 @@ impl Proof {
                 key_file: key.as_ref(),
                 hardware_key: None,
             };
-            larsal_format::open(bytes, &c, host, &Limits::DEFAULT, None)
-                .map(|o| matches!(o, larsal_format::Opened::Vault(_)))
-                .map_err(|e| format!("{e:?}"))
+            larsal_format::open(
+                bytes,
+                &c,
+                host,
+                &Limits::DEFAULT,
+                None,
+                larsal_platform::macos::unix_time,
+            )
+            .map(|o| matches!(o, larsal_format::Opened::Vault(_)))
+            .map_err(|e| format!("{e:?}"))
         };
         let mut controls = Vec::new();
         for (label, path, bytes) in &copies {

@@ -110,7 +110,15 @@ fn writer(
     let mut host = s.host.lock().unwrap();
     let mut approval = None;
     let mut v = loop {
-        match larsal_format::open(from, &r, &mut host, &Limits::DEFAULT, approval.as_ref()).unwrap()
+        match larsal_format::open(
+            from,
+            &r,
+            &mut host,
+            &Limits::DEFAULT,
+            approval.as_ref(),
+            larsal_platform::macos::unix_time,
+        )
+        .unwrap()
         {
             Opened::Vault(o) => break o.vault,
             Opened::Ask(a) => approval = Some(a),
@@ -119,8 +127,16 @@ fn writer(
     change(&mut v);
     let mut approval = None;
     loop {
-        match larsal_format::save(&v, &w, None, &mut host, &Limits::DEFAULT, approval.as_ref())
-            .unwrap()
+        match larsal_format::save(
+            &v,
+            &w,
+            None,
+            &mut host,
+            &Limits::DEFAULT,
+            approval.as_ref(),
+            larsal_platform::macos::unix_time,
+        )
+        .unwrap()
         {
             Saved::File(f) => return f.bytes,
             Saved::Ask(a) => approval = Some(a),
@@ -142,7 +158,14 @@ fn opens(bytes: &[u8], password: &str, part: &[u8]) -> bool {
     let mut host = s.host.lock().unwrap();
     let mut approval = None;
     loop {
-        match larsal_format::open(bytes, &c, &mut host, &Limits::DEFAULT, approval.as_ref()) {
+        match larsal_format::open(
+            bytes,
+            &c,
+            &mut host,
+            &Limits::DEFAULT,
+            approval.as_ref(),
+            larsal_platform::macos::unix_time,
+        ) {
             Ok(Opened::Vault(_)) => return true,
             Ok(Opened::Ask(a)) => approval = Some(a),
             Err(_) => return false,
