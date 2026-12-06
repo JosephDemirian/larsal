@@ -161,7 +161,9 @@
   "pq_identity_key": "1ef7577e2044bde8ed90c9da6f39892a78d6bc12d838b08320ae110d8f8d9399",
   "pq_open": "1aa9573a1d416e664189f49083585b1969fa55ea0b16c7a4951a2f0fde4427b9",
   "pq_receiving_key": "d2b56ac944e0989eec3894808070e8897d47bad82d3b905f66a45357c9d35a9d",
-  "pq_signature": "7e603920f68ca73d065e720eb4911293d44c1b95e2ed789c5d061761f4599843"
+  "pq_signature": "7e603920f68ca73d065e720eb4911293d44c1b95e2ed789c5d061761f4599843",
+  "hwkey_cbor": "c31324e1dd449895c3fb32c3630025b17b7af8e39f38484e16af2a5ad5a51dbe",
+  "hwkey_ctaphid": "173238c587524c7208e0d47c538de93c5255a90b1ce0c5e2f1be526e5b5fc331"
  },
  "fuzz_bins": {
   "autotype_match": [
@@ -422,9 +424,23 @@
    "test = false",
    "doc = false",
    "bench = false"
+  ],
+  "hwkey_cbor": [
+   "name = \"hwkey_cbor\"",
+   "path = \"fuzz_targets/hwkey_cbor.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "hwkey_ctaphid": [
+   "name = \"hwkey_ctaphid\"",
+   "path = \"fuzz_targets/hwkey_ctaphid.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
   ]
  },
- "fuzz_cargo_rest_sha256": "a013bdbf22b6ce920672b3b9fcc6f54be848b1b585acc02cfa3c074767798e8d",
+ "fuzz_cargo_rest_sha256": "73c24db7ad695c5c7d8b14a809ccb7074e560e815bdfbb0f3bd390e68dbfc3e8",
  "binaries": {
   "guard-board.dylib": "e5d2cbe53eee2039ad7638cfdb780a9e8634cfa99cf93d7750d4cd7fc56b4b39",
   "swiftlint": "52112ece2dfa99c2442a1367f9a365d43784714cf224c3675bf8bc2f18ebd7c8"

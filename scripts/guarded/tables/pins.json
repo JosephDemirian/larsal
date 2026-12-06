@@ -1,5 +1,5 @@
 {
- "reviewed_commit": "ec52efbf158f3117f16388a0827eeb98a8bf0348",
+ "reviewed_commit": "eab5cab99526ba6b9382a90a3eda62df0d7db5c9",
  "note": "Every row above base. Each hash is the path's git tree or blob hash at the reviewed commit, apart from the rows labelled F-334, whose hash is the one at that round's merge commit. A commit whose hash differs runs that row at base and the run ends NEEDS_REVIEW. A change to this table is part of a story's commit, and its C1 and C2 review it.",
  "reviews": {
   "R2b": {
@@ -151,6 +151,11 @@
    "what": "Pins moved by the picked diff of E7-S6b run 1 (macos/Larsal, macos/Larsal.xcodeproj, macos/LarsalTests) and native-expected.txt 557 19 -> 562 19 (5 new Swift tests); no route, program or need moves; no pin for macos/LarsalRelease.plist (Release only, never built by a native run). Its proof: the lead's two-part run of record of candidate-m34.",
    "source": "commit ec52efbf158f3117f16388a0827eeb98a8bf0348",
    "limits": "Content equality to E7-S6b's reviewed diff, applied by levers/pick_patch.py as a three-way pick from its base 8e3a9d2; not a new review of any grant."
+  },
+  "m35": {
+   "what": "Pins moved by the picked diff of E24-S3d (larsal-ffi, larsal-sshagent, larsal-hwkey, larsal-crypto, Cargo.lock, own_agent.rs, larsal-ffi/Cargo.toml in three needs rows) and the two new fuzz routes hwkey_cbor and hwkey_ctaphid (fuzz_routes, fuzz_bins, fuzz_cargo_rest_sha256), as E24-S3d's private tool copy ran with them; no program, need or Swift count moves. Its proof: the lead's two-part run of record of candidate-m35.",
+   "source": "commit eab5cab99526ba6b9382a90a3eda62df0d7db5c9",
+   "limits": "Content equality to E24-S3d's reviewed diff, applied by levers/pick_patch.py as a three-way pick from its base 8af2ec4; not a new review of any grant."
   }
  },
  "byte_checks": {
@@ -452,10 +457,10 @@
    ]
   },
   "sync:larsal-ffi/autotype": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -463,10 +468,10 @@
    ]
   },
   "sync:larsal-ffi/autotype_typing": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -474,10 +479,10 @@
    ]
   },
   "sync:larsal-ffi/clipboard": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -489,10 +494,10 @@
    ]
   },
   "sync:larsal-ffi/edit": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -500,10 +505,10 @@
    ]
   },
   "sync:larsal-ffi/generator": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -515,20 +520,20 @@
    ]
   },
   "sync:larsal-ffi/key_pages": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-"
    ]
   },
   "sync:larsal-ffi/larsal_ffi": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen. device_key.rs holds the one key route this feature row opens SecurityServer for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d",
     "crates/larsal-platform/src/device_key.rs": "2018b2c6e69210d0df704e3b81b245b4dcb4feba"
@@ -541,10 +546,10 @@
    ]
   },
   "sync:larsal-ffi/new_vault": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -552,10 +557,10 @@
    ]
   },
   "sync:larsal-ffi/option_a": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -566,10 +571,10 @@
    ]
   },
   "sync:larsal-ffi/qr": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -577,10 +582,10 @@
    ]
   },
   "sync:larsal-ffi/qr_wipe": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -588,10 +593,10 @@
    ]
   },
   "sync:larsal-ffi/reports": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -599,10 +604,10 @@
    ]
   },
   "sync:larsal-ffi/session": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -613,10 +618,10 @@
    ]
   },
   "sync:larsal-ffi/ssh": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class /tmp/e9s1-",
@@ -624,10 +629,10 @@
    ]
   },
   "sync:larsal-ffi/vault_settings": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -669,10 +674,10 @@
    ]
   },
   "workspace:larsal-ffi/autotype": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -680,10 +685,10 @@
    ]
   },
   "workspace:larsal-ffi/autotype_typing": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -691,10 +696,10 @@
    ]
   },
   "workspace:larsal-ffi/clipboard": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -706,10 +711,10 @@
    ]
   },
   "workspace:larsal-ffi/edit": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -717,10 +722,10 @@
    ]
   },
   "workspace:larsal-ffi/generator": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -732,20 +737,20 @@
    ]
   },
   "workspace:larsal-ffi/key_pages": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-"
    ]
   },
   "workspace:larsal-ffi/larsal_ffi": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -756,10 +761,10 @@
    ]
   },
   "workspace:larsal-ffi/new_vault": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -767,10 +772,10 @@
    ]
   },
   "workspace:larsal-ffi/option_a": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -781,10 +786,10 @@
    ]
   },
   "workspace:larsal-ffi/qr": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -792,10 +797,10 @@
    ]
   },
   "workspace:larsal-ffi/qr_wipe": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -803,10 +808,10 @@
    ]
   },
   "workspace:larsal-ffi/reports": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -814,10 +819,10 @@
    ]
   },
   "workspace:larsal-ffi/session": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds the test program and session.rs, where new sessions take a private board and shared ones the general board. The two platform files are where the general and private boards are chosen.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c",
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61",
     "crates/larsal-platform/src/clipboard.rs": "7b9cfd1fb2cc01e15dbe37379891de380f8aecc2",
     "crates/larsal-platform/src/macos/pasteboard.rs": "dff2b31a8f8ee7443928274f19108dc25ad72f2d"
    },
@@ -828,10 +833,10 @@
    ]
   },
   "workspace:larsal-ffi/ssh": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class /tmp/e9s1-",
@@ -839,10 +844,10 @@
    ]
   },
   "workspace:larsal-ffi/vault_settings": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "class larsal-session-",
@@ -864,43 +869,43 @@
    ]
   },
   "workspace:larsal-sshagent/agent": {
-   "review": "m30",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-sshagent": "0203938cc31896cfc6b8257a6e115166783ac9f6"
+    "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f"
    },
    "checks": [
     "target-tmp"
    ]
   },
   "workspace:larsal-sshagent/larsal_sshagent": {
-   "review": "m30",
+   "review": "m35",
    "why": "The owner crate holds this program and the code that makes the names its finite class or target/tmp line stands for.",
    "pins": {
-    "crates/larsal-sshagent": "0203938cc31896cfc6b8257a6e115166783ac9f6"
+    "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f"
    },
    "checks": [
     "class /tmp/e9s2u-"
    ]
   },
   "workspace:larsal-sshagent/own_agent": {
-   "review": "m33",
+   "review": "m35",
    "why": "This row holds the sshd no-sandbox line. The test starts /usr/sbin/sshd itself with its private config, own_agent.rs line 1889; the crate tree is what it links. The blob pin names the file so a reader sees it; the tree pin moves with any file in the crate. Every workspace crate it links is pinned too: the five named in the manifests' normal dependencies, walked from larsal-sshagent, and crates/log, which the workspace lane links through larsal-platform's net feature, ureq and ureq-proto. Read from the Cargo.toml files and the proof run's build fingerprints. larsal-server and larsal-proto are in the lock's closure only through larsal-platform's dev-dependencies, so they are not linked. The root Cargo.toml, .cargo/config.toml, Cargo.lock, rust-toolchain.toml and vendor/ choose what those crates are and what third-party code they link: a dependency renamed with package =, a [patch] or a vendored crate's change takes this row to base too. The workspace lane also builds larsal-files, larsal-folders, larsal-hwkey, larsal-proto, larsal-qr, larsal-server, larsal-share and uniffi-bindgen, which no other row pins, and a build script in one can rewrite this program's bytes, so they are pinned here too.",
    "pins": {
-    "crates/larsal-sshagent": "0203938cc31896cfc6b8257a6e115166783ac9f6",
-    "crates/larsal-sshagent/tests/own_agent.rs": "a4de654a12b7a1c92b69329f3120297c9dd6405b",
+    "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f",
+    "crates/larsal-sshagent/tests/own_agent.rs": "79b5f31fac3e4439700f361d8472438464e57bdd",
     "crates/larsal-core": "4c991014e8bd2be10983734704fde3a3cf079b67",
-    "crates/larsal-crypto": "024877aadcaf3b565bdf1c3c0f97db932581f060",
+    "crates/larsal-crypto": "58753a1177f43d6ae7a7a51e3b509eead35fe22b",
     "crates/larsal-format": "39366d856ff6c712a7945aebdd91042d16ad8a6c",
     "crates/larsal-model": "255b63b7309c34c9d5e3f49ed65bba0acfb6ce25",
     "crates/larsal-platform": "c9accfb2f13d2e62ec892e1ae48b2758115af729",
     "crates/log": "efbf07781cc71f04015826a647fafc4e9dd11171",
     "Cargo.toml": "5e973951bae69b8ebc87425281ada0fab4ce922b",
     ".cargo/config.toml": "785b10eab773acbb46881e08aa60489dc2ebe860",
-    "Cargo.lock": "ed951bc581bda2e4252446f9575746aed6fb4c9c",
+    "Cargo.lock": "a195b524c5dfa22b994a1db39daebb6c1db69678",
     "rust-toolchain.toml": "9ec55b3b621dbc75fc68817cd51b96e407d3c94c",
     "vendor": "30df6ac8361344497cc492e2ef3290eb56dcc782",
-    "crates/larsal-hwkey": "22c2a8fab3cd1533b9af4d66a87eadedaf495266",
+    "crates/larsal-hwkey": "58738a1dcc610bc2e1accaa38930f1f89d47c92a",
     "crates/larsal-proto": "93829a3ceafe9a0218795e23a445c60ea8bbcf38",
     "crates/larsal-server": "6bf78a49258fcbb4f411e8c8d143e4ea54e6e1e1",
     "crates/larsal-share": "36fcf52fec03f7c0fde66116ba73b1094caf029c",
@@ -927,12 +932,12 @@
    ]
   },
   "workspace:larsal-cli/fil02": {
-   "review": "m33",
+   "review": "m35",
    "why": "The owner crate holds fil02.rs, which runs larsal encrypt and decrypt under pty with demo files and its own TMPDIR scratch folders; larsal-files is the code it drives; larsal-ffi is its dev-dependency for the app-path round trip. The cli test starts larsal under pty and sh, which the guard does not reach, so this pin is what holds there.",
    "pins": {
     "crates/larsal-cli": "ead1508b109b57fb670dcd288937b62bf292d41f",
     "crates/larsal-files": "ddfa083651dcbfaa556a2d2e0b05fad2ba75c071",
-    "crates/larsal-ffi": "c8f24d837f02b15f81ba9c3d1023fad380fe918c"
+    "crates/larsal-ffi": "2f1a1d3a837408843295d52f59dc95e369dd3a61"
    },
    "checks": [
     "no-nsapplication",
@@ -963,33 +968,33 @@
    }
   },
   "workspace:larsal-sshagent/agent_wipe": {
-   "review": "m30",
+   "review": "m35",
    "why": "C2-F1's probe allocator (Checker 2 of E24-S3a): demo keys from ssh-keygen in target/tmp, an agent socket in the run's TMPDIR, no network, no pasteboard",
    "checks": [
     "target-tmp"
    ],
    "pins": {
-    "crates/larsal-sshagent": "0203938cc31896cfc6b8257a6e115166783ac9f6"
+    "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f"
    }
   },
   "workspace:larsal-sshagent/random_down": {
-   "review": "m30",
+   "review": "m35",
    "why": "C2-F2's seam that breaks the OS random source: demo keys from ssh-keygen in target/tmp, no files elsewhere, no network, no pasteboard",
    "checks": [
     "target-tmp"
    ],
    "pins": {
-    "crates/larsal-sshagent": "0203938cc31896cfc6b8257a6e115166783ac9f6"
+    "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f"
    }
   },
   "needs:xctest-loopback-in": {
-   "review": "m34",
+   "review": "m35",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
     "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
     "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
-    "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
+    "crates/larsal-ffi/Cargo.toml": "b4578c32b2e475dfc86cb9e3ae5220068f50dae9",
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-sync/src/test_server.rs": "ff8ea88e3a3af25210bf2d6ad2002c2305542716",
@@ -998,13 +1003,13 @@
    }
   },
   "needs:xctest-loopback-out": {
-   "review": "m34",
+   "review": "m35",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
     "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
     "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
-    "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
+    "crates/larsal-ffi/Cargo.toml": "b4578c32b2e475dfc86cb9e3ae5220068f50dae9",
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/sync.rs": "14769bd6fa32adc0da02d11af225c22309e05ee2",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
@@ -1013,14 +1018,14 @@
    }
   },
   "needs:xctest-securityserver": {
-   "review": "m34",
+   "review": "m35",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
     "macos/LarsalTests": "09a70cad35a0651962bbb0ee897ba15d6eb1c732",
     "macos/Larsal": "de0576b7c6a20e8333380f88fe8b854e88eab749",
     "macos/Larsal.xcodeproj": "ad63f35e18e406d1d1cc1d2b497935d91c964d7f",
-    "crates/larsal-ffi/Cargo.toml": "b0643a50f3cb3311835e548839fc36850ae27301",
+    "crates/larsal-ffi/Cargo.toml": "b4578c32b2e475dfc86cb9e3ae5220068f50dae9",
     "crates/larsal-ffi/src/sync.rs": "14769bd6fa32adc0da02d11af225c22309e05ee2",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-platform/src/device_key.rs": "2018b2c6e69210d0df704e3b81b245b4dcb4feba",
