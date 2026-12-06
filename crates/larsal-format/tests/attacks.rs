@@ -187,13 +187,13 @@ fn at_a02_version_3_header_byte_sweep() {
         ..Default::default()
     };
     assert!(
-        larsal_format::open(&file, &creds, &mut host(), &L, None).is_ok(),
+        larsal_format::open(&file, &creds, &mut host(), &L, None, clock).is_ok(),
         "control"
     );
     for at in 0..222 {
         let mut f = file.clone();
         f[at] ^= 0x01;
-        match larsal_format::open(&f, &creds, &mut host(), &L, None) {
+        match larsal_format::open(&f, &creds, &mut host(), &L, None, clock) {
             Ok(larsal_format::Opened::Ask(_)) | Err(_) => {}
             Ok(larsal_format::Opened::Vault(_)) => panic!("byte {at} was accepted"),
         }
@@ -516,4 +516,12 @@ fn at_a12_key_file_attacks() {
     let dtd = [b"<!DOCTYPE KeyFile>".to_vec(), doc("4D8D274F", data)].concat();
     assert_eq!(key(dtd), Err(Error::KeyFile(KeyFileReason::Dtd)));
     assert_eq!(key(Vec::new()), Err(Error::KeyFile(KeyFileReason::Empty)));
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

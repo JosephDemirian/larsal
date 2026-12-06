@@ -131,12 +131,12 @@ fn save_bytes(v: &Vault) -> Result<Vec<u8>, String> {
         ..Credentials::default()
     };
     let mut h = host();
-    match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None)
+    match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None, clock)
         .map_err(|e| format!("{e:?}"))?
     {
         Saved::File(f) => Ok(f.bytes),
         Saved::Ask(r) => {
-            match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r))
+            match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r), clock)
                 .map_err(|e| format!("{e:?}"))?
             {
                 Saved::File(f) => Ok(f.bytes),
@@ -152,7 +152,7 @@ fn rt(v: &Vault) -> Vault {
         password: Some(&p),
         ..Credentials::default()
     };
-    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap() {
         Opened::Vault(o) => o.vault,
         Opened::Ask(_) => panic!("asked"),
     }
@@ -1083,4 +1083,12 @@ fn x4_moved_within_t_the_deletion_reaches() {
         settle(&mut a, &mut b, kind, 20);
         assert!(!has(&a, E) && !has(&b, E), "{kind:?}");
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

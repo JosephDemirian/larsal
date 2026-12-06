@@ -72,7 +72,14 @@ fn demo(
         key_file: kf.as_ref(),
         ..Default::default()
     };
-    let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host(), &Limits::DEFAULT, None) else {
+    let Ok(Opened::Vault(v)) = open(
+        &file,
+        &creds,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        write_common::clock,
+    ) else {
         panic!("{name} opens")
     };
     let Ok(Open::Opened(p)) = open_payload(&file, &creds, &mut host(), &Limits::DEFAULT, None)

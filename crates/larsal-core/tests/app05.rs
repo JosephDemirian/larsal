@@ -753,7 +753,7 @@ fn file_of(v: &Vault) -> Vec<u8> {
         ..Default::default()
     };
     let Saved::File(f) =
-        larsal_format::save(v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::save(v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -767,7 +767,7 @@ fn open(bytes: &[u8]) -> Vault {
         ..Default::default()
     };
     let Opened::Vault(o) =
-        larsal_format::open(bytes, &creds, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(bytes, &creds, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -2119,4 +2119,12 @@ fn e11s6_a_name_that_cannot_be_compared_is_refused() {
         &s.path("w.old.larsalvault")
     ));
     assert!(!storage::same_entry(&vault, &s.path("w.larsalvault")));
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

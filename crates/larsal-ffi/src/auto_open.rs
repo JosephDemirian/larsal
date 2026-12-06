@@ -346,6 +346,7 @@ mod tests {
                 &mut host,
                 &Limits::DEFAULT,
                 approval,
+                larsal_platform::macos::unix_time,
             )
         };
         let saved = match save(None) {

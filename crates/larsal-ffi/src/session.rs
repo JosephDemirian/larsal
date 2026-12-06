@@ -888,8 +888,14 @@ impl Session {
             hardware_key: part.as_deref(),
         };
         let mut host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
-        let result =
-            larsal_format::open(&bytes, &credentials, &mut host, &Limits::DEFAULT, approval);
+        let result = larsal_format::open(
+            &bytes,
+            &credentials,
+            &mut host,
+            &Limits::DEFAULT,
+            approval,
+            larsal_platform::macos::unix_time,
+        );
         drop(host);
         match result {
             Ok(Opened::Vault(opened)) => {

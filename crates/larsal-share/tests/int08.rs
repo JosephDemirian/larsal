@@ -315,10 +315,11 @@ fn t07_int08_5_export_writes_beside_the_vault_and_fails_without_the_folder() {
     let c = container::build(id(0x20), true, &v, NOW).unwrap();
     let pw = secret(SHARE_PASSWORD);
     let to = settings::resolve("~/team.larsalvault", Some(&vault_file)).unwrap();
-    let e = container::write_file(&to, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap_err();
+    let e =
+        container::write_file(&to, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap_err();
     assert_eq!(e, Error::Io(std::io::ErrorKind::NotFound));
     std::fs::create_dir(d.path("~")).unwrap();
-    container::write_file(&to, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&to, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     assert!(d.path("~/team.larsalvault").is_file());
 }
 
@@ -342,8 +343,17 @@ fn int08_39_debug_and_errors_hold_no_password_or_path() {
     let c = container::build(id(0x20), true, &v, NOW).unwrap();
     let d = Dir::new("t62");
     let p = d.path("team.larsalvault");
-    container::write_file(&p, &c, &s.password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
-    let wrong = container::open_file(&p, &secret("other"), &mut host(), &Limits::DEFAULT);
+    container::write_file(
+        &p,
+        &c,
+        &s.password,
+        &mut host(),
+        &Limits::DEFAULT,
+        &[],
+        clock,
+    )
+    .unwrap();
+    let wrong = container::open_file(&p, &secret("other"), &mut host(), &Limits::DEFAULT, clock);
     let e = wrong.unwrap_err();
     for text in [format!("{e}"), format!("{e:?}")] {
         assert!(
@@ -403,13 +413,20 @@ fn team_container(v: &larsal_model::Vault, keep: bool, password: &str) -> Vec<u8
         &mut host(),
         &Limits::DEFAULT,
         &[],
+        clock,
     )
     .unwrap();
     std::fs::read(p).unwrap()
 }
 
 fn open(bytes: &[u8], password: &str) -> Result<larsal_format::OpenedVault, Error> {
-    container::open(bytes, &secret(password), &mut host(), &Limits::DEFAULT)
+    container::open(
+        bytes,
+        &secret(password),
+        &mut host(),
+        &Limits::DEFAULT,
+        clock,
+    )
 }
 
 #[test]
@@ -425,6 +442,7 @@ fn t08_int08_6_empty_share_password_is_a_password_part() {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     );
     assert_eq!(none.err(), Some(larsal_format::Error::NoCredentials));
     // The share key has exactly the one password part: SHA-256("").
@@ -458,10 +476,10 @@ fn t46_int08_28_signed_suffix_still_gets_an_unsigned_container() {
     let d = Dir::new("t46");
     let p = d.path(&name);
     let pw = secret(SHARE_PASSWORD);
-    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     let bytes = std::fs::read(&p).unwrap();
     assert_eq!(bytes.get(..4), Some(&[0x03, 0xD9, 0xA2, 0x9A][..]));
-    let o = container::open_file(&p, &pw, &mut host(), &Limits::DEFAULT).unwrap();
+    let o = container::open_file(&p, &pw, &mut host(), &Limits::DEFAULT, clock).unwrap();
     assert_eq!(o.vault.root.name, "Team");
     assert_eq!(titles(&o.vault.root), ["Mail", "Bank"]);
 }
@@ -477,14 +495,14 @@ fn t11_int08_8_int08_12_container_content_and_mode_0600() {
     std::fs::write(&p, b"old").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     let pw = secret(SHARE_PASSWORD);
-    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     assert_eq!(
         std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
         0o600
     );
     let bytes = std::fs::read(&p).unwrap();
     assert_eq!(bytes.get(..4), Some(&[0x03, 0xD9, 0xA2, 0x9A][..]));
-    let o = container::open_file(&p, &pw, &mut host(), &Limits::DEFAULT).unwrap();
+    let o = container::open_file(&p, &pw, &mut host(), &Limits::DEFAULT, clock).unwrap();
     let w = &o.vault;
     assert_eq!(w.meta.name, "Team");
     assert!(!w.meta.recycle_bin_enabled);
@@ -505,7 +523,7 @@ fn t11_int08_8_int08_12_container_content_and_mode_0600() {
     std::fs::write(&target, b"keep").unwrap();
     let link = d.path("link.larsalvault");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    container::write_file(&link, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&link, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
     assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(
@@ -573,6 +591,7 @@ fn t55_int08_33_share_items_below_the_root_are_dropped_on_read() {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     ) else {
         panic!("saved")
     };
@@ -807,13 +826,13 @@ fn t27_int08_16_int08_6_wrong_share_password() {
 fn int08_16_missing_or_unreadable_file_gives_the_system_reason() {
     let d = Dir::new("io");
     let pw = secret(SHARE_PASSWORD);
-    let missing = container::open_file(&d.path("none"), &pw, &mut host(), &Limits::DEFAULT);
+    let missing = container::open_file(&d.path("none"), &pw, &mut host(), &Limits::DEFAULT, clock);
     assert_eq!(
         missing.unwrap_err(),
         Error::Io(std::io::ErrorKind::NotFound)
     );
     // A folder, not a regular file, is refused before any read.
-    let folder = container::open_file(&d.0, &pw, &mut host(), &Limits::DEFAULT);
+    let folder = container::open_file(&d.0, &pw, &mut host(), &Limits::DEFAULT, clock);
     assert_eq!(
         folder.unwrap_err(),
         Error::Io(std::io::ErrorKind::InvalidInput)
@@ -888,7 +907,7 @@ fn t58_at_a05_kdf_cost_refused_without_a_question() {
     };
     let pw = secret(SHARE_PASSWORD);
     assert_eq!(
-        container::open(&file, &pw, &mut host(), &low).unwrap_err(),
+        container::open(&file, &pw, &mut host(), &low, clock).unwrap_err(),
         Error::Vault(larsal_format::Error::TooLarge(Limit::KdfCost))
     );
 }
@@ -914,7 +933,7 @@ fn t59_at_a06_zip_entry_stops_at_the_vault_file_limit() {
     };
     let pw = secret(SHARE_PASSWORD);
     assert_eq!(
-        container::open(&z, &pw, &mut host(), &small).unwrap_err(),
+        container::open(&z, &pw, &mut host(), &small, clock).unwrap_err(),
         Error::Vault(larsal_format::Error::TooLarge(Limit::TotalFile))
     );
     let tiny = Limits {
@@ -922,7 +941,7 @@ fn t59_at_a06_zip_entry_stops_at_the_vault_file_limit() {
         ..Limits::DEFAULT
     };
     assert_eq!(
-        container::open(&z, &pw, &mut host(), &tiny).unwrap_err(),
+        container::open(&z, &pw, &mut host(), &tiny, clock).unwrap_err(),
         Error::Vault(larsal_format::Error::TooLarge(Limit::TotalFile))
     );
     // A bomb that lies about its size: 256 MiB of zeros declared as 1 KiB
@@ -1080,7 +1099,7 @@ fn at_a08_hostile_document_inside_a_container_is_handled() {
     let want: [Option<F>; 11] = WANT_A08;
     for (i, d) in docs.iter().enumerate() {
         let f = seal_v3(d, SHARE_PASSWORD);
-        let got = container::open(&f, &pw, &mut host(), &small);
+        let got = container::open(&f, &pw, &mut host(), &small, clock);
         match &got {
             Ok(o) => {
                 opened += 1;
@@ -1100,7 +1119,7 @@ fn at_a08_hostile_document_inside_a_container_is_handled() {
     // The same through a zip container.
     let f = seal_v3(&docs[1], SHARE_PASSWORD);
     let z = zip(&[member(VAULT_ENTRY, &f, true)]);
-    let o = container::open(&z, &pw, &mut host(), &small).unwrap();
+    let o = container::open(&z, &pw, &mut host(), &small, clock).unwrap();
     assert_eq!(larsal_model::invariants::check(&o.vault), Ok(()));
 }
 
@@ -1246,8 +1265,8 @@ fn f140_int08_13_planted_reference_takes_no_value_from_outside_the_share() {
     let d = Dir::new("planted");
     let p = d.path("team.larsalvault");
     let password = secret(SHARE_PASSWORD);
-    container::write_file(&p, &c, &password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
-    let opened = container::open_file(&p, &password, &mut host(), &Limits::DEFAULT).unwrap();
+    container::write_file(&p, &c, &password, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
+    let opened = container::open_file(&p, &password, &mut host(), &Limits::DEFAULT, clock).unwrap();
     let c = &opened.vault;
     for (i, text) in planted.iter().enumerate() {
         let e = find(c, id(n(i)));
@@ -1285,6 +1304,7 @@ fn t22_int08_14_container_takes_the_source_encryption() {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     ) else {
         panic!("V saved")
     };
@@ -1353,7 +1373,15 @@ fn int08_14_failed_write_leaves_the_file_unchanged() {
     let p = d.path("team.larsalvault");
     std::fs::write(&p, b"old").unwrap();
     std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let r = container::write_file(&p, &c, &secret("x"), &mut host(), &Limits::DEFAULT, &[]);
+    let r = container::write_file(
+        &p,
+        &c,
+        &secret("x"),
+        &mut host(),
+        &Limits::DEFAULT,
+        &[],
+        clock,
+    );
     std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
         r.unwrap_err(),
@@ -1403,7 +1431,7 @@ fn at_a10_the_share_container_parser_never_blows_up_on_hostile_bytes() {
     hostile.root.groups.push(planted);
     let d = Dir::new("a10");
     let p = d.path("nested.larsalvault");
-    container::write_file(&p, &hostile, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&p, &hostile, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     let nested = std::fs::read(&p).unwrap();
     let raw = larsal_format::open(
         &nested,
@@ -1411,6 +1439,7 @@ fn at_a10_the_share_container_parser_never_blows_up_on_hostile_bytes() {
         &mut host(),
         &small,
         None,
+        clock,
     );
     let Ok(larsal_format::Opened::Vault(raw)) = raw else {
         panic!("the seed opens");
@@ -1419,7 +1448,7 @@ fn at_a10_the_share_container_parser_never_blows_up_on_hostile_bytes() {
     for n in [0x34, 0x35] {
         assert!(item(raw.vault.root.find_group(id(n)).unwrap()), "seed");
     }
-    let opened = container::open(&nested, &pw, &mut host(), &small).unwrap();
+    let opened = container::open(&nested, &pw, &mut host(), &small, clock).unwrap();
     for n in [0x34, 0x35] {
         assert!(
             !item(opened.vault.root.find_group(id(n)).unwrap()),
@@ -1449,7 +1478,7 @@ fn at_a10_the_share_container_parser_never_blows_up_on_hostile_bytes() {
                 }
                 _ => bytes.extend((0..(next() % 64)).map(|_| (next() & 0xFF) as u8)),
             }
-            if let Ok(o) = container::open(&bytes, &pw, &mut host(), &small) {
+            if let Ok(o) = container::open(&bytes, &pw, &mut host(), &small, clock) {
                 assert_eq!(larsal_model::invariants::check(&o.vault), Ok(()));
                 for g in o.vault.root.subtree().into_iter().skip(1) {
                     assert!(
@@ -1496,7 +1525,7 @@ fn at_i06_a_container_is_written_owner_only_0600() {
     std::fs::write(&p, b"old").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     let pw = secret(SHARE_PASSWORD);
-    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     assert_eq!(
         std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1505,7 +1534,7 @@ fn at_i06_a_container_is_written_owner_only_0600() {
     std::fs::write(&target, b"keep").unwrap();
     let link = d.path("link.larsalvault");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    container::write_file(&link, &c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&link, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
     assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(
@@ -1522,7 +1551,7 @@ fn int08_34_a_share_replaces_only_its_own_container() {
     let p = d.path("team.larsalvault");
     let pw = secret(SHARE_PASSWORD);
     let look = |record: Option<&str>| {
-        container::look(&p, &pw, &mut host(), &Limits::DEFAULT, record).map(|_| ())
+        container::look(&p, &pw, &mut host(), &Limits::DEFAULT, record, clock).map(|_| ())
     };
     let refused = Err(Error::NotThisShare);
     assert_eq!(look(None), Ok(()), "nothing there");
@@ -1539,7 +1568,7 @@ fn int08_34_a_share_replaces_only_its_own_container() {
     // A vault under the share password that is no container (INT-08.12): the
     // recycle bin on, or its own name.
     let write = |c: &larsal_model::Vault| {
-        container::write_file(&p, c, &pw, &mut host(), &Limits::DEFAULT, &[]).unwrap()
+        container::write_file(&p, c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap()
     };
     let mut c = container::build(id(0x20), true, &v(), NOW).unwrap();
     write(&c);
@@ -1570,9 +1599,9 @@ fn int08_34_a_share_replaces_only_its_own_container() {
         ..Limits::DEFAULT
     };
     let head = larsal_share::run::hex(&larsal_share::run::head(&file));
-    assert!(container::look(&p, &pw, &mut host(), &low, Some(&head)).is_ok());
+    assert!(container::look(&p, &pw, &mut host(), &low, Some(&head), clock).is_ok());
     assert_eq!(
-        container::look(&p, &pw, &mut host(), &low, None).map(|_| ()),
+        container::look(&p, &pw, &mut host(), &low, None, clock).map(|_| ()),
         refused
     );
     // Not a regular file, a link included even to this share's own container.
@@ -1604,10 +1633,19 @@ fn int08_34_a_write_after_a_look_needs_what_the_look_saw() {
     let pw = secret(SHARE_PASSWORD);
     let c = container::build(id(0x20), true, &v(), NOW).unwrap();
     let write = |looked: &container::Looked| {
-        container::write_share(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[], looked)
+        container::write_share(
+            &p,
+            &c,
+            &pw,
+            &mut host(),
+            &Limits::DEFAULT,
+            &[],
+            looked,
+            clock,
+        )
     };
     // Nothing there at the look; a file there at the write.
-    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None).unwrap();
+    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None, clock).unwrap();
     std::fs::write(&p, "planted").unwrap();
     assert_eq!(
         write(&looked).unwrap_err(),
@@ -1616,11 +1654,11 @@ fn int08_34_a_write_after_a_look_needs_what_the_look_saw() {
     assert_eq!(std::fs::read(&p).unwrap(), b"planted");
     // Nothing moved: written.
     std::fs::remove_file(&p).unwrap();
-    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None).unwrap();
+    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None, clock).unwrap();
     let head = write(&looked).unwrap();
     assert_eq!(larsal_share::run::head(&std::fs::read(&p).unwrap()), head);
     // A container at the look, changed before the write.
-    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None).unwrap();
+    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None, clock).unwrap();
     std::fs::write(&p, "changed").unwrap();
     assert_eq!(
         write(&looked).unwrap_err(),
@@ -1630,11 +1668,19 @@ fn int08_34_a_write_after_a_look_needs_what_the_look_saw() {
     // Taken away before the write.
     let other = team_container(&v(), true, SHARE_PASSWORD);
     std::fs::write(&p, &other).unwrap();
-    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None).unwrap();
+    let looked = container::look(&p, &pw, &mut host(), &Limits::DEFAULT, None, clock).unwrap();
     std::fs::remove_file(&p).unwrap();
     assert_eq!(
         write(&looked).unwrap_err(),
         Error::Io(std::io::ErrorKind::AlreadyExists)
     );
     assert!(!p.exists());
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

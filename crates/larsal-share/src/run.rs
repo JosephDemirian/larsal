@@ -16,8 +16,8 @@ use larsal_core::merge::{ChangeKind, Kind, Options, merge};
 use larsal_core::recycle;
 use larsal_crypto::kdf::{CostReport, Host};
 use larsal_crypto::secret::SecretString;
-use larsal_format::Saved;
 use larsal_format::limits::Limits;
+use larsal_format::{Clock, Saved};
 use larsal_model::{Kdf, Time, Uuid, Vault};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -267,7 +267,8 @@ pub fn merge_into(
 /// fresh random key with one AES-KDF round, so there is no key work of
 /// note; nothing is written. What the merge did, and the merged copy when
 /// it changed something (F-165: the caller swaps it in, so the merge never
-/// runs under the session lock); a merge that changes nothing passes.
+/// runs under the session lock); a merge that changes nothing passes. The
+/// save reads `clock` (B17).
 ///
 /// # Errors
 /// [`Error::Vault`] with the save's reason (`TooLarge` names the limit);
@@ -278,6 +279,7 @@ pub fn fits(
     container: &Vault,
     now: Time,
     host: &mut Host,
+    clock: Clock,
 ) -> Result<(Imported, Option<Vault>), Error> {
     let got = merge_into(&mut copy, group, container, now)?;
     if !got.changed {
@@ -294,7 +296,7 @@ pub fn fits(
     let key = crate::container::credentials(&password);
     let limits = Limits::DEFAULT;
     let mut save = |approval: Option<&CostReport>| {
-        larsal_format::save(&copy, &key, None, host, &limits, approval).map_err(Error::Vault)
+        larsal_format::save(&copy, &key, None, host, &limits, approval, clock).map_err(Error::Vault)
     };
     if let Saved::Ask(report) = save(None)? {
         save(Some(&report))?;

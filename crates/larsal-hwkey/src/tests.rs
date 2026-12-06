@@ -682,6 +682,7 @@ fn save_with(hw: &HardwareKey<SimBus>) -> Result<Vec<u8>, Error> {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     )?;
     match saved {
         Saved::File(file) => Ok(file.bytes),
@@ -691,7 +692,14 @@ fn save_with(hw: &HardwareKey<SimBus>) -> Result<Vec<u8>, Error> {
 
 fn open_with(file: &[u8], hw: &HardwareKey<SimBus>) -> Result<(), Error> {
     let p = SecretString::new("demo-pass".to_owned());
-    match larsal_format::open(file, &creds(&p, hw), &mut host(), &Limits::DEFAULT, None)? {
+    match larsal_format::open(
+        file,
+        &creds(&p, hw),
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        clock,
+    )? {
         Opened::Vault(_) => Ok(()),
         Opened::Ask(_) => panic!("1 AES-KDF round never asks"),
     }
@@ -746,4 +754,12 @@ fn t35_at_h03_key_missing_or_removed() {
     let hw = key(vec![gone], 0, Slot::Two);
     assert_eq!(save_with(&hw).unwrap_err(), missing);
     assert_eq!(hw.bus.dev(0).writes().len(), 3);
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

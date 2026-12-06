@@ -90,7 +90,8 @@ fn child() {
             };
             let mut host = format_common::host();
             let opened =
-                larsal_format::open(&file, &creds, &mut host, &Limits::DEFAULT, None).unwrap();
+                larsal_format::open(&file, &creds, &mut host, &Limits::DEFAULT, None, clock)
+                    .unwrap();
             drop(opened);
             return;
         }
@@ -388,4 +389,12 @@ fn f041_attachment_content_charged_once_held() {
         + 100
         + 3;
     budget_edge_pool(&xml, &[&used, &unused], need);
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

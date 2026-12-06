@@ -11,7 +11,7 @@ use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_format::detect::SIGNATURE_1;
 use larsal_format::keys::Credentials;
 use larsal_format::limits::{Limit, Limits};
-use larsal_format::{Opened, OpenedVault, Saved};
+use larsal_format::{Clock, Opened, OpenedVault, Saved};
 use larsal_model::custom_data::same_key;
 use larsal_model::settings::Compression;
 use larsal_model::{DeletedObject, Group, Icon, Time, Uuid, Vault};
@@ -50,7 +50,8 @@ pub fn credentials(password: &SecretString) -> Credentials<'_> {
 /// (AT-A06); the vault is read under `limits` (FMT-08.12, AT-A08); a KDF
 /// cost in the ask band is refused like one above a ceiling, without a
 /// question and before any key work (AT-A05). Every share item below the
-/// container's root is dropped (INT-08.33).
+/// container's root is dropped (INT-08.33). The open time comes from `clock`
+/// (B17).
 ///
 /// # Errors
 /// [`Error::NotShare`] (MI08-04) or [`Error::Vault`] (MI08-02).
@@ -59,6 +60,7 @@ pub fn open(
     password: &SecretString,
     host: &mut Host,
     limits: &Limits,
+    clock: Clock,
 ) -> Result<OpenedVault, Error> {
     let zipped;
     let vault_file = match file.first_chunk::<4>() {
@@ -69,14 +71,20 @@ pub fn open(
         }
         _ => return Err(Error::NotShare(NotShare::UnknownKind)),
     };
-    let mut opened =
-        match larsal_format::open(vault_file, &credentials(password), host, limits, None) {
-            Ok(Opened::Vault(v)) => *v,
-            Ok(Opened::Ask(_)) => {
-                return Err(Error::Vault(larsal_format::Error::TooLarge(Limit::KdfCost)));
-            }
-            Err(e) => return Err(Error::Vault(e)),
-        };
+    let mut opened = match larsal_format::open(
+        vault_file,
+        &credentials(password),
+        host,
+        limits,
+        None,
+        clock,
+    ) {
+        Ok(Opened::Vault(v)) => *v,
+        Ok(Opened::Ask(_)) => {
+            return Err(Error::Vault(larsal_format::Error::TooLarge(Limit::KdfCost)));
+        }
+        Err(e) => return Err(Error::Vault(e)),
+    };
     for g in &mut opened.vault.root.groups {
         strip(g, None);
     }
@@ -94,8 +102,9 @@ pub fn open_file(
     password: &SecretString,
     host: &mut Host,
     limits: &Limits,
+    clock: Clock,
 ) -> Result<OpenedVault, Error> {
-    open(&read_file(path)?, password, host, limits)
+    open(&read_file(path)?, password, host, limits, clock)
 }
 
 /// The bytes of the file at `path` for [`open`]: a file that is not
@@ -258,7 +267,8 @@ fn used_icons(root: &Group) -> HashSet<Uuid> {
 /// Returns [`crate::run::head`] of the bytes written, so the writer's own
 /// export is never imported back (INT-08.17). The file of a path in `keep`
 /// (the open vaults' files and their backups) is never replaced: checked
-/// after the KDF, in the folder the write uses (INT-08.34, F-162).
+/// after the KDF, in the folder the write uses (INT-08.34, F-162). The save
+/// time comes from `clock` (B17).
 ///
 /// # Errors
 /// [`Error::Vault`] from the writer; [`Error::Io`] with the system's
@@ -271,8 +281,9 @@ pub fn write_file(
     host: &mut Host,
     limits: &Limits,
     keep: &[PathBuf],
+    clock: Clock,
 ) -> Result<[u8; 32], Error> {
-    let bytes = file_bytes(container, password, host, limits)?;
+    let bytes = file_bytes(container, password, host, limits, clock)?;
     storage::write_export_except(path, &bytes, keep).map_err(|e| Error::Io(e.kind()))?;
     Ok(crate::run::head(&bytes))
 }
@@ -288,7 +299,7 @@ pub struct Looked(Option<storage::Stamp>);
 /// last container this share wrote (hex), or when it opens with the share key
 /// and has a container's shape (INT-08.12), so the other side's rewrite is
 /// kept. Anything else is refused before the KDF: a link, a folder, a FIFO, a
-/// file that does not open.
+/// file that does not open. A container is opened with `clock` (B17).
 ///
 /// # Errors
 /// [`Error::NotThisShare`] (MI08-26); [`Error::Io`] with the system's reason
@@ -299,10 +310,11 @@ pub fn look(
     host: &mut Host,
     limits: &Limits,
     record: Option<&str>,
+    clock: Clock,
 ) -> Result<Looked, Error> {
     let seen = storage::stamp(path).map_err(|e| Error::Io(e.kind()))?;
     if seen.is_some_and(|s| {
-        s.kind != storage::NodeType::File || !ours(path, password, host, limits, record)
+        s.kind != storage::NodeType::File || !ours(path, password, host, limits, record, clock)
     }) {
         return Err(Error::NotThisShare);
     }
@@ -311,11 +323,12 @@ pub fn look(
 
 /// The only write a share's export makes: [`write_file`], and what `looked`
 /// saw must still be there at the rename, in the folder the write uses
-/// (INT-08.34).
+/// (INT-08.34). The save time comes from `clock` (B17).
 ///
 /// # Errors
 /// [`Error::Io`] with `AlreadyExists` when the file changed after the look;
 /// else as [`write_file`]. On any error the file at `path` is unchanged.
+#[allow(clippy::too_many_arguments)]
 pub fn write_share(
     path: &Path,
     container: &Vault,
@@ -324,8 +337,9 @@ pub fn write_share(
     limits: &Limits,
     keep: &[PathBuf],
     looked: &Looked,
+    clock: Clock,
 ) -> Result<[u8; 32], Error> {
-    let bytes = file_bytes(container, password, host, limits)?;
+    let bytes = file_bytes(container, password, host, limits, clock)?;
     storage::write_export_if(path, &bytes, keep, &|now| now == looked.0)
         .map_err(|e| Error::Io(e.kind()))?;
     Ok(crate::run::head(&bytes))
@@ -340,12 +354,13 @@ fn ours(
     host: &mut Host,
     limits: &Limits,
     record: Option<&str>,
+    clock: Clock,
 ) -> bool {
     let Ok(bytes) = read_file(path) else {
         return false;
     };
     record == Some(crate::run::hex(&crate::run::head(&bytes)).as_str())
-        || open(&bytes, password, host, limits).is_ok_and(|o| {
+        || open(&bytes, password, host, limits, clock).is_ok_and(|o| {
             !o.vault.meta.recycle_bin_enabled && o.vault.meta.name == o.vault.root.name
         })
 }
@@ -356,10 +371,12 @@ fn file_bytes(
     password: &SecretString,
     host: &mut Host,
     limits: &Limits,
+    clock: Clock,
 ) -> Result<Vec<u8>, Error> {
     let key = credentials(password);
     let mut save = |approval: Option<&CostReport>| {
-        larsal_format::save(container, &key, None, host, limits, approval).map_err(Error::Vault)
+        larsal_format::save(container, &key, None, host, limits, approval, clock)
+            .map_err(Error::Vault)
     };
     let saved = match save(None)? {
         Saved::Ask(report) => save(Some(&report))?,

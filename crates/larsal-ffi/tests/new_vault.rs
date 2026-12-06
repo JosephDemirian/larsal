@@ -69,7 +69,14 @@ fn reopen(
         key_file: k.as_ref(),
         hardware_key: None,
     };
-    match open(&bytes, &creds, &mut host(), &Limits::DEFAULT, None)? {
+    match open(
+        &bytes,
+        &creds,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    )? {
         Opened::Vault(v) => Ok(v.vault),
         Opened::Ask(_) => panic!("asked"),
     }
@@ -610,4 +617,61 @@ fn app07_11_meter_match_show_and_generate() {
     let value = w.generate().unwrap();
     assert!(!value.is_empty());
     assert_eq!((w.password(), w.repeat()), (value.clone(), value));
+}
+
+/// E20-S2 (B17): the app passes the system clock to every save. A vault the
+/// wizard makes (wizard.rs) and the same vault saved with Save As
+/// (saving.rs) each carry a `_LAST_MODIFIED` (FMT-14.18 (c)) between this
+/// test's own clock readings taken before and after the save, so neither
+/// passes a fixed or a wrong clock.
+#[test]
+fn e20_s2_b17_the_app_saves_with_the_system_clock() {
+    let unix = || {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(d.as_secs()).unwrap()
+    };
+    let between = |path: &Path, before: i64, after: i64| {
+        let v = reopen(path, Some("4v8Nq2LmZ7rT1xKc9WbP"), None).unwrap();
+        let saved = v.meta.custom_data.get("_LAST_MODIFIED").unwrap().to_owned();
+        let times: Vec<String> = (before..=after)
+            .map(|s| {
+                larsal_format::document::write::last_modified_text(
+                    larsal_model::Time::from_unix(s).unwrap(),
+                )
+            })
+            .collect();
+        assert!(times.contains(&saved), "{saved} not in {times:?}");
+    };
+    let d = dir("e20s2");
+    let path = d.join("new.larsalvault");
+    let (s, w) = wizard();
+    w.set_password("4v8Nq2LmZ7rT1xKc9WbP".into()).unwrap();
+    assert_eq!(
+        w.set_repeat("4v8Nq2LmZ7rT1xKc9WbP".into()).unwrap(),
+        Some(true)
+    );
+    let before = unix();
+    let out = w
+        .create(
+            "Demo vault".into(),
+            String::new(),
+            path.to_string_lossy().into(),
+            small(),
+            false,
+            SMALL_OK.to_vec(),
+        )
+        .unwrap();
+    let after = unix();
+    let Outcome::Created { vault } = out else {
+        panic!("{out:?}")
+    };
+    between(&path, before, after);
+    let copy = d.join("copy.larsalvault");
+    let before = unix();
+    let status = s.save_as(vault, copy.to_string_lossy().into()).unwrap();
+    let after = unix();
+    assert_eq!(status.failure, None, "{status:?}");
+    between(&copy, before, after);
 }

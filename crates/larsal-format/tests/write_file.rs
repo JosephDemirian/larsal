@@ -487,6 +487,7 @@ fn fmt_04_16_a_no_credentials() {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     );
     assert_eq!(r.unwrap_err(), Error::NoCredentials);
     assert_eq!(probe::take().kdf, 0);
@@ -532,7 +533,8 @@ fn fmt_04_17_b_key_file_changed_on_disk() {
         key_file: Some(&h),
         ..Default::default()
     };
-    let Saved::File(saved) = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+    let Saved::File(saved) =
+        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!()
     };
@@ -548,6 +550,7 @@ fn fmt_04_17_b_key_file_changed_on_disk() {
             &mut host(),
             &Limits::DEFAULT,
             None,
+            clock,
         )
     };
     assert!(matches!(with(&h), Ok(Opened::Vault(_))));
@@ -575,7 +578,7 @@ fn fmt_04_17_c_hardware_key_removed() {
         hardware_key: Some(&Removed),
         ..Default::default()
     };
-    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None);
+    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock);
     assert_eq!(
         r.unwrap_err(),
         Error::HardwareKey(larsal_format::error::HardwareKeyReason::Missing)
@@ -601,19 +604,28 @@ fn fmt_04_18_a_version_3_hardware_key_moves_into_the_composite() {
         hardware_key: Some(&key),
         ..Default::default()
     };
-    let Ok(Opened::Vault(first)) = open(&file, &creds, &mut host(), &Limits::DEFAULT, None) else {
+    let Ok(Opened::Vault(first)) = open(&file, &creds, &mut host(), &Limits::DEFAULT, None, clock)
+    else {
         panic!("the version 3 vault opens")
     };
     let mut v = first.vault;
     cheap(&mut v);
-    let Saved::File(saved) = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+    let Saved::File(saved) =
+        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!()
     };
     let h = larsal_format::header::read_header(&saved.bytes, &Limits::DEFAULT).unwrap();
     assert_eq!((h.major, salt_of(&h).len()), (4, 32));
     assert!(matches!(
-        open(&saved.bytes, &creds, &mut host(), &Limits::DEFAULT, None),
+        open(
+            &saved.bytes,
+            &creds,
+            &mut host(),
+            &Limits::DEFAULT,
+            None,
+            clock
+        ),
         Ok(Opened::Vault(_))
     ));
     let no_key = Credentials {
@@ -621,7 +633,15 @@ fn fmt_04_18_a_version_3_hardware_key_moves_into_the_composite() {
         ..Default::default()
     };
     assert_eq!(
-        open(&saved.bytes, &no_key, &mut host(), &Limits::DEFAULT, None).unwrap_err(),
+        open(
+            &saved.bytes,
+            &no_key,
+            &mut host(),
+            &Limits::DEFAULT,
+            None,
+            clock
+        )
+        .unwrap_err(),
         Error::WrongKey
     );
 }
@@ -780,7 +800,7 @@ fn t08_35_fmt_08_12_save_over_a_limit() {
         total: 1 << 20,
         ..Limits::DEFAULT
     };
-    let r = save(&v, &creds, None, &mut host(), &lim, None);
+    let r = save(&v, &creds, None, &mut host(), &lim, None, clock);
     assert_eq!(r.unwrap_err(), Error::TooLarge(Limit::Total));
 }
 
@@ -990,14 +1010,15 @@ fn fmt_18_25_a_key_file_untouched_by_saves() {
     };
     let mut file = Vec::new();
     for _ in 0..3 {
-        let Saved::File(f) = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+        let Saved::File(f) =
+            save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
         else {
             panic!()
         };
         file = f.bytes;
     }
     assert!(matches!(
-        open(&file, &creds, &mut host(), &Limits::DEFAULT, None),
+        open(&file, &creds, &mut host(), &Limits::DEFAULT, None, clock),
         Ok(Opened::Vault(_))
     ));
     let after = (
@@ -1032,7 +1053,8 @@ fn fmt_08_12_save_runs_the_reader_limits() {
         password: Some(&p),
         ..Default::default()
     };
-    let try_with = |lim: Limits| save(&v, &creds, None, &mut host(), &lim, None).unwrap_err();
+    let try_with =
+        |lim: Limits| save(&v, &creds, None, &mut host(), &lim, None, clock).unwrap_err();
     assert_eq!(
         try_with(Limits {
             groups: 1,
@@ -1077,10 +1099,11 @@ fn fmt_08_12_save_runs_the_reader_limits() {
             ..Limits::DEFAULT
         },
         None,
+        clock,
     );
     assert_eq!(r.unwrap_err(), Error::TooLarge(Limit::Header));
     assert!(matches!(
-        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None),
+        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock),
         Ok(Saved::File(_))
     ));
 }
@@ -1134,7 +1157,7 @@ fn fmt_08_12_save_checks_header_and_file_size() {
         ..Limits::DEFAULT
     };
     assert_eq!(
-        save(&big, &creds, None, &mut host(), &lim, None).unwrap_err(),
+        save(&big, &creds, None, &mut host(), &lim, None, clock).unwrap_err(),
         Error::TooLarge(Limit::Header)
     );
     // Only the file over: `total file`.
@@ -1149,7 +1172,7 @@ fn fmt_08_12_save_checks_header_and_file_size() {
         "the test file is well over the lowered limit"
     );
     assert_eq!(
-        save(&small, &creds, None, &mut host(), &lim, None).unwrap_err(),
+        save(&small, &creds, None, &mut host(), &lim, None, clock).unwrap_err(),
         Error::TooLarge(Limit::TotalFile)
     );
     // A header Larsal would refuse to read (a UInt32 item of 3 bytes) is never
@@ -1161,7 +1184,16 @@ fn fmt_08_12_save_checks_header_and_file_size() {
         value: vec![1, 2, 3],
     });
     assert_eq!(
-        save(&odd, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap_err(),
+        save(
+            &odd,
+            &creds,
+            None,
+            &mut host(),
+            &Limits::DEFAULT,
+            None,
+            clock
+        )
+        .unwrap_err(),
         Error::Corrupt
     );
 }
@@ -1181,7 +1213,7 @@ fn cry_02_14_save_over_the_refuse_ceiling() {
         ..Default::default()
     };
     let _ = probe::take();
-    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None);
+    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock);
     assert_eq!(r.unwrap_err(), Error::TooLarge(Limit::KdfCost));
     assert_eq!(probe::take().kdf, 0);
 }
@@ -1199,8 +1231,176 @@ fn save_refuses_a_broken_model() {
         ..Default::default()
     };
     assert_eq!(
-        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap_err(),
+        save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap_err(),
         Error::Corrupt
     );
     assert_eq!(probe::take().kdf, 0);
+}
+
+// ---------------------------------------------------------------------------
+// E20-S2 (B17): open and save take the time from the caller's clock.
+
+thread_local! {
+    /// How often this test thread's clocks were read.
+    static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The clock readings since the last call.
+fn reads() -> u32 {
+    READS.with(|r| r.replace(0))
+}
+
+fn read_at(secs: u64, nanos: u32) -> std::time::Duration {
+    READS.with(|r| r.set(r.get() + 1));
+    std::time::Duration::new(secs, nanos)
+}
+
+/// Test clock A: 2001-09-09T01:46:40Z and a fraction, neither today nor 0.
+fn clock_a() -> std::time::Duration {
+    read_at(1_000_000_000, 999_999_999)
+}
+
+/// Test clock B: 2096-10-02T07:06:40Z and a fraction, 95 years after A.
+fn clock_b() -> std::time::Duration {
+    read_at(4_000_000_000, 1)
+}
+
+/// A clock at 0 s.
+fn clock_zero() -> std::time::Duration {
+    read_at(0, 0)
+}
+
+/// A clock at `u64::MAX` s.
+fn clock_max() -> std::time::Duration {
+    read_at(u64::MAX, 999_999_999)
+}
+
+/// Each clock with its time and that time as a save writes it, worked out by
+/// hand: whole seconds plus 62,135,596,800 (0001-01-01 to 1970-01-01), in
+/// the binary form (FMT-12.2: base64 of 8 little-endian bytes) and the
+/// `_LAST_MODIFIED` form (FMT-14.18). `u64::MAX` s is past `i64::MAX`, so the
+/// base's mapping clamps it to `i64::MAX` s, which the model cannot hold: its
+/// default time, 0001-01-01T00:00:00Z.
+fn clocks() -> [(larsal_format::Clock, i64, &'static str, &'static str); 4] {
+    [
+        (
+            clock_a,
+            63_135_596_800,
+            "AMEssw4AAAA=",
+            "Sun Sep 9 01:46:40 2001 GMT",
+        ),
+        (
+            clock_b,
+            66_135_596_800,
+            "AB/9ZQ8AAAA=",
+            "Tue Oct 2 07:06:40 2096 GMT",
+        ),
+        (
+            clock_zero,
+            62_135_596_800,
+            "APeRdw4AAAA=",
+            "Thu Jan 1 00:00:00 1970 GMT",
+        ),
+        (clock_max, 0, "AAAAAAAAAAA=", "Mon Jan 1 00:00:00 0001 GMT"),
+    ]
+}
+
+/// The text of every `<name>` element of `xml`, in document order.
+fn texts<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let (start, end) = (format!("<{name}>"), format!("</{name}>"));
+    xml.split(start.as_str())
+        .skip(1)
+        .map(|rest| rest.split(end.as_str()).next().unwrap())
+        .collect()
+}
+
+/// E20-S2, B17: the open time is the caller's clock, read once. The rules of
+/// FMT-11 that use the open time: FMT-11.12 (a missing `Times` block or child:
+/// `LastModificationTime`, `CreationTime`, `LastAccessTime`, `ExpiryTime`,
+/// `LocationChanged`) and FMT-11.13 (a time text that is neither base64 nor
+/// ISO-8601); by its definition also FMT-10.10 (a missing `Meta` "...Changed"
+/// time), FMT-10.14 and FMT-12.7 (an invalid one) and FMT-15.4 (an invalid
+/// `DeletionTime`). Tested through FMT-11.12: a whole version 4 file whose
+/// root group has no `Times`, opened by `open`.
+#[test]
+fn e20_s2_b17_open_time_is_the_clock() {
+    let file = Demo {
+        xml: g("").into_bytes(),
+        ..Demo::new()
+    }
+    .build();
+    let p = pw("demo-pass");
+    let creds = Credentials {
+        password: Some(&p),
+        ..Default::default()
+    };
+    for (clock, time, _, text) in clocks() {
+        let _ = reads();
+        let opened = open(&file, &creds, &mut host(), &Limits::DEFAULT, None, clock);
+        let Ok(Opened::Vault(o)) = opened else {
+            panic!("{text}: {opened:?}")
+        };
+        assert_eq!(reads(), 1, "{text}: one reading per open");
+        let t = &o.vault.root.times;
+        let got = [t.last_modification, t.creation, t.last_access, t.expiry];
+        assert_eq!(got, [larsal_model::Time(time); 4], "{text}");
+        assert_eq!(t.location_changed, larsal_model::Time(time), "{text}");
+    }
+}
+
+/// E20-S2, B17: every time a save writes from its own reading is the
+/// caller's clock, byte for byte, read once. From the writer and FMT-14.21 a
+/// save writes two: the padding item's `LastModificationTime` (at 4.1,
+/// FMT-14.13) and the vault `_LAST_MODIFIED` value (FMT-14.18 (c)); the same
+/// reading is the open time of the save's read-back, which writes nothing.
+/// The saved file is opened with the demo key by this test's own code. Every
+/// other time is the model's: here `OPEN`, the open time of the document read
+/// (2026-10-24T19:19:32Z, `xPtu4g4AAAA=`, FMT-11 11-13).
+#[test]
+fn e20_s2_b17_save_times_are_the_clock() {
+    let padding = String::from_utf8(larsal_format::document::write::PADDING_KEY.to_vec()).unwrap();
+    let p = pw("demo-pass");
+    let creds = Credentials {
+        password: Some(&p),
+        ..Default::default()
+    };
+    // Group tags need 4.1 (FMT-11.27), so the padding item's time is written.
+    let v = cheap_vault(&g("<Tags>t</Tags>"));
+    let model = "xPtu4g4AAAA=";
+    for (clock, _, binary, text) in clocks() {
+        let _ = reads();
+        let saved = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock);
+        let Ok(Saved::File(file)) = saved else {
+            panic!("{text}: {saved:?}")
+        };
+        assert_eq!(reads(), 1, "{text}: one reading per save");
+        assert_eq!(file.version.minor, 1, "{text}");
+        let xml = saved_doc(&file.bytes, "demo-pass");
+        let item = |key: &str| {
+            let k = format!("<Key>{key}</Key>");
+            let items: Vec<&str> = texts(&xml, "Item");
+            let found: Vec<&str> = items.into_iter().filter(|i| i.contains(&k)).collect();
+            assert_eq!(found.len(), 1, "{text}: one item of the key");
+            found[0]
+        };
+        assert_eq!(texts(item("_LAST_MODIFIED"), "Value"), [text]);
+        assert_eq!(texts(item(&padding), "LastModificationTime"), [binary]);
+        // Meta comes first: the padding item's time, then the root group's.
+        assert_eq!(texts(&xml, "LastModificationTime"), [binary, model]);
+        for name in [
+            "CreationTime",
+            "LastAccessTime",
+            "ExpiryTime",
+            "LocationChanged",
+            "DatabaseNameChanged",
+            "DatabaseDescriptionChanged",
+            "DefaultUserNameChanged",
+            "MasterKeyChanged",
+            "RecycleBinChanged",
+            "EntryTemplatesGroupChanged",
+            "SettingsChanged",
+        ] {
+            assert_eq!(texts(&xml, name), [model], "{text}: {name}");
+        }
+    }
 }

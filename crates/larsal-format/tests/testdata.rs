@@ -133,7 +133,7 @@ fn every_vault_opens_and_matches_its_json() {
                 ms: 1000,
             }),
         };
-        let result = open(&file, &creds, &mut host, &Limits::DEFAULT, None);
+        let result = open(&file, &creds, &mut host, &Limits::DEFAULT, None, clock);
         let opened = match result.unwrap_or_else(|e| panic!("{name}: {e:?}")) {
             Opened::Vault(v) => v,
             Opened::Ask(r) => panic!("{name}: cost question {r:?}"),
@@ -202,7 +202,7 @@ fn ld88_debug_holds_no_demo_text() {
             ms: 1000,
         }),
     };
-    let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host, &Limits::DEFAULT, None) else {
+    let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host, &Limits::DEFAULT, None, clock) else {
         panic!("rich-v4 opens")
     };
     let debug = format!("{v:?} {:?} {:?}", v.vault, v.vault.root);
@@ -298,6 +298,7 @@ fn every_vault_round_trips_as_version_4() {
             host,
             &Limits::DEFAULT,
             None,
+            clock,
         )
         .unwrap_or_else(|e| panic!("{name}: {e:?}"))
         {
@@ -312,6 +313,7 @@ fn every_vault_round_trips_as_version_4() {
             &mut host,
             &Limits::DEFAULT,
             None,
+            clock,
         )
         .unwrap_or_else(|e| panic!("{name}: save {e:?}"))
         {
@@ -358,4 +360,12 @@ fn every_vault_round_trips_as_version_4() {
         }
         assert!(a == b, "{name}: the models differ");
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

@@ -85,9 +85,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         ["read", file] => {
             let password = line()?;
-            let opened =
-                container::open_file(file.as_ref(), &password, &mut host(), &Limits::DEFAULT)
-                    .map_err(|e| e.to_string())?;
+            let opened = container::open_file(
+                file.as_ref(),
+                &password,
+                &mut host(),
+                &Limits::DEFAULT,
+                clock,
+            )
+            .map_err(|e| e.to_string())?;
             let v = &opened.vault;
             let h = &opened.header;
             println!("name {}", v.meta.name);
@@ -105,7 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ..Default::default()
             };
             let file = std::fs::read(vault)?;
-            let opened = match open(&file, &creds, &mut host(), &Limits::DEFAULT, None)? {
+            let opened = match open(&file, &creds, &mut host(), &Limits::DEFAULT, None, clock)? {
                 Opened::Vault(v) => v,
                 Opened::Ask(_) => {
                     return Err("the key settings of this vault need a yes first".into());
@@ -126,6 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &mut host(),
                 &Limits::DEFAULT,
                 &[],
+                clock,
             )
             .map_err(|e| e.to_string())?;
             println!("{to}: container of {} ({})", c.meta.name, hex(&id.0));
@@ -133,4 +139,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err(usage.into()),
     }
     Ok(())
+}
+
+/// This example's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

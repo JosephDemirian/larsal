@@ -792,6 +792,7 @@ fn make_option_a_vaults() {
             &mut host(),
             &Limits::DEFAULT,
             None,
+            larsal_platform::macos::unix_time,
         ) else {
             panic!("save {file}");
         };
@@ -971,6 +972,7 @@ fn probe(name: &str, entries: Vec<Entry>) -> (Arc<Session>, u64, Probe) {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        larsal_platform::macos::unix_time,
     ) else {
         panic!("save probe");
     };

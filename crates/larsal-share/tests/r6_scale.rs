@@ -315,11 +315,12 @@ fn through_a_file(what: &str, c: &Vault) -> Vault {
         &mut scale_host(),
         &Limits::DEFAULT,
         &[],
+        clock,
     )
     .unwrap();
     let size = std::fs::metadata(&path).unwrap().len();
     eprintln!("C2 SCALE {what} file {size} bytes");
-    let v = container::open_file(&path, &password, &mut scale_host(), &Limits::DEFAULT)
+    let v = container::open_file(&path, &password, &mut scale_host(), &Limits::DEFAULT, clock)
         .unwrap()
         .vault;
     std::fs::remove_file(&path).unwrap();
@@ -755,4 +756,12 @@ fn same_vault_merge_erasing_by_rows_in_a_nested_chain() {
     let (d, m) = (d_env(), n_env());
     let secs = merge_erasing_by_rows(d, m);
     eprintln!("C2 SCALE merge erasing by rows, nested d={d} m={m}: {secs:.3} s");
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

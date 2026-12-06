@@ -239,7 +239,7 @@ fn c2_the_file_of_an_export_holds_none_of_the_rules_items() {
         password: Some(&pw_),
         ..Credentials::default()
     };
-    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap() {
         Opened::Vault(o) => {
             assert!(!origin::held(&o.vault), "the file of the export");
             assert_eq!(
@@ -446,7 +446,7 @@ fn save_bytes(v: &Vault, pass: &str) -> Vec<u8> {
     };
     let mut h = host();
     let mut save = |a: Option<&larsal_crypto::kdf::CostReport>| {
-        larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, a)
+        larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, a, clock)
     };
     match save(None).unwrap() {
         Saved::File(f) => f.bytes,
@@ -497,7 +497,7 @@ fn scale_rows() {
     assert!(origin::read_rows(&a.meta.custom_data).len() <= origin::ROW_CAP);
     let mut h = host();
     let fits = timed("import with trial save", n, || {
-        run::fits(common.duplicate(), s, &c, NOW, &mut h).map(|x| x.1.is_some())
+        run::fits(common.duplicate(), s, &c, NOW, &mut h, clock).map(|x| x.1.is_some())
     });
     eprintln!("R6 SCALE fits n={n}: {fits:?}");
     let bytes = timed("save", n, || save_bytes(&a, "demo"));
@@ -508,7 +508,7 @@ fn scale_rows() {
         ..Credentials::default()
     };
     timed("open", n, || {
-        larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).map(|_| ())
+        larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).map(|_| ())
     })
     .unwrap();
     let mut b = common.duplicate();
@@ -612,7 +612,7 @@ fn cr2_07_rows_past_the_text_limit_refuse_the_import() {
     let mut now = common.duplicate();
     let mut refused = None;
     for (i, g) in groups.iter().enumerate() {
-        match run::fits(now.duplicate(), *g, &c, NOW, &mut h) {
+        match run::fits(now.duplicate(), *g, &c, NOW, &mut h, clock) {
             Ok((_, Some(next))) => now = next,
             Ok((_, None)) => panic!("the import changed nothing"),
             Err(e) => {
@@ -628,4 +628,12 @@ fn cr2_07_rows_past_the_text_limit_refuse_the_import() {
     eprintln!("R6 CR2-07 refused at {refused:?}");
     assert!(refused.is_some(), "twenty shares pass the text limit");
     assert!(!save_bytes(&now, "demo").is_empty(), "the kept copy saves");
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

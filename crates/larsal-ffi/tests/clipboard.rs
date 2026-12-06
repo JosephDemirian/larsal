@@ -128,6 +128,7 @@ fn vault_a() -> &'static str {
             &mut host,
             &Limits::DEFAULT,
             None,
+            larsal_platform::macos::unix_time,
         ) else {
             panic!("save demo vault A");
         };

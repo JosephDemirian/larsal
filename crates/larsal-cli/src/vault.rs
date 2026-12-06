@@ -250,6 +250,7 @@ pub fn open(path: &str, creds: Creds, u: &Unlock<'_>) -> Result<Session, (Creds,
             &mut host,
             &Limits::DEFAULT,
             approval.as_ref(),
+            larsal_platform::macos::unix_time,
         ) {
             Ok(Opened::Vault(o)) => break o,
             Ok(Opened::Ask(report)) if u.slow && approval.is_none() => approval = Some(report),
@@ -367,6 +368,7 @@ impl Session {
             &mut self.host,
             &Limits::DEFAULT,
             self.approval.as_ref(),
+            larsal_platform::macos::unix_time,
         ) {
             Ok(Saved::File(f)) => f,
             Ok(Saved::Ask(r)) => return Err(fail(slow_text(&path, &r))),

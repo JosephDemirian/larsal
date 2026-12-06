@@ -140,7 +140,7 @@ fn testdata(name: &str, password: &str) -> Vault {
         ..Default::default()
     };
     let Opened::Vault(o) =
-        larsal_format::open(&bytes, &creds, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&bytes, &creds, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -837,4 +837,12 @@ fn sd_07_passkey_file_is_int04_49() {
     // No private key field: not a passkey of the report.
     assert!(export::passkey::file(&ent(0x31, "x", "", "", t(24))).is_none());
     assert!(export::passkey::WARNING.contains("not encrypted"));
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

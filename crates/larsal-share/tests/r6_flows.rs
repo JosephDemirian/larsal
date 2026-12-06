@@ -267,10 +267,10 @@ impl Lab {
             ..Credentials::default()
         };
         let mut h = host();
-        match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None).unwrap() {
+        match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None, clock).unwrap() {
             Saved::File(f) => f.bytes,
             Saved::Ask(r) => {
-                match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r))
+                match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r), clock)
                     .unwrap()
                 {
                     Saved::File(f) => f.bytes,
@@ -296,7 +296,8 @@ impl Lab {
             password: Some(&p),
             ..Credentials::default()
         };
-        match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+        match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
+        {
             Opened::Vault(o) => o.vault,
             Opened::Ask(_) => panic!("asked"),
         }
@@ -408,7 +409,16 @@ impl Lab {
         let mut c = c.duplicate();
         c.encryption.kdf = Kdf::AesKdf { rounds: 1 };
         let password = SecretString::new(PASSWORD.to_owned());
-        container::write_file(&path, &c, &password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+        container::write_file(
+            &path,
+            &c,
+            &password,
+            &mut host(),
+            &Limits::DEFAULT,
+            &[],
+            clock,
+        )
+        .unwrap();
         self.files.insert(share, path);
     }
 
@@ -419,6 +429,7 @@ impl Lab {
             &password,
             &mut host(),
             &Limits::DEFAULT,
+            clock,
         )
         .unwrap()
         .vault
@@ -2034,7 +2045,7 @@ fn open_bytes(file: &[u8]) -> Option<Vault> {
         password: Some(&p),
         ..Credentials::default()
     };
-    match larsal_format::open(file, &key, &mut host(), &Limits::DEFAULT, None).ok()? {
+    match larsal_format::open(file, &key, &mut host(), &Limits::DEFAULT, None, clock).ok()? {
         Opened::Vault(o) => Some(o.vault),
         Opened::Ask(_) => panic!("asked"),
     }
@@ -3136,7 +3147,7 @@ mod c2r4 {
                     ..Credentials::default()
                 };
                 let saved =
-                    larsal_format::save(&v, &key, None, &mut host(), &Limits::DEFAULT, None);
+                    larsal_format::save(&v, &key, None, &mut host(), &Limits::DEFAULT, None, clock);
                 assert!(
                     saved.is_ok(),
                     "limit {limit}, own {own}: {:?}",
@@ -3330,8 +3341,15 @@ mod c2r4 {
                 password: Some(&p),
                 ..Credentials::default()
             };
-            let saved =
-                larsal_format::save(&macs[A], &key, None, &mut host(), &Limits::DEFAULT, None);
+            let saved = larsal_format::save(
+                &macs[A],
+                &key,
+                None,
+                &mut host(),
+                &Limits::DEFAULT,
+                None,
+                clock,
+            );
             assert!(
                 saved.is_ok(),
                 "limit {limit}: {:?}",
@@ -3378,4 +3396,12 @@ mod c2r4 {
             );
         });
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

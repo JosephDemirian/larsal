@@ -121,12 +121,12 @@ fn save_open(v: &Vault) -> Vault {
     };
     let mut h = host();
     let Saved::File(f) =
-        larsal_format::save(v, &creds, None, &mut h, &Limits::DEFAULT, None).unwrap()
+        larsal_format::save(v, &creds, None, &mut h, &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask expected")
     };
     let Opened::Vault(o) =
-        larsal_format::open(&f.bytes, &creds, &mut h, &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&f.bytes, &creds, &mut h, &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask expected")
     };
@@ -1374,4 +1374,12 @@ fn app07_9_safe_minimum_asks_before_the_slow_warning() {
     approved.cost_approval = Some(report);
     run(&mut v, &approved, t5()).unwrap();
     assert_eq!(v.encryption.kdf, kdf);
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

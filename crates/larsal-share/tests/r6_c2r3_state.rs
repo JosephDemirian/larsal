@@ -62,7 +62,7 @@ fn save_bytes(v: &Vault) -> Result<Vec<u8>, larsal_format::Error> {
     };
     let mut h = host();
     let mut save = |a: Option<&larsal_crypto::kdf::CostReport>| {
-        larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, a)
+        larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, a, clock)
     };
     match save(None)? {
         Saved::File(f) => Ok(f.bytes),
@@ -80,7 +80,7 @@ fn reopen(v: &Vault) -> Vault {
         password: Some(&p),
         ..Credentials::default()
     };
-    match larsal_format::open(&b, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::open(&b, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap() {
         Opened::Vault(o) => o.vault,
         Opened::Ask(_) => panic!("asked"),
     }
@@ -179,8 +179,17 @@ fn p1_direct_plants_are_stripped_through_a_real_file() {
     c.meta.custom_data.items.push(item(origin::SCOPES, &scope));
     let path = std::env::temp_dir().join("c2r3-p1.larsalvault");
     let password = SecretString::new("share-demo".to_owned());
-    container::write_file(&path, &c, &password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
-    let opened = container::open_file(&path, &password, &mut host(), &Limits::DEFAULT)
+    container::write_file(
+        &path,
+        &c,
+        &password,
+        &mut host(),
+        &Limits::DEFAULT,
+        &[],
+        clock,
+    )
+    .unwrap();
+    let opened = container::open_file(&path, &password, &mut host(), &Limits::DEFAULT, clock)
         .unwrap()
         .vault;
     std::fs::remove_file(&path).unwrap();
@@ -632,8 +641,17 @@ fn p9_rows_at_extreme_times_through_a_real_file_and_the_text_limit() {
                 unknown: Vec::new(),
             })
             .collect();
-        container::write_file(&path, &c, &password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
-        let opened = container::open_file(&path, &password, &mut host(), &Limits::DEFAULT);
+        container::write_file(
+            &path,
+            &c,
+            &password,
+            &mut host(),
+            &Limits::DEFAULT,
+            &[],
+            clock,
+        )
+        .unwrap();
+        let opened = container::open_file(&path, &password, &mut host(), &Limits::DEFAULT, clock);
         let opened = match opened {
             Ok(o) => o.vault,
             Err(e) => {
@@ -659,4 +677,12 @@ fn p9_rows_at_extreme_times_through_a_real_file_and_the_text_limit() {
         }
     }
     std::fs::remove_file(&path).ok();
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

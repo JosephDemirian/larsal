@@ -552,9 +552,14 @@ mod tests {
             hardware_key: None,
         };
         let bytes = std::fs::read(from).unwrap();
-        let Ok(larsal_format::Opened::Vault(opened)) =
-            larsal_format::open(&bytes, &given, &mut host, &Limits::DEFAULT, None)
-        else {
+        let Ok(larsal_format::Opened::Vault(opened)) = larsal_format::open(
+            &bytes,
+            &given,
+            &mut host,
+            &Limits::DEFAULT,
+            None,
+            larsal_platform::macos::unix_time,
+        ) else {
             panic!("opens")
         };
         let mut vault = opened.vault;
@@ -566,7 +571,15 @@ mod tests {
         };
         // The other tool approves its own ask-band cost.
         let mut save = |approval: Option<&larsal_crypto::kdf::CostReport>| {
-            larsal_format::save(&vault, &to_key, None, &mut host, &Limits::DEFAULT, approval)
+            larsal_format::save(
+                &vault,
+                &to_key,
+                None,
+                &mut host,
+                &Limits::DEFAULT,
+                approval,
+                larsal_platform::macos::unix_time,
+            )
         };
         let Ok(larsal_format::Saved::File(file)) = (match save(None) {
             Ok(larsal_format::Saved::Ask(report)) => save(Some(&report)),
@@ -1587,7 +1600,8 @@ mod tests {
                 &credentials,
                 &mut host,
                 &Limits::DEFAULT,
-                None
+                None,
+                larsal_platform::macos::unix_time
             ),
             Ok(larsal_format::Opened::Ask(_))
         ));

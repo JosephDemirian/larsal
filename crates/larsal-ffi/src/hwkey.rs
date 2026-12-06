@@ -272,6 +272,7 @@ pub(crate) mod tests {
             &mut host,
             &Limits::DEFAULT,
             None,
+            larsal_platform::macos::unix_time,
         );
         let Ok(larsal_format::Saved::File(file)) = saved else {
             panic!("1 AES-KDF round never asks");

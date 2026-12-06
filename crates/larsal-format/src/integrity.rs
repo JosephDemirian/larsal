@@ -247,9 +247,27 @@ mod tests {
             ..Default::default()
         };
         let limits = Limits::DEFAULT;
-        match crate::save(&v, &creds, None, &mut host, &limits, None).unwrap() {
+        match crate::save(
+            &v,
+            &creds,
+            None,
+            &mut host,
+            &limits,
+            None,
+            crate::tests::clock,
+        )
+        .unwrap()
+        {
             Saved::File(f) => f.bytes,
-            Saved::Ask(r) => match crate::save(&v, &creds, None, &mut host, &limits, Some(&r)) {
+            Saved::Ask(r) => match crate::save(
+                &v,
+                &creds,
+                None,
+                &mut host,
+                &limits,
+                Some(&r),
+                crate::tests::clock,
+            ) {
                 Ok(Saved::File(f)) => f.bytes,
                 other => panic!("{other:?}"),
             },

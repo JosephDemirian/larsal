@@ -338,7 +338,16 @@ fn load(path: &Path, pw: &str) -> Vault {
         password: Some(&pw),
         ..Credentials::default()
     };
-    match larsal_format::open(&bytes, &creds, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::open(
+        &bytes,
+        &creds,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    )
+    .unwrap()
+    {
         Opened::Vault(o) => o.vault,
         Opened::Ask(_) => panic!("ask"),
     }
@@ -350,7 +359,17 @@ fn store(path: &Path, v: &Vault, pw: &str) {
         password: Some(&pw),
         ..Credentials::default()
     };
-    match larsal_format::save(v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::save(
+        v,
+        &creds,
+        None,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    )
+    .unwrap()
+    {
         Saved::File(f) => std::fs::write(path, &f.bytes).unwrap(),
         Saved::Ask(_) => panic!("ask"),
     }
@@ -3244,4 +3263,44 @@ fn mod08_63_app_show_of_a_planted_reference_prints_nothing_outside_the_share() {
     assert!(!all.contains("gmail-secret-demo"), "{all}");
     let outside = show(&["show", "-a", "Password", "s.larsalvault", "Home/Outside"]);
     assert_eq!(outside.trim_end(), "gmail-secret-demo");
+}
+
+/// E20-S2 (B17): the command line tool passes the system clock to every
+/// save. A vault made by db-create (commands.rs) and the same vault after
+/// `add` (vault.rs) each carry a `_LAST_MODIFIED` (FMT-14.18 (c)) between
+/// this test's own clock readings taken before and after the command, so
+/// neither passes a fixed or a wrong clock.
+#[test]
+fn e20_s2_b17_saves_read_the_system_clock() {
+    let unix = || {
+        let s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        i64::try_from(s).unwrap()
+    };
+    let d = Dir::new("e20s2");
+    let between = |before: i64, after: i64| {
+        let v = load(&d.path("c.larsalvault"), "pw-a");
+        let saved = v.meta.custom_data.get("_LAST_MODIFIED").unwrap().to_owned();
+        let times: Vec<String> = (before..=after)
+            .map(|s| {
+                larsal_format::document::write::last_modified_text(Time::from_unix(s).unwrap())
+            })
+            .collect();
+        assert!(times.contains(&saved), "{saved} not in {times:?}");
+    };
+    let before = unix();
+    let o = d.run(
+        &["db-create", "-p", "-t", "100", "c.larsalvault"],
+        "pw-a\npw-a\n",
+    );
+    let after = unix();
+    assert_eq!(o.code, Some(0), "{}{}", o.out, o.err);
+    between(before, after);
+    let before = unix();
+    let o = d.run(&["add", "-q", "c.larsalvault", "Q1"], "pw-a\n");
+    let after = unix();
+    assert_eq!(o.code, Some(0), "{}{}", o.out, o.err);
+    between(before, after);
 }

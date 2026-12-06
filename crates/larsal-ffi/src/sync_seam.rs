@@ -258,6 +258,7 @@ fn changed(
             &mut host,
             &Limits::DEFAULT,
             approval.as_ref(),
+            larsal_platform::macos::unix_time,
         ) {
             Ok(Opened::Vault(o)) => break o.vault,
             Ok(Opened::Ask(r)) => approval = Some(r),
@@ -322,6 +323,7 @@ fn changed(
             &mut host,
             &Limits::DEFAULT,
             approval.as_ref(),
+            larsal_platform::macos::unix_time,
         ) {
             Ok(Saved::File(f)) => return Ok(f.bytes),
             Ok(Saved::Ask(r)) => approval = Some(r),

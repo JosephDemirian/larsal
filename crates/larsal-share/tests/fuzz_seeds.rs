@@ -69,7 +69,7 @@ fn write_share_container_seeds() {
     let d = Dir::new("seeds");
     let p = d.path("team.larsalvault");
     let password = secret(SHARE_PASSWORD);
-    container::write_file(&p, &c, &password, &mut host(), &Limits::DEFAULT, &[]).unwrap();
+    container::write_file(&p, &c, &password, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
     let file = std::fs::read(&p).unwrap();
     let shared_sub = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><@R><Meta></Meta><Root><Group><UUID>ICAgICAgICAgICAgICAgIA==</UUID><Name>Team</Name><Group><UUID>ISEhISEhISEhISEhISEhIQ==</UUID><Name>Sub</Name><CustomData><Item><Key>@K</Key><Value>x</Value></Item></CustomData><Entry><UUID>DAwMDAwMDAwMDAwMDAwMDA==</UUID><String><Key>Title</Key><Value>Wiki</Value></String></Entry></Group></Group></Root></@R>";
     let duplicate = b"<@R><Root><Group><UUID>AQEBAQEBAQEBAQEBAQEBAQ==</UUID><Name>G</Name><Entry><UUID>AgICAgICAgICAgICAgICAg==</UUID></Entry><Entry><UUID>AgICAgICAgICAgICAgICAg==</UUID></Entry></Group></Root></@R>";
@@ -86,4 +86,12 @@ fn write_share_container_seeds() {
             joined(0x00, &[b"%PDF-1.7 demo"]),
         ],
     );
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

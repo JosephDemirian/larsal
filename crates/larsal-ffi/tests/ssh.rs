@@ -148,6 +148,7 @@ fn vault_file_with(dir: &Dir, entries: Vec<Entry>, edit: impl FnOnce(&mut Vault)
         &mut host,
         &Limits::DEFAULT,
         None,
+        larsal_platform::macos::unix_time,
     ) else {
         panic!("save the demo vault");
     };

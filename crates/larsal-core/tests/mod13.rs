@@ -63,12 +63,12 @@ fn save_open(v: &Vault) -> Vault {
     };
     let mut h = host();
     let Saved::File(f) =
-        larsal_format::save(v, &creds, None, &mut h, &Limits::DEFAULT, None).unwrap()
+        larsal_format::save(v, &creds, None, &mut h, &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
     let Opened::Vault(o) =
-        larsal_format::open(&f.bytes, &creds, &mut h, &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&f.bytes, &creds, &mut h, &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -395,4 +395,12 @@ fn mod13_17_messages_hold_no_vault_text() {
         Err(Refusal::PasswordMismatch)
     );
     assert_eq!(v.meta.master_key_changed, at(2026, 1, 1, 0, 0, 0));
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

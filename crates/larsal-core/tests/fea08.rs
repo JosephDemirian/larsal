@@ -2530,6 +2530,7 @@ fn rich_v3() -> Vault {
         &mut host(),
         &larsal_format::limits::Limits::DEFAULT,
         None,
+        clock,
     )
     .unwrap() else {
         panic!("no ask")
@@ -3010,4 +3011,12 @@ fn r5_imports_read_base64_without_padding() {
     let r = opv(&mem, "demo.opvault", "demo-opv-pass").unwrap();
     assert_eq!(titles(&r), titles(&opv_demo()));
     assert_eq!(titles(&r).len(), 7);
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

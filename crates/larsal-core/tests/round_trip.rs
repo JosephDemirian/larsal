@@ -144,11 +144,20 @@ fn same_after_save_and_open(v: &mut Vault) {
         ..Default::default()
     };
     let mut host = host();
-    let saved = match save(&*v, &creds, None, &mut host, &Limits::DEFAULT, None).unwrap() {
+    let saved = match save(&*v, &creds, None, &mut host, &Limits::DEFAULT, None, clock).unwrap() {
         Saved::File(f) => f,
         Saved::Ask(r) => panic!("cost question {r:?}"),
     };
-    let back = match open(&saved.bytes, &creds, &mut host, &Limits::DEFAULT, None).unwrap() {
+    let back = match open(
+        &saved.bytes,
+        &creds,
+        &mut host,
+        &Limits::DEFAULT,
+        None,
+        clock,
+    )
+    .unwrap()
+    {
         Opened::Vault(o) => o.vault,
         Opened::Ask(r) => panic!("cost question {r:?}"),
     };
@@ -231,7 +240,7 @@ fn ld_106_group_depth_boundary() {
         password: Some(&pw),
         ..Default::default()
     };
-    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None);
+    let r = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock);
     assert!(
         matches!(r, Err(larsal_format::Error::TooLarge(Limit::Depth))),
         "level 505 passes the depth limit"
@@ -281,4 +290,12 @@ fn e4_s4_to_s7_edits_survive_save_and_open() {
     clone::add_group_clone(&mut v, id(2), g, t(8)).unwrap();
     ok(&v);
     same_after_save_and_open(&mut v);
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

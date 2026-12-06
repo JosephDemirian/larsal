@@ -873,6 +873,7 @@ fn resaved_with(password: &str, part: Option<&[u8]>, change: impl FnOnce(&mut Va
             &mut host,
             &Limits::DEFAULT,
             approval.as_ref(),
+            larsal_platform::macos::unix_time,
         )
         .unwrap()
         {
@@ -894,6 +895,7 @@ fn resaved_with(password: &str, part: Option<&[u8]>, change: impl FnOnce(&mut Va
             &mut host,
             &Limits::DEFAULT,
             approval.as_ref(),
+            larsal_platform::macos::unix_time,
         )
         .unwrap()
         {

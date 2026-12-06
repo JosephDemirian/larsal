@@ -212,7 +212,15 @@ pub fn try_save(
         password: Some(&p),
         ..Default::default()
     };
-    match save(v, &creds, previous, &mut host(), &Limits::DEFAULT, None)? {
+    match save(
+        v,
+        &creds,
+        previous,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        clock,
+    )? {
         Saved::File(f) => Ok(*f),
         Saved::Ask(r) => panic!("cost question {r:?}"),
     }
@@ -225,7 +233,7 @@ pub fn open_pw(file: &[u8], password: &str) -> Box<OpenedVault> {
         password: Some(&p),
         ..Default::default()
     };
-    match open(file, &creds, &mut host(), &Limits::DEFAULT, None)
+    match open(file, &creds, &mut host(), &Limits::DEFAULT, None, clock)
         .unwrap_or_else(|e| panic!("open failed: {e:?}"))
     {
         Opened::Vault(v) => v,
@@ -357,4 +365,12 @@ pub fn resave(file: &[u8]) -> Vec<u8> {
     let mut v = open_pw(file, "demo-pass").vault;
     cheap(&mut v);
     save_pw(&v, "demo-pass").bytes
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+pub fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

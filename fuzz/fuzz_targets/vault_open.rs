@@ -73,6 +73,12 @@ fn host() -> Host {
     }
 }
 
+/// A fixed clock for the open (B17, E20-S2): 2026-10-24T19:19:32Z, so an
+/// input always opens the same way.
+fn clock() -> std::time::Duration {
+    std::time::Duration::from_secs(1_792_869_572)
+}
+
 fn password() -> SecretString {
     SecretString::new("demo-pass".to_owned())
 }
@@ -178,7 +184,7 @@ fuzz_target!(|data: &[u8]| {
         password: Some(&password),
         ..Default::default()
     };
-    if let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host(), &lim, None) {
+    if let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host(), &lim, None, clock) {
         assert_eq!(larsal_model::invariants::check(&v.vault), Ok(()));
     }
 });

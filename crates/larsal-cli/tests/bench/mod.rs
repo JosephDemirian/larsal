@@ -38,7 +38,14 @@ pub fn run(allocator: &str) {
     let (mut opens, mut saves) = (Vec::new(), Vec::new());
     for _ in 0..5 {
         let t = Instant::now();
-        let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host, &Limits::DEFAULT, None) else {
+        let Ok(Opened::Vault(v)) = open(
+            &file,
+            &creds,
+            &mut host,
+            &Limits::DEFAULT,
+            None,
+            larsal_platform::macos::unix_time,
+        ) else {
             panic!("big-10000 opens")
         };
         opens.push(t.elapsed());
@@ -50,6 +57,7 @@ pub fn run(allocator: &str) {
             &mut host,
             &Limits::DEFAULT,
             None,
+            larsal_platform::macos::unix_time,
         ) else {
             panic!("big-10000 saves")
         };

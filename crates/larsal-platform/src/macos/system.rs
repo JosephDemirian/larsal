@@ -1,6 +1,7 @@
 //! System facts for `--debug-info` (APP-09.4), the KDF cost check
-//! (CRY-02.14), the KDF benchmark's clock (LD-72), local times (INT-10.31)
-//! and the thread the timed tests run their work on (F-439).
+//! (CRY-02.14), the KDF benchmark's clock (LD-72), the vault open and save
+//! clock (B17), local times (INT-10.31) and the thread the timed tests run
+//! their work on (F-439).
 
 #[cfg(feature = "appkit")]
 use objc2_foundation::NSProcessInfo;
@@ -86,6 +87,17 @@ pub fn thread_cpu_time() -> Duration {
         u64::try_from(ts.tv_sec).unwrap_or(0),
         u32::try_from(ts.tv_nsec).unwrap_or(0),
     )
+}
+
+/// The wall time since the Unix epoch (1970-01-01T00:00:00Z): the one
+/// system clock of vault opens and saves, which larsal-ffi and larsal-cli
+/// pass to larsal-format's `open` and `save` (its `Clock`, B17). A clock set
+/// before 1970 reads 0.
+#[must_use]
+pub fn unix_time() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 /// Tests only (F-439): runs `work` on a new thread of the user-interactive

@@ -134,6 +134,7 @@ fn opened_with(name: &str, vault: Vault) -> (Arc<Session>, u64, Vault) {
         &mut host,
         &Limits::DEFAULT,
         None,
+        larsal_platform::macos::unix_time,
     ) else {
         panic!("save V3");
     };

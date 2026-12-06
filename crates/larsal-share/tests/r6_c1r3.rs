@@ -123,16 +123,19 @@ fn rt(v: &Vault) -> Vault {
         ..Credentials::default()
     };
     let mut h = host();
-    let bytes = match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None).unwrap() {
-        Saved::File(f) => f.bytes,
-        Saved::Ask(r) => {
-            match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r)).unwrap() {
-                Saved::File(f) => f.bytes,
-                Saved::Ask(_) => panic!("asked twice"),
+    let bytes =
+        match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None, clock).unwrap() {
+            Saved::File(f) => f.bytes,
+            Saved::Ask(r) => {
+                match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r), clock)
+                    .unwrap()
+                {
+                    Saved::File(f) => f.bytes,
+                    Saved::Ask(_) => panic!("asked twice"),
+                }
             }
-        }
-    };
-    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+        };
+    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap() {
         Opened::Vault(o) => o.vault,
         Opened::Ask(_) => panic!("asked"),
     }
@@ -958,16 +961,19 @@ fn real(c: &Vault) -> Vault {
     let pass = SecretString::new("demo-share".to_owned());
     let key = container::credentials(&pass);
     let mut h = host();
-    let bytes = match larsal_format::save(c, &key, None, &mut h, &Limits::DEFAULT, None).unwrap() {
-        Saved::File(f) => f.bytes,
-        Saved::Ask(r) => {
-            match larsal_format::save(c, &key, None, &mut h, &Limits::DEFAULT, Some(&r)).unwrap() {
-                Saved::File(f) => f.bytes,
-                Saved::Ask(_) => panic!("asked twice"),
+    let bytes =
+        match larsal_format::save(c, &key, None, &mut h, &Limits::DEFAULT, None, clock).unwrap() {
+            Saved::File(f) => f.bytes,
+            Saved::Ask(r) => {
+                match larsal_format::save(c, &key, None, &mut h, &Limits::DEFAULT, Some(&r), clock)
+                    .unwrap()
+                {
+                    Saved::File(f) => f.bytes,
+                    Saved::Ask(_) => panic!("asked twice"),
+                }
             }
-        }
-    };
-    container::open(&bytes, &pass, &mut host(), &Limits::DEFAULT)
+        };
+    container::open(&bytes, &pass, &mut host(), &Limits::DEFAULT, clock)
         .unwrap()
         .vault
 }
@@ -1827,4 +1833,12 @@ fn r4_e5_a_same_version_whole_win_takes_the_winners_marker() {
             show(&a, E)
         );
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

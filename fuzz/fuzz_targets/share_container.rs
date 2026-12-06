@@ -78,6 +78,12 @@ fn host() -> Host {
     }
 }
 
+/// A fixed clock for the open (B17, E20-S2): 2026-10-24T19:19:32Z, so an
+/// input always opens the same way.
+fn clock() -> std::time::Duration {
+    std::time::Duration::from_secs(1_792_869_572)
+}
+
 fn password() -> SecretString {
     SecretString::new("demo-share-1".to_owned())
 }
@@ -226,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
     // Anything costing more than about 50 ms is a question, never a run.
     lim.kdf.ask_ms = 50;
     lim.kdf.ask_memory_kib = 8 << 10;
-    if let Ok(v) = container::open(&file, &password(), &mut host(), &lim) {
+    if let Ok(v) = container::open(&file, &password(), &mut host(), &lim, clock) {
         assert_eq!(larsal_model::invariants::check(&v.vault), Ok(()));
         for g in v.vault.root.subtree().into_iter().skip(1) {
             assert!(

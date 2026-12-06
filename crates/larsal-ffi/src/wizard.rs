@@ -849,6 +849,7 @@ impl Wizard {
                 &mut host,
                 &Limits::DEFAULT,
                 approval,
+                larsal_platform::macos::unix_time,
             )
         };
         let file = match built {
@@ -1446,9 +1447,14 @@ mod tests {
                 hardware_key: None,
             };
             let mut host = lock(&w.session.host).clone();
-            let Ok(larsal_format::Opened::Vault(opened)) =
-                larsal_format::open(&bytes, &creds, &mut host, &Limits::DEFAULT, None)
-            else {
+            let Ok(larsal_format::Opened::Vault(opened)) = larsal_format::open(
+                &bytes,
+                &creds,
+                &mut host,
+                &Limits::DEFAULT,
+                None,
+                larsal_platform::macos::unix_time,
+            ) else {
                 panic!("the new vault opens")
             };
             let v = opened.vault;

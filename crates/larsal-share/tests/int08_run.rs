@@ -196,7 +196,7 @@ fn f162_int08_34_a_write_through_a_swapped_folder_never_replaces_an_open_vault()
     let pw = secret(SHARE_PASSWORD);
     let open = [file.clone()];
     let write =
-        |to: &Path| container::write_file(to, &c, &pw, &mut host(), &Limits::DEFAULT, &open);
+        |to: &Path| container::write_file(to, &c, &pw, &mut host(), &Limits::DEFAULT, &open, clock);
     assert_eq!(
         write(&shared.join("x.larsalvault")),
         Err(Error::Io(std::io::ErrorKind::PermissionDenied))
@@ -252,4 +252,12 @@ fn f164_at_a08_record_paths_stay_bounded_however_long_a_group_name() {
             "the name itself is whole"
         );
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

@@ -406,7 +406,7 @@ fn fmt_17_19_mismatch_through_open() {
         password: Some(&pass),
         ..Default::default()
     };
-    let r = larsal_format::open(&file, &creds, &mut host(), &L, None);
+    let r = larsal_format::open(&file, &creds, &mut host(), &L, None, clock);
     assert_eq!(r.err(), Some(Error::Corrupt));
 }
 
@@ -852,7 +852,7 @@ fn fmt_05_12_header_hash_rules_through_open() {
             ..d.clone()
         }
         .build();
-        larsal_format::open(&file, &creds, &mut host(), &L, None).err()
+        larsal_format::open(&file, &creds, &mut host(), &L, None, clock).err()
     };
     assert_eq!(
         try_with(&b64(hash.expose())),
@@ -1135,4 +1135,12 @@ fn fmt_08_12_version_3_document_and_total_limits() {
             "total, gzip {gzip}"
         );
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

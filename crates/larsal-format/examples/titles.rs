@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ms: 1000,
         }),
     };
-    let opened = match open(&file, &creds, &mut host, &Limits::DEFAULT, None)? {
+    let opened = match open(&file, &creds, &mut host, &Limits::DEFAULT, None, clock)? {
         Opened::Vault(v) => v,
         Opened::Ask(_) => return Err("the key settings of this vault need a yes first".into()),
     };
@@ -86,4 +86,12 @@ fn collect(group: &Group, parent: &str, rows: &mut Vec<(String, String)>) {
     for g in &group.groups {
         collect(g, &path, rows);
     }
+}
+
+/// This example's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

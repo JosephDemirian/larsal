@@ -866,7 +866,16 @@ fn on_disk(path: &std::path::Path) -> larsal_model::Vault {
     };
     let bytes = std::fs::read(path).unwrap();
     let limits = larsal_format::limits::Limits::DEFAULT;
-    match larsal_format::open(&bytes, &c, &mut host, &limits, None).unwrap() {
+    match larsal_format::open(
+        &bytes,
+        &c,
+        &mut host,
+        &limits,
+        None,
+        larsal_platform::macos::unix_time,
+    )
+    .unwrap()
+    {
         larsal_format::Opened::Vault(o) => o.vault,
         larsal_format::Opened::Ask(_) => panic!("no ask"),
     }

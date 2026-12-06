@@ -130,12 +130,12 @@ fn save_bytes(v: &Vault) -> Result<Vec<u8>, String> {
         ..Credentials::default()
     };
     let mut h = host();
-    match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None)
+    match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, None, clock)
         .map_err(|e| format!("{e:?}"))?
     {
         Saved::File(f) => Ok(f.bytes),
         Saved::Ask(r) => {
-            match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r))
+            match larsal_format::save(v, &key, None, &mut h, &Limits::DEFAULT, Some(&r), clock)
                 .map_err(|e| format!("{e:?}"))?
             {
                 Saved::File(f) => Ok(f.bytes),
@@ -151,7 +151,7 @@ fn rt(v: &Vault) -> Vault {
         password: Some(&p),
         ..Credentials::default()
     };
-    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None).unwrap() {
+    match larsal_format::open(&bytes, &key, &mut host(), &Limits::DEFAULT, None, clock).unwrap() {
         Opened::Vault(o) => o.vault,
         Opened::Ask(_) => panic!("asked"),
     }
@@ -244,12 +244,13 @@ fn through_a_file(c: &Vault) -> Vault {
         password: Some(&p),
         ..Credentials::default()
     };
-    let bytes =
-        match larsal_format::save(c, &key, None, &mut host(), &Limits::DEFAULT, None).unwrap() {
-            Saved::File(f) => f.bytes,
-            Saved::Ask(_) => panic!("asked"),
-        };
-    container::open(&bytes, &p, &mut host(), &Limits::DEFAULT)
+    let bytes = match larsal_format::save(c, &key, None, &mut host(), &Limits::DEFAULT, None, clock)
+        .unwrap()
+    {
+        Saved::File(f) => f.bytes,
+        Saved::Ask(_) => panic!("asked"),
+    };
+    container::open(&bytes, &p, &mut host(), &Limits::DEFAULT, clock)
         .unwrap()
         .vault
 }
@@ -927,7 +928,7 @@ fn mark_a_new_entry_at_the_custom_data_item_limit() {
         fill(&mut e, have);
         c.root.entries.push(e);
         let c = through_a_file(&c);
-        let trial = run::fits(v.duplicate(), id(T), &c, at(10), &mut host());
+        let trial = run::fits(v.duplicate(), id(T), &c, at(10), &mut host(), clock);
         assert!(
             matches!(trial, Ok((_, Some(_)))),
             "{have}: the app's import refuses the file"
@@ -965,7 +966,7 @@ fn an_imported_newer_copy_at_the_item_limit_keeps_no_stamp() {
             fill(e, have);
         }
         let c = through_a_file(&c);
-        let trial = run::fits(v.duplicate(), id(T), &c, at(5), &mut host());
+        let trial = run::fits(v.duplicate(), id(T), &c, at(5), &mut host(), clock);
         assert!(
             matches!(trial, Ok((_, Some(_)))),
             "{have}: the app's import refuses the file"
@@ -1224,7 +1225,7 @@ fn save_with_all(v: &Vault, all: usize) -> Result<(), String> {
         password: Some(&p),
         ..Credentials::default()
     };
-    larsal_format::save(v, &key, None, &mut host(), &lim, None)
+    larsal_format::save(v, &key, None, &mut host(), &lim, None, clock)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1297,4 +1298,12 @@ fn rows_at_the_vaults_custom_data_item_limit() {
             );
         }
     }
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

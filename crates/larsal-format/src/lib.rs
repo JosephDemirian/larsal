@@ -29,7 +29,17 @@ pub mod share_item;
 
 pub use error::Error;
 
+use core::time::Duration;
 use larsal_crypto::kdf::{CostReport, Host};
+
+/// A wall-clock time source for [`open`] and [`save`]: the time since the
+/// UNIX epoch (1970-01-01T00:00:00Z). [`open`] reads it once, for the open
+/// time (FMT-11 "open time", FMT-10.10, FMT-12.7), and [`save`] once, for the
+/// save time (FMT-14.21, FMT-14.18 (c)). Pass larsal-platform's system clock
+/// in the app and the command line tool; larsal-web passes the browser's
+/// time, so vault code never reads the OS clock (B17). Only whole seconds
+/// count.
+pub type Clock = fn() -> Duration;
 
 /// What [`open`] gives back when it does not fail.
 #[derive(Debug)]
@@ -86,8 +96,9 @@ impl core::fmt::Debug for OpenedVault {
 /// the field stream at byte 0 and the inner header pool.
 ///
 /// Guarantees: those of both steps; the open time of the document read is
-/// taken once, here (FMT-11 "open time"). For version 3 files the reader
-/// also checks the document's header hash over the raw header (FMT-05.12).
+/// read from `clock` once, here, after the key work (FMT-11 "open time").
+/// For version 3 files the reader also checks the document's header hash
+/// over the raw header (FMT-05.12).
 ///
 /// # Errors
 /// One kind of FMT-01.33 from the first failing step; a document problem is
@@ -98,6 +109,7 @@ pub fn open(
     host: &mut Host,
     limits: &limits::Limits,
     approval: Option<&CostReport>,
+    clock: Clock,
 ) -> Result<Opened, Error> {
     let payload = match payload::open_payload(file, credentials, host, limits, approval)? {
         payload::Open::Ask(report) => return Ok(Opened::Ask(report)),
@@ -111,7 +123,7 @@ pub fn open(
         transformed_key,
     } = payload;
     let opts = document::Options {
-        open_time: now(),
+        open_time: time_of(clock),
         limits,
         // Version 3: the document's HeaderHash covers the raw header (FMT-05.12).
         v3_header: header.v3.as_ref().and(file.get(..header.len)),
@@ -134,11 +146,11 @@ pub fn open(
     })))
 }
 
-/// The current UTC time in whole seconds (FMT-11 "open time", the save time).
-fn now() -> larsal_model::Time {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+/// One reading of `clock` in whole seconds (FMT-11 "open time", the save
+/// time): seconds past `i64::MAX` count as `i64::MAX`, and a time the model
+/// cannot hold is its default time.
+fn time_of(clock: Clock) -> larsal_model::Time {
+    let secs = i64::try_from(clock().as_secs()).unwrap_or(i64::MAX);
     larsal_model::Time::from_unix(secs).unwrap_or_default()
 }
 
@@ -186,7 +198,10 @@ impl core::fmt::Debug for SavedFile {
 /// is read back under `limits` with the reader itself, and the header and
 /// file sizes are checked, before the bytes are returned (FMT-08.12). No
 /// file is touched here; a failure returns only the error. Every secret
-/// stays in a wiping type.
+/// stays in a wiping type. `clock` is read once, before any other step: that
+/// one save time is every time the save writes itself (the padding item's
+/// time and the vault `_LAST_MODIFIED`, FMT-14.21) and the open time of the
+/// read-back.
 ///
 /// # Errors
 /// `Corrupt` for a model that breaks an invariant of `larsal_model::invariants`
@@ -203,6 +218,7 @@ pub fn save(
     host: &mut Host,
     limits: &limits::Limits,
     approval: Option<&CostReport>,
+    clock: Clock,
 ) -> Result<Saved, Error> {
     let random_failed = |_| Error::Io(std::io::ErrorKind::Other); // LD-76
     let mut draw = |n: usize| larsal_crypto::random::bytes(n).map_err(random_failed);
@@ -218,7 +234,7 @@ pub fn save(
         host,
         limits,
         approval,
-        now(),
+        time_of(clock),
         source,
     )
 }
@@ -443,6 +459,84 @@ mod tests {
         Ok(SecretBytes::new(vec![0x5A; n]))
     }
 
+    /// The unit tests' clock for open and save (E20-S2): a fixed
+    /// 2026-10-24T19:19:32Z, the open time of FMT-11's rows. No test here
+    /// depends on today, and none may name the OS clock (the B17 test below).
+    pub(crate) fn clock() -> Duration {
+        Duration::from_secs(1_792_869_572)
+    }
+
+    /// The lines of `text`, counted from 1, that name the OS clock: its
+    /// time type, its monotonic type or its epoch constant, as a whole word
+    /// in code or in a comment (an alias's import included). The three
+    /// words are built here, so this file does not hold them.
+    fn os_clock_lines(text: &str) -> Vec<usize> {
+        let tokens = [
+            concat!("System", "Time"),
+            concat!("Inst", "ant"),
+            concat!("UNIX", "_EPOCH"),
+        ];
+        (1..)
+            .zip(text.lines())
+            .filter(|(_, line)| {
+                line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| tokens.contains(&w))
+            })
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// E20-S2 (B17): no library source of this crate names the OS clock, so
+    /// vault code built for the web never reads it. Read at run time from
+    /// `CARGO_MANIFEST_DIR`: every `.rs` file under `src/`, folders walked,
+    /// and `build.rs` if there is one; a use fails with its file and line.
+    /// The check checks itself first: each of the three words is found, and
+    /// the walk reaches the nested `document/` folder.
+    #[test]
+    fn b17_no_os_clock_in_the_library() {
+        let planted = concat!(
+            "use std::time::{System",
+            "Time as S};\n",
+            "let t = std::time::Inst",
+            "ant::now();\n",
+            "// since UNIX",
+            "_EPOCH\n",
+            "let fine = MySystemTimes + an_Instant_x; // UNIX_EPOCHS\n",
+        );
+        assert_eq!(os_clock_lines(planted), [1, 2, 3]);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        let mut folders = vec![root.join("src")];
+        while let Some(folder) = folders.pop() {
+            for item in std::fs::read_dir(&folder).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let build = root.join("build.rs");
+        if build.exists() {
+            files.push(build);
+        }
+        // lib.rs, its 13 files beside it and document/'s four.
+        assert!(files.len() >= 18, "the walk missed sources: {files:?}");
+        assert!(
+            files.iter().any(|f| f.ends_with("document/read.rs")),
+            "the walk missed document/: {files:?}"
+        );
+        let mut found = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            for n in os_clock_lines(&text) {
+                found.push(format!("{}:{n}", file.display()));
+            }
+        }
+        assert!(found.is_empty(), "the OS clock is named at {found:?}");
+    }
+
     #[test]
     fn cry_03_t12_source_failure() {
         let mut fail = |_n: usize| Err(Error::Io(std::io::ErrorKind::Other));
@@ -501,6 +595,7 @@ mod tests {
             &mut host(),
             &limits::Limits::DEFAULT,
             None,
+            clock,
         ) else {
             panic!("a save with fresh values works")
         };
@@ -525,10 +620,10 @@ mod tests {
             ..Default::default()
         };
         let (mut h, l) = (host(), limits::Limits::DEFAULT);
-        let Ok(Saved::File(file)) = save(&vault(), &creds, None, &mut h, &l, None) else {
+        let Ok(Saved::File(file)) = save(&vault(), &creds, None, &mut h, &l, None, clock) else {
             panic!("saved")
         };
-        let Ok(Opened::Vault(opened)) = open(&file.bytes, &creds, &mut h, &l, None) else {
+        let Ok(Opened::Vault(opened)) = open(&file.bytes, &creds, &mut h, &l, None, clock) else {
             panic!("opened")
         };
         assert!(opened.key.v4() && *opened.key.kdf() == opened.header.kdf);
@@ -558,7 +653,7 @@ mod tests {
             password: Some(&p1),
             ..Default::default()
         };
-        let Ok(Opened::Vault(opened)) = open(&v3, &creds, &mut h, &l, None) else {
+        let Ok(Opened::Vault(opened)) = open(&v3, &creds, &mut h, &l, None, clock) else {
             panic!("opened")
         };
         assert!(!opened.key.v4());

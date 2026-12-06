@@ -546,6 +546,7 @@ impl Session {
                 &mut host,
                 &Limits::DEFAULT,
                 approval,
+                larsal_platform::macos::unix_time,
             )
         };
         // CRY-02.14: a save never asks. The user approved these settings at
@@ -947,7 +948,14 @@ impl Session {
     ) -> Option<Result<Box<larsal_format::OpenedVault>, ()>> {
         let mut host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
         let mut run = |approval: Option<&larsal_crypto::kdf::CostReport>| {
-            larsal_format::open(bytes, credentials, &mut host, &Limits::DEFAULT, approval)
+            larsal_format::open(
+                bytes,
+                credentials,
+                &mut host,
+                &Limits::DEFAULT,
+                approval,
+                larsal_platform::macos::unix_time,
+            )
         };
         let result = match run(None) {
             Ok(Opened::Ask(report)) if approve => run(Some(&report)),

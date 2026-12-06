@@ -1120,8 +1120,15 @@ fn write_vault(p: &Parsed, path: &str, mut v: Vault, creds: &Creds, ms: Option<u
             "Key derivation tuned to about {ms} ms on this Mac: {count} {word}."
         ));
     }
-    let file = match larsal_format::save(&v, &creds.get(), None, &mut host, &Limits::DEFAULT, None)
-    {
+    let file = match larsal_format::save(
+        &v,
+        &creds.get(),
+        None,
+        &mut host,
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    ) {
         Ok(Saved::File(f)) => f,
         _ => {
             return Err(fail(format!(

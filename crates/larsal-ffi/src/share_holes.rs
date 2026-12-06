@@ -76,9 +76,16 @@ fn write_with_key(file: &Path, vault: &Vault, key: &[u8]) {
         key_file: Some(&k),
         ..Credentials::default()
     };
-    let Saved::File(f) =
-        larsal_format::save(vault, &c, None, &mut host(), &Limits::DEFAULT, None).unwrap()
-    else {
+    let Saved::File(f) = larsal_format::save(
+        vault,
+        &c,
+        None,
+        &mut host(),
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    )
+    .unwrap() else {
         panic!("a cheap KDF")
     };
     std::fs::write(file, &f.bytes).unwrap();

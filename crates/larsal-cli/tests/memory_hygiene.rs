@@ -84,7 +84,16 @@ fn findings_leave_no_plain_value_in_freed_memory() {
     };
     let mut host = quick_host();
     let opened = scenario("F-034 open", *b"demo-use", || {
-        match open(&file, &creds, &mut host, &Limits::DEFAULT, None).unwrap() {
+        match open(
+            &file,
+            &creds,
+            &mut host,
+            &Limits::DEFAULT,
+            None,
+            larsal_platform::macos::unix_time,
+        )
+        .unwrap()
+        {
             Opened::Vault(v) => v,
             Opened::Ask(r) => panic!("cost question {r:?}"),
         }
@@ -100,6 +109,7 @@ fn findings_leave_no_plain_value_in_freed_memory() {
             &mut host,
             &Limits::DEFAULT,
             None,
+            larsal_platform::macos::unix_time,
         )
         .unwrap()
         {

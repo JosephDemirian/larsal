@@ -473,17 +473,26 @@ fn fmt_16_12_hardware_key_kept() {
         key_file: Some(&kf),
         hardware_key: Some(&hw),
     };
-    let Ok(Opened::Vault(first)) = open(&file, &full, &mut host(), &Limits::DEFAULT, None) else {
+    let Ok(Opened::Vault(first)) = open(&file, &full, &mut host(), &Limits::DEFAULT, None, clock)
+    else {
         panic!("opens")
     };
     let mut v = first.vault;
     cheap(&mut v);
-    let Saved::File(saved) = save(&v, &full, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+    let Saved::File(saved) =
+        save(&v, &full, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!()
     };
     assert!(matches!(
-        open(&saved.bytes, &full, &mut host(), &Limits::DEFAULT, None),
+        open(
+            &saved.bytes,
+            &full,
+            &mut host(),
+            &Limits::DEFAULT,
+            None,
+            clock
+        ),
         Ok(Opened::Vault(_))
     ));
     let no_hw = Credentials {
@@ -491,7 +500,15 @@ fn fmt_16_12_hardware_key_kept() {
         ..full
     };
     assert_eq!(
-        open(&saved.bytes, &no_hw, &mut host(), &Limits::DEFAULT, None).unwrap_err(),
+        open(
+            &saved.bytes,
+            &no_hw,
+            &mut host(),
+            &Limits::DEFAULT,
+            None,
+            clock
+        )
+        .unwrap_err(),
         Error::WrongKey
     );
 }
@@ -650,7 +667,8 @@ fn cry_03_t7_challenge() {
     };
     let mut salts = Vec::new();
     for _ in 0..2 {
-        let Saved::File(f) = save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+        let Saved::File(f) =
+            save(&v, &creds, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
         else {
             panic!()
         };
@@ -712,7 +730,8 @@ fn cry_03_t10_at_b03_ten_thousand_saves() {
         HashSet::new(),
     );
     for _ in 0..10_000 {
-        let Saved::File(f) = save(&v, &creds, None, &mut h, &Limits::DEFAULT, None).unwrap() else {
+        let Saved::File(f) = save(&v, &creds, None, &mut h, &Limits::DEFAULT, None, clock).unwrap()
+        else {
             panic!()
         };
         let hd = header_of(&f.bytes);

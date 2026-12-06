@@ -633,7 +633,13 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let opened = container::open(&bytes, &s.settings.password, &mut host, &Limits::DEFAULT);
+        let opened = container::open(
+            &bytes,
+            &s.settings.password,
+            &mut host,
+            &Limits::DEFAULT,
+            larsal_platform::macos::unix_time,
+        );
         #[cfg(test)]
         self.at(id, Point::Opened);
         drop(bytes);
@@ -663,7 +669,14 @@ impl Session {
                 }
                 #[cfg(test)]
                 self.at(id, Point::Trial);
-                let fits = run::fits(copy, s.group, &o.vault, now(), &mut host);
+                let fits = run::fits(
+                    copy,
+                    s.group,
+                    &o.vault,
+                    now(),
+                    &mut host,
+                    larsal_platform::macos::unix_time,
+                );
                 #[cfg(test)]
                 self.at(id, Point::Merged);
                 Ok(fits.map(|t| (t, version)))
@@ -771,6 +784,7 @@ impl Session {
             &mut host,
             &Limits::DEFAULT,
             record.as_deref(),
+            larsal_platform::macos::unix_time,
         );
         let looked = match looked {
             Ok(looked) => looked,
@@ -788,6 +802,7 @@ impl Session {
             &Limits::DEFAULT,
             &keep,
             &looked,
+            larsal_platform::macos::unix_time,
         ) {
             Ok(head) => {
                 self.settings.note_share_written(&written, &run::hex(&head));
@@ -1195,14 +1210,21 @@ pub(crate) mod tests {
             &mut host(),
             &Limits::DEFAULT,
             &[],
+            larsal_platform::macos::unix_time,
         )
         .unwrap();
     }
 
     /// The vault in the file at `path`.
     pub(crate) fn read(path: &Path, password: &str) -> Result<Vault, Error> {
-        container::open_file(path, &secret(password), &mut host(), &Limits::DEFAULT)
-            .map(|o| o.vault)
+        container::open_file(
+            path,
+            &secret(password),
+            &mut host(),
+            &Limits::DEFAULT,
+            larsal_platform::macos::unix_time,
+        )
+        .map(|o| o.vault)
     }
 
     /// `of`'s Team as a container at `path` (another member's export).
@@ -1849,6 +1871,7 @@ pub(crate) mod tests {
             &mut host(),
             &Limits::DEFAULT,
             &keep,
+            larsal_platform::macos::unix_time,
         );
         assert!(
             matches!(
@@ -3422,6 +3445,7 @@ mod backup_regressions {
                                 &mut host(),
                                 &Limits::DEFAULT,
                                 &keep,
+                                larsal_platform::macos::unix_time,
                             );
                             assert!(
                                 matches!(
@@ -3471,6 +3495,7 @@ mod backup_regressions {
             &mut host(),
             &Limits::DEFAULT,
             &keep,
+            larsal_platform::macos::unix_time,
         );
         println!(
             "write={result:?}; backup opens main={} share={}",
@@ -3644,6 +3669,7 @@ mod backup_regressions {
             &mut host(),
             &Limits::DEFAULT,
             &keep,
+            larsal_platform::macos::unix_time,
         );
         println!(
             "post-preflight folder swap: write={result:?}, main={} share={}",
@@ -3702,6 +3728,7 @@ mod backup_regressions {
             &mut host(),
             &Limits::DEFAULT,
             &keep,
+            larsal_platform::macos::unix_time,
         );
         let preserved = std::fs::read(&backup).unwrap() == before;
         let main = read(&backup, MAIN).is_ok();
@@ -3780,6 +3807,7 @@ mod backup_regressions {
             &mut host(),
             &Limits::DEFAULT,
             &keep,
+            larsal_platform::macos::unix_time,
         )
         .unwrap();
         read(&dest, SHARE).unwrap();
@@ -3870,6 +3898,7 @@ mod backup_regressions {
             &mut host(),
             &Limits::DEFAULT,
             &kept(vec![file.clone()], pattern),
+            larsal_platform::macos::unix_time,
         )
         .unwrap();
         read(&dest, SHARE).unwrap();
@@ -3965,6 +3994,7 @@ mod backup_regressions {
                 &mut host(),
                 &Limits::DEFAULT,
                 &keep,
+                larsal_platform::macos::unix_time,
             );
             assert!(matches!(
                 result,
@@ -4050,6 +4080,7 @@ mod backup_regressions {
                 &mut host(),
                 &Limits::DEFAULT,
                 &keep,
+                larsal_platform::macos::unix_time,
             )
             .unwrap();
             read(&target, SHARE).unwrap();

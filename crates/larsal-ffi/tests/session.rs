@@ -83,7 +83,14 @@ fn protected_values(name: &str, password: &str) -> Vec<String> {
         argon2_record: None,
         aes_record: None,
     };
-    let Ok(Opened::Vault(v)) = open(&file, &creds, &mut host, &Limits::DEFAULT, None) else {
+    let Ok(Opened::Vault(v)) = open(
+        &file,
+        &creds,
+        &mut host,
+        &Limits::DEFAULT,
+        None,
+        larsal_platform::macos::unix_time,
+    ) else {
         panic!("{name} opens")
     };
     let mut out = Vec::new();

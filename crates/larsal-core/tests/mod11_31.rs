@@ -79,7 +79,7 @@ fn save(v: &Vault, pw: &str) -> SavedFile {
         ..Default::default()
     };
     let Saved::File(f) =
-        larsal_format::save(v, &c, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::save(v, &c, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -92,7 +92,7 @@ fn open(bytes: &[u8], pw: &str) -> Result<OpenedVault, larsal_format::Error> {
         password: Some(&p),
         ..Default::default()
     };
-    match larsal_format::open(bytes, &c, &mut host(), &Limits::DEFAULT, None)? {
+    match larsal_format::open(bytes, &c, &mut host(), &Limits::DEFAULT, None, clock)? {
         Opened::Vault(o) => Ok(*o),
         Opened::Ask(_) => panic!("no ask"),
     }
@@ -319,12 +319,13 @@ fn mod11_31_a_record_with_a_hardware_key_part_matches_both_parts_only() {
         &mut host(),
         &Limits::DEFAULT,
         None,
+        clock,
     )
     .unwrap() else {
         panic!("no ask")
     };
     let Opened::Vault(o) =
-        larsal_format::open(&f.bytes, &both, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&f.bytes, &both, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -355,7 +356,7 @@ fn v3_file(p: &SecretString, key: &SoftwareKey) -> Vec<u8> {
         ..Default::default()
     };
     let Saved::File(f) =
-        larsal_format::save(&empty, &c, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::save(&empty, &c, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -429,7 +430,7 @@ fn mod11_31_a_record_of_a_version_3_file_with_a_hardware_key_matches() {
     };
     let file = v3_file(&p, &slot);
     let Opened::Vault(o) =
-        larsal_format::open(&file, &both, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&file, &both, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -464,7 +465,7 @@ fn mod11_31_t74_a_version_3_record_also_matches_the_password_alone() {
     };
     let file = v3_file(&p, &slot);
     let Opened::Vault(o) =
-        larsal_format::open(&file, &both, &mut host(), &Limits::DEFAULT, None).unwrap()
+        larsal_format::open(&file, &both, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
     else {
         panic!("no ask")
     };
@@ -517,7 +518,7 @@ fn mod11_31_t75_a_retired_key_with_a_password_plus_a_key_file() {
     let both = with(Some(&demo), Some(&k));
     let save_with = |v: &Vault, c: &Credentials<'_>| {
         let Saved::File(f) =
-            larsal_format::save(v, c, None, &mut host(), &Limits::DEFAULT, None).unwrap()
+            larsal_format::save(v, c, None, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
         else {
             panic!("no ask")
         };
@@ -525,7 +526,7 @@ fn mod11_31_t75_a_retired_key_with_a_password_plus_a_key_file() {
     };
     let open_with = |bytes: &[u8], c: &Credentials<'_>| {
         let Opened::Vault(o) =
-            larsal_format::open(bytes, c, &mut host(), &Limits::DEFAULT, None).unwrap()
+            larsal_format::open(bytes, c, &mut host(), &Limits::DEFAULT, None, clock).unwrap()
         else {
             panic!("no ask")
         };
@@ -784,4 +785,12 @@ fn mod11_31_t77_merge_anyway_drops_this_macs_item_for_the_bin_it_makes() {
     assert!(a.root.find_group(bin).is_none() && !has_entry(&a, 0x0d));
     let second = merge(&mut a, &c, &copy, t4).unwrap();
     assert!(second.changes.is_empty(), "second merge: no change");
+}
+
+/// The test's own system clock for open and save (E20-S2): today's time,
+/// as the open and save of the base read it.
+fn clock() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }
