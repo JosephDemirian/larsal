@@ -1,0 +1,12 @@
+# E13-S8 run 1 round 2, rulings R8 (C1-08), B2 and R14 (C1-14): what run 1 cannot run at its base, the run that covers each, and the record each goes in.
+# flow	story	run	record
+the device list and sign out everywhere (revoke one device and sign out of this one run in run 1)	E17-S3	run 2	proposed-cards.md
+sharing and removal, a shared vault	E18-S1 to E18-S5	run 2	proposed-cards.md
+the web vault (web/ is absent at the base)	E20	run 3	proposed-cards.md
+the encrypted QR link to the server	E21-S6	run 4	proposed-cards.md
+passkeys and SSH keys in the extension, the web vault and the larsal tool	E24-S6	run 5	proposed-cards.md
+the hybrid TLS link (X25519MLKEM768 in TLS 1.3)	E25-S5	run 2 (its base holds it)	proposed-cards.md
+file and folder names to the server	E22, E23	no run named yet	proposed-findings.md (Low, open)
+plans, payments and licence files on the server	E17-S5 to E17-S7	no run named yet	proposed-findings.md (Low, open)
+team features in the paid folder	E18-S6	no run named yet	proposed-findings.md (Low, open)
+the approval-line allowance told apart for E and N, and Class::File by its place	C1-14	run 2	proposed-findings.md (Info, open)

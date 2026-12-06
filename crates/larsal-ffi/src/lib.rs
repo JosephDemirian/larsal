@@ -50,6 +50,10 @@ pub mod sync_seam;
 pub mod sync_seam;
 #[cfg(test)]
 mod test_dir;
+
+#[cfg(all(test, feature = "sync"))]
+mod e13s8;
+
 pub mod vault_settings;
 pub mod views;
 pub mod window;

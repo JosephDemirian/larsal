@@ -1,0 +1,20 @@
+# E13-S8 run 1 round 2, ruling R9: the lines of ruling (5b)'s places that hold a promise word (promise.rs PHRASES). Round 3 (B3, C1R2-03): Main 8af2ec4's places and "never leave".
+# place	line	states the promise	says zero-knowledge	end-to-end as the main claim	note
+README.md	7	yes	yes	no	the claim
+ABOUT.md	9	yes	yes	no	the claim (LD-340)
+design/website/index.html	7	yes	no	no	"only you can open": the promise without the word (finding)
+design/website/index.html	472	yes	no	no	"only you can open": the promise without the word (finding)
+design/website/index.html	525	yes	no	no	"Nobody else holds a key, not even the people who make Larsal": the promise without the word (finding)
+design/website/site.js	320	no	no	no	Touch ID: a locked vault shows nothing, "not even a title" (the lock screen, not the promise)
+design/website/site.js	324	yes	no	no	"Breach Checks Without Sharing": "Find leaked passwords by sending only five characters of a hash. Your passwords never leave your Mac.": the promise without the word (finding, round 3, C1R2-03: "never leave")
+design/website/site.js	396	yes	no	no	"Nobody can reset it, not even the people who make Larsal": the promise without the word (finding, ruling R9)
+design/option-a/proposals.html	368	yes	no	no	"The server stores them encrypted and cannot open them": the promise without the word (finding)
+design/option-a/proposals.html	384	no	no	no	"nobody can change it": a shared vault's unlock cost
+design/option-a/proposals.html	412	yes	no	no	"It never leaves your Macs, and nobody can reset it": the promise without the word (finding, ruling R9)
+macos/Larsal/SavingSheets.swift	48	no	no	no	"Apps that only read the older format cannot open it": a format note
+macos/Larsal/SyncModel.swift	13	no	no	no	a doc comment, not a Swift string (E16-S9): "Only states, ids and words cross; the key-file part never leaves Rust" (lines 11 to 13): what crosses the app's bridge to the core, not the promise to the user (round 3)
+macos/Larsal/SyncPages.swift	101	yes	no	no	the string of lines 100 and 101 (E16-S9, Vault Settings' Sync help): "Puts this vault on your server, so your other Macs can sync it. The server keeps it encrypted and cannot open it.": the server's side of the promise without the word (finding, round 3)
+macos/Larsal/SyncPages.swift	131	yes	no	no	the string of lines 130 and 131 (E16-S9, Settings' Sync page with no server): "Keeps your vaults the same on your Macs through a Larsal server you run. The server stores them encrypted and cannot open them.": the server's side of the promise without the word (finding, round 3)
+macos/Larsal/SyncViews.swift	174	yes	no	no	the string of lines 173 and 174 (E16-S9, the Sync settings row with no server): the same sentence as SyncPages.swift:131: the server's side of the promise without the word (finding, round 3)
+macos/Larsal/VaultEdits.swift	285	no	no	no	"Cannot open <name>": an error toast
+extension/test/test_driver.py	996	no	no	no	a test comment: no bind "not even on loopback"
