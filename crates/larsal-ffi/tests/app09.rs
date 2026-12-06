@@ -546,6 +546,7 @@ fn sign_vault(dir: &std::path::Path, key: Vec<u8>) -> String {
         &mut host,
         &Limits::DEFAULT,
         None,
+        larsal_platform::macos::unix_time,
     ) else {
         panic!("save the demo vault");
     };
