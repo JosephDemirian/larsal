@@ -23,7 +23,7 @@ Words used in this card:
 - **zero id**: 16 zero bytes, written `AAAAAAAAAAAAAAAAAAAAAA==`. It means "none".
 - **live entry**: an entry that sits in a group. **history item**: an older copy of an entry, kept in that entry's `History`.
 - **fail**: the whole open fails with `Corrupt` (plan/architecture.md, error.rs). No part of the document is used. APP-06 owns the text shown on screen.
-- **open time**: one UTC timestamp in whole seconds, taken once when the read starts (FMT-10.10, FMT-12.7). Larsal uses this one value for every time it fills in while reading the document. The reference instead reads the clock each time it needs such a value, so its values can differ from each other by the time the read takes; tests compare against Larsal's single value.
+- **open time**: one UTC timestamp in whole seconds, read once, when the read starts, from the clock the caller passes to `open` (`larsal_format::Clock`, the time since 1970-01-01T00:00:00Z; B17): the app and the command line tool pass larsal-platform's system clock, larsal-web the browser's time, and tests a fixed clock (FMT-10.10, FMT-12.7). Only whole seconds count; a clock past the largest signed 64-bit count of seconds counts as that largest count, and a time the model cannot hold becomes 0001-01-01T00:00:00Z. larsal-format never reads the OS clock itself. Larsal uses this one value for every time it fills in while reading the document. The reference instead reads the clock each time it needs such a value, so its values can differ from each other by the time the read takes; tests compare against Larsal's single value.
 - **text**: an XML text value. It is read exactly as it is, including leading and trailing white space.
 
 ## Inputs and outputs

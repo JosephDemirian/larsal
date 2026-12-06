@@ -526,7 +526,7 @@ Any browser, Larsal not installed
 
 Additions to existing crates and files (new files or new functions, no existing row changed):
 - `larsal-crypto`: the channel's key schedule (X25519, HKDF-SHA256, AES-256-GCM) in a new `bridge.rs`, from E7-S1 on top of E16-S2's crates. On wasm, `larsal-crypto::random` stays the only door; it reaches `crypto.getRandomValues` through getrandom's custom backend, whose one function larsal-web defines with the error type larsal-crypto re-exports (`larsal_crypto::random::BackendError`), so larsal-web never depends on getrandom (B16).
-- `larsal-format`: open and save take the time from the caller (B17).
+- `larsal-format`: open and save take the time from the caller (B17): `larsal_format::Clock = fn() -> Duration`, read once by each. larsal-ffi and larsal-cli pass `larsal_platform::macos::unix_time`, the one OS wall clock of opens and saves; larsal-share's `container` and `run::fits` take a clock from their caller (E20-S2).
 - `larsal-ffi`: `browser.rs`, `bridge_vaults.rs` and the debug-only `browser_seam.rs` (rows in the larsal-ffi table; LD-556).
 - `vendor/crates-io/getrandom-0.4.3/src/backends/custom.rs` restored byte for byte from upstream (LD-221 (3), (7)); `.cargo/config.toml` sets `getrandom_backend = "custom"` and `curve25519_dalek_bits = "64"` for the wasm target only.
 - `macos/`: the Safari target, the app-group entitlement on Larsal and on its app extension (needs a team id: D7, or the free personal team if it can sign a group), and a build phase that copies `larsal-bridge` into the bundle.

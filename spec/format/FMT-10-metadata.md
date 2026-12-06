@@ -77,7 +77,7 @@ The reference decodes the four non-UTF-8 forms and opens such documents (observe
 
 FMT-10.9 Document type declarations. The reference accepts a `<!DOCTYPE ...>`, expands internal entities declared in it, and silently replaces an external entity with empty text (observed with a local file entity). Larsal rejects any document that contains a `<!DOCTYPE` as `Corrupt`, before reading further (security plan: no DTD, no entities, ever). A reference to an undefined entity (for example `&nbsp;`) is rejected by both.
 
-FMT-10.10 `Meta` children: write order, types, defaults and versions. Larsal writes the elements in exactly this order, except row 28, which is written directly after row 13 (decided: spec/decisions.md LD-62). "Default" is the value for a new vault and the value kept when the element is missing on read. "Open time" means the current UTC time, in whole seconds, taken when the read starts.
+FMT-10.10 `Meta` children: write order, types, defaults and versions. Larsal writes the elements in exactly this order, except row 28, which is written directly after row 13 (decided: spec/decisions.md LD-62). "Default" is the value for a new vault and the value kept when the element is missing on read. "Open time" means the current UTC time, in whole seconds, read once from the caller's clock when the read starts (FMT-11 "open time", B17).
 
 | # | Element | Type (FMT-12) | Default (new vault, and when missing on read) | Written in | If invalid on read |
 |---|---|---|---|---|---|
