@@ -190,6 +190,10 @@
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
+ "workspace:larsal-browser/ld308_secret_reader": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:larsal-cli/bench_system": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
