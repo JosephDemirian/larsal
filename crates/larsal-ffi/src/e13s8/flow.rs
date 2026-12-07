@@ -977,7 +977,7 @@ fn flows_of_run_1(
     steps.snap("a1-compared");
     e_side.codes_match().seal(&mut e, &*clock).unwrap();
     steps.snap("a1-sealed");
-    let sealed = ready(n_side.codes_match().poll(&mut nc, &*clock).unwrap());
+    let mut sealed = ready(n_side.codes_match().poll(&mut nc, &*clock).unwrap());
     let n_keep = Memory::default();
     sealed.finish(&mut nc, &pw, &n_keep).unwrap();
     steps.snap("a1-ended");
