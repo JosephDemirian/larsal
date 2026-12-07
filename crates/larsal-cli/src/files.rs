@@ -747,7 +747,10 @@ fn decrypt(
         drop(scratch);
         snapshot?
     };
-    let validated = match snapshot.unlock(unlock)?.validate(control)? {
+    // E25-S6, F-892: a quit signal ends a hostile header between its
+    // stanzas, with no phase line of its own.
+    let quit = &mut |_: Phase, _: u64| guard.caught().is_none();
+    let validated = match snapshot.unlock_with(unlock, quit)?.validate(control)? {
         Validation::Ready(v) if !weak_key => v,
         Validation::Ready(v) => {
             consent(guard, WEAK_FILE, SAVE_READABLE)?;

@@ -4411,6 +4411,12 @@ fn cry05_19_t29_no_key_in_any_stored_byte_after_e25s3() {
             what,
             larsal_crypto::hash::sha256(&[value]).expose().to_vec(),
         ));
+        // E25-S6, F-712: a 16-byte half of a value of 32 bytes or more.
+        if value.len() >= 32 {
+            for half in [&value[..16], &value[value.len() - 16..]] {
+                needles.extend(encoded(half).into_iter().map(|n| (what, n)));
+            }
+        }
     }
 
     // The stored bytes: every request and reply, every file of the server's data
@@ -4452,12 +4458,18 @@ fn cry05_19_t29_no_key_in_any_stored_byte_after_e25s3() {
         ("kem_public_key", kem_key),
         ("kem_signature", &binding[..]),
     ];
-    for w in &wraps {
+    let suites: Vec<Vec<u8>> = wraps
+        .iter()
+        .map(|w| w.suite.iter().flat_map(|n| n.to_be_bytes()).collect())
+        .collect();
+    for (w, suite) in wraps.iter().zip(&suites) {
         public.extend([
             ("a wrap's enc", &w.enc[..]),
             ("a wrap's ct", &w.ct[..]),
             ("a wrap's info", &w.info[..]),
             ("a wrap's signature", &w.signature[..]),
+            ("a wrap's signer", &w.signer[..]),
+            ("a wrap's suite", &suite[..]),
         ]);
     }
     for (what, value) in &public {

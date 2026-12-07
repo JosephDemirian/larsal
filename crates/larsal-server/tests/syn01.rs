@@ -1284,3 +1284,43 @@ fn syn02_8_second_server_on_one_folder_is_refused() {
         assert!(r.body == body, "the upload's bytes");
     });
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// E25-S6 attack (1), F-957 (CRY-05.11; E25-S5 round 2 C1-1): a client that
+/// lists X25519 before X25519MLKEM768, with its one key share for X25519 (as
+/// rustls sends for the first group), gets X25519 over TLS 1.3 from the
+/// server binary, and that handshake is logged as classical: the line that
+/// names X25519, then the request line. rustls's server takes the client's
+/// order, so the server's own order (X25519MLKEM768 first) cannot be seen
+/// on the wire.
+#[test]
+fn cry05_rt_f957_a_client_listing_x25519_first_gets_x25519_and_the_classical_log_line() {
+    let (server, s, _, _out) = t19_server();
+    let groups = vec![kx_group::X25519, larsal_crypto::tls::X25519MLKEM768];
+    let config = client_config(&s.cert, &[&version::TLS13], groups);
+    let offered = offer(&config);
+    assert_eq!(offered.versions, Some(vec![0x0304]));
+    assert_eq!(offered.groups, Some(vec![0x001D, 0x11EC]));
+    assert_eq!(offered.shares, Some(vec![0x001D]));
+    let (v, group, shown, status) = block_on(t19_health(&s, TlsConnector::from(config)));
+    assert_eq!(v, Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(group, Some(NamedGroup::X25519));
+    assert_eq!(status, 200);
+    assert_eq!(shown, s.cert.to_vec());
+    let log = t19_log(server);
+    let lines: Vec<&str> = log.lines().collect();
+    println!(
+        "E25-S6 F-957 client listing X25519 first: offers {offered:04X?}; server offers {:?}; agreed {v:?} {group:?}, status {status}; log {lines:?}",
+        server_groups()
+    );
+    assert_eq!(lines.len(), 2, "{log}");
+    assert_eq!(
+        lines[0],
+        "larsal-server: classical TLS key exchange: X25519"
+    );
+    assert!(
+        lines[1].starts_with("larsal-server: GET health 200 "),
+        "{log}"
+    );
+}

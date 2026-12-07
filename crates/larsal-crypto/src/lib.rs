@@ -48,3 +48,13 @@ pub mod wrap;
 pub mod wrap_record;
 
 pub use error::Error;
+
+// E25-S6 (F-959): in this crate's unit tests only, every block handed back
+// passes larsal-platform's test probe (a dev-dependency) before the system
+// allocator, so a test sees a freed, unwiped copy of a secret by its needle.
+#[cfg(test)]
+static SEEN: larsal_platform::memory::Seen = larsal_platform::memory::Seen::new();
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: larsal_platform::memory::Probe<std::alloc::System> =
+    larsal_platform::memory::Probe(std::alloc::System, &SEEN);

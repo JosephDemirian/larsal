@@ -1338,9 +1338,12 @@ fn decrypt_with(
         return Err(fail(Error::Cancelled));
     }
     pass.release();
+    // E25-S6, F-892: a Cancel ends a hostile header between its stanzas;
+    // nothing is written until the next safe point, so no gate is taken.
+    let go_on = &mut |_: Phase, _: u64| !job.revoked.load(Ordering::SeqCst);
     let unwrapped = match key {
-        Key::Phrase(p) => snapshot.unlock(&Unlock::Passphrase(p)),
-        Key::Ids(ids) => snapshot.unlock(&Unlock::Identities(ids)),
+        Key::Phrase(p) => snapshot.unlock_with(&Unlock::Passphrase(p), go_on),
+        Key::Ids(ids) => snapshot.unlock_with(&Unlock::Identities(ids), go_on),
         Key::File(file, phrase) => {
             let mut file = file.as_ref().ok_or_else(|| fail(Error::Input))?;
             let ids = Identities::read_key_file(&mut file, phrase.as_ref()).map_err(fail)?;
@@ -1349,7 +1352,7 @@ fn decrypt_with(
             if ids.from_weak_file() && !consent(job) {
                 return Err(fail(Error::Cancelled));
             }
-            snapshot.unlock(&Unlock::Identities(&ids))
+            snapshot.unlock_with(&Unlock::Identities(&ids), go_on)
         }
     }
     .map_err(fail)?;

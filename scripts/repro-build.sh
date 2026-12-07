@@ -87,6 +87,11 @@ cargo build --release --offline --locked -p larsal-cli
 cargo build --release --offline --locked -p larsal-ffi ${core_features[@]+"${core_features[@]}"}
 # E7-S6: the browsers' host program, also in its own run (libc only).
 cargo build --release --offline --locked -p larsal-bridge
+# E25-S6 (F-710, LD-673): no test-only crypto seam in the core or the tool,
+# checked on the core built above, with its own arguments (none under
+# --no-net, where the check also refuses any network code), so the archive
+# copied below is the one checked (R2-1).
+scripts/check-release-seams.sh --core ${core_features[@]+"${core_features[@]}"}
 out=$target/repro
 rm -rf "$out" && mkdir -p "$out"
 cp "$target/release/larsal" "$target/release/liblarsal_ffi.a" "$target/release/larsal-bridge" "$target/release/larsal-sign" LICENSE "$out/"

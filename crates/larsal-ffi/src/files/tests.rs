@@ -2481,3 +2481,109 @@ fn fil_rt_fil01_t10_two_keys_under_one_label_are_told_apart() {
     );
     assert_eq!(id_of(&decrypt(&d, by(first), &sealed, "y.bin")), "done");
 }
+
+/// E25-S6, F-892 (E25-S4 ruling (d), Low, carried to E25-S6): the worst
+/// header the limits allow for a hybrid decrypt, a real file to 1,024
+/// `age1pq` recipients tried with a key file of 64 hybrid identities, none
+/// of them a recipient (about 33 s of work on this Mac, F-892), must never
+/// leave the user stuck: Cancel (the sheet's revoke, here `end_within`, which
+/// marks the job and waits at most its bound) ends the work within 1 s, and
+/// no output is left. At the base the header's identity loop runs before any
+/// safe point (larsal-files decrypt.rs, `unwrap_stanza`), so the job is not
+/// over after 1 s.
+#[test]
+fn cry05_rt_f892_cancel_ends_the_worst_hybrid_header_within_one_second_with_no_output() {
+    let _one = serial();
+    let d = Demo::new("f892");
+    let mut list = String::new();
+    for _ in 0..larsal_files::limits::MAX_IDENTITIES {
+        let (identity, _) = generate_identity().unwrap();
+        list.push_str(identity.expose());
+        list.push('\n');
+    }
+    let key = d.file("ids.key", list.as_bytes());
+    let recipients: Vec<String> = (0..larsal_files::limits::MAX_RECIPIENTS)
+        .map(|_| generate_identity().unwrap().1.to_text().unwrap())
+        .collect();
+    let source = d.file("a.bin", &demo_bytes(1_000));
+    let job = started(
+        d.s.encrypt_file_recipients(recipients, source, d.out(), "hostile.age".into())
+            .unwrap(),
+    );
+    assert_eq!(id_of(&finish(&job)), "done");
+    let hostile = d.dir.join("out/hostile.age").to_string_lossy().into_owned();
+    let credential = FileCredential::KeyFile {
+        path: key,
+        passphrase: None,
+    };
+    let job = started(
+        d.s.decrypt_file(credential, hostile, d.out(), "plain".into())
+            .unwrap(),
+    );
+    // The copy to scratch is done long before this; the header's work runs.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!job.progress().finished, "the hostile header is no work");
+    let start = Instant::now();
+    let over = job.end_within(1_000);
+    let took = start.elapsed();
+    println!("E25-S6 F-892: Cancel during the worst hybrid header: over {over} after {took:?}");
+    assert!(
+        over,
+        "Cancel left the user waiting: not over after {took:?}"
+    );
+    assert_eq!(id_of(&finish_within(&job, 2)), "MSG-FILE-CANCELLED");
+    assert_eq!(d.out_names(), ["hostile.age"], "an output was left");
+}
+
+/// E25-S6, F-892 (E25-S4 ruling (d)), the Builder: the same worst header,
+/// stopped by the call the sheet's Cancel makes (`FileJob::revoke`, which
+/// FileFlow runs on a thread of its own). `revoke` returns at once, since
+/// the header's work holds no gate, and the job is over within 1 s,
+/// cancelled, with no output.
+#[test]
+fn cry05_rt_f892_the_sheets_cancel_ends_the_worst_hybrid_header_within_one_second() {
+    let _one = serial();
+    let d = Demo::new("f892r");
+    let mut list = String::new();
+    for _ in 0..larsal_files::limits::MAX_IDENTITIES {
+        list.push_str(generate_identity().unwrap().0.expose());
+        list.push('\n');
+    }
+    let key = d.file("ids.key", list.as_bytes());
+    let recipients: Vec<String> = (0..larsal_files::limits::MAX_RECIPIENTS)
+        .map(|_| generate_identity().unwrap().1.to_text().unwrap())
+        .collect();
+    let source = d.file("a.bin", &demo_bytes(1_000));
+    let job = started(
+        d.s.encrypt_file_recipients(recipients, source, d.out(), "hostile.age".into())
+            .unwrap(),
+    );
+    assert_eq!(id_of(&finish(&job)), "done");
+    let hostile = d.dir.join("out/hostile.age").to_string_lossy().into_owned();
+    let credential = FileCredential::KeyFile {
+        path: key,
+        passphrase: None,
+    };
+    let job = started(
+        d.s.decrypt_file(credential, hostile, d.out(), "plain".into())
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!job.progress().finished, "the hostile header is no work");
+    let start = Instant::now();
+    job.revoke();
+    let returned = start.elapsed();
+    while !job.progress().finished && start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = start.elapsed();
+    println!(
+        "E25-S6 F-892: the sheet's Cancel: revoke returned after {returned:?}, over after {took:?}"
+    );
+    assert!(
+        job.progress().finished,
+        "Cancel left the user waiting: not over after {took:?}"
+    );
+    assert_eq!(id_of(&finish_within(&job, 2)), "MSG-FILE-CANCELLED");
+    assert_eq!(d.out_names(), ["hostile.age"], "an output was left");
+}

@@ -1570,3 +1570,350 @@ fn cry05_14_times_on_this_mac() {
         println!("TIMING {what}: median of 101 = {us:.1} us");
     }
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// E25-S6 attack (4), the quantum oracle, on CRY-05.3's seal (every wrap
+/// record of E25-S3 and every age1pq stanza of E25-S4 is one): the test
+/// records a seal and hands the attacker the X25519 private half of it, the
+/// sender's ephemeral X25519 secret (enc's last 32 bytes are its public
+/// key), as a quantum computer would recover it. The attacker encapsulates
+/// again to the same recipient with that secret and its best guess of the
+/// ML-KEM randomness, seals zeros with what it gets and XORs the keystream
+/// onto the recorded ct. With the ML-KEM randomness too (the control) this
+/// rebuilds enc byte for byte and opens the record, so the method is sound;
+/// without it, every guess rebuilds the X25519 part of enc and still opens
+/// nothing. The recorded draw is fresh random bytes, as `random::bytes`
+/// gives `seal`.
+#[test]
+fn cry05_rt_quantum_oracle_with_every_x25519_secret_cannot_open_a_wrap_or_an_age1pq_stanza() {
+    let (seed, pk) = xwing_keypair().unwrap();
+    let wrap_info =
+        sign::field_list(&[b"sync-wrap-info-v1", b"keypart", &[3; 16], &[4; 16]]).unwrap();
+    let other = random::bytes(ENCAP_RANDOMNESS).unwrap();
+    let cases: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "a key-file part wrap",
+            &wrap_info,
+            b"demo key-file part of 32 bytes!!",
+        ),
+        (
+            "an age1pq stanza",
+            b"age-encryption.org/mlkem768x25519",
+            b"demo file key 16",
+        ),
+    ];
+    for (what, info, plaintext) in cases {
+        let draw = random::bytes(ENCAP_RANDOMNESS).unwrap();
+        let (rand_m, rand_x) = draw.expose().split_at(32);
+        let (enc, ct) = seal_with(scripted(draw.expose()), &pk, info, &[], plaintext).unwrap();
+        assert_eq!(
+            open(&seed, &enc, info, &ct).unwrap().expose(),
+            plaintext,
+            "{what}"
+        );
+        let attempt = |m: &[u8]| {
+            let zeros = vec![0u8; plaintext.len()];
+            let (enc2, keystream) =
+                seal_with(scripted(&[m, rand_x].concat()), &pk, info, &[], &zeros).unwrap();
+            let guess: Vec<u8> = ct
+                .iter()
+                .zip(&keystream)
+                .take(plaintext.len())
+                .map(|(a, b)| a ^ b)
+                .collect();
+            (enc2, guess)
+        };
+        let (enc2, guess) = attempt(rand_m);
+        assert_eq!(enc2, enc, "{what}: control, the oracle with every secret");
+        assert_eq!(
+            guess, plaintext,
+            "{what}: control, the oracle with every secret"
+        );
+        let enc_hash = hash::sha256(&[&enc]).expose().to_vec();
+        for (how, m) in [
+            ("zero", vec![0u8; 32]),
+            ("0xff", vec![0xff; 32]),
+            ("another seal's", other.expose()[..32].to_vec()),
+            ("the X25519 secret as", rand_x.to_vec()),
+            ("SHA-256 of enc as", enc_hash),
+        ] {
+            let (enc2, guess) = attempt(&m);
+            assert_eq!(
+                enc2[ENC - 32..],
+                enc[ENC - 32..],
+                "{what}, {how}: the oracle holds the X25519 half"
+            );
+            assert_ne!(enc2[..ENC - 32], enc[..ENC - 32], "{what}, {how}");
+            assert_ne!(
+                guess, plaintext,
+                "{what}: opened with the X25519 secrets and {how} ML-KEM randomness"
+            );
+        }
+    }
+}
+
+/// E25-S6 attack (1) at CRY-05.3's open: an enc whose ML-KEM part is zeroed,
+/// taken from another wrap to the same key or to another key, or cut away,
+/// and an enc whose X25519 part is taken from another wrap, never open. A
+/// whole-length enc reaches the decapsulation (FIPS 203's implicit rejection
+/// gives another secret, the tag fails); a cut one is refused before it.
+#[test]
+fn cry05_rt_xwing_enc_with_its_mlkem_part_zeroed_cut_or_swapped_from_another_wrap_is_refused() {
+    let (seed, pk) = xwing_keypair().unwrap();
+    let (_, other_pk) = xwing_keypair().unwrap();
+    let info = b"demo wrap info";
+    let key = [0x4b; 32];
+    let (enc, ct) = seal(&pk, info, &key).unwrap();
+    let (second, _) = seal(&pk, info, &key).unwrap();
+    let (theirs, _) = seal(&other_pk, info, &key).unwrap();
+    let ml = ENC - 32;
+    let with = |head: &[u8], tail: &[u8]| [head, tail].concat();
+    probe::take();
+    assert_eq!(open(&seed, &enc, info, &ct).unwrap().expose(), key);
+    assert_eq!(probe::take(), 1);
+    for (what, bad) in [
+        ("ML-KEM part zeroed", with(&[0; ENC - 32], &enc[ml..])),
+        (
+            "ML-KEM part of another wrap to this key",
+            with(&second[..ml], &enc[ml..]),
+        ),
+        (
+            "ML-KEM part of a wrap to another key",
+            with(&theirs[..ml], &enc[ml..]),
+        ),
+        (
+            "X25519 part of another wrap to this key",
+            with(&enc[..ml], &second[ml..]),
+        ),
+        ("the other wrap's whole enc", second.clone()),
+    ] {
+        assert_eq!(
+            open(&seed, &bad, info, &ct).err(),
+            Some(Error::WrapInvalid),
+            "{what}"
+        );
+        assert_eq!(probe::take(), 1, "{what}: decapsulated once");
+    }
+    for (what, bad) in [
+        ("cut to its X25519 part", enc[ml..].to_vec()),
+        ("cut to its ML-KEM part", enc[..ml].to_vec()),
+        (
+            "ML-KEM part one byte short",
+            with(&enc[..ml - 1], &enc[ml..]),
+        ),
+    ] {
+        assert_eq!(
+            open(&seed, &bad, info, &ct).err(),
+            Some(Error::WrapInvalid),
+            "{what}"
+        );
+        assert_eq!(probe::take(), 0, "{what}: no decapsulation");
+    }
+}
+
+/// E25-S6 attacks (1) and (2) on CRY-05.5: a composite key or signature of
+/// the wrong size (1,983 and 1,985; 3,372 and 3,374, a byte added at either
+/// end), each half alone against the whole key, each half zeroed, a half
+/// taken from a valid signature by another key or over another message, the
+/// two halves both taken from donors, and an Ed25519-only identity (a
+/// classical key and signature, bare or put in composite clothes: zero
+/// ML-DSA parts, or a real ML-DSA half with an Ed25519 half over M itself
+/// instead of M') are each `SignatureInvalid`.
+#[test]
+fn cry05_rt_composite_key_or_signature_of_the_wrong_size_or_with_a_half_removed_zeroed_or_swapped_is_refused()
+ {
+    use ed25519_dalek::Signer as _;
+    let (sk, pk) = identity_keypair().unwrap();
+    let (other_sk, _) = identity_keypair().unwrap();
+    let m = sign::field_list(&[b"sync-upload-v1", b"vault", b"1"]).unwrap();
+    let m2 = sign::field_list(&[b"sync-upload-v1", b"vault", b"2"]).unwrap();
+    let s = composite_sign(&sk, &m).unwrap();
+    let by_other_key = composite_sign(&other_sk, &m).unwrap();
+    let over_other_message = composite_sign(&sk, &m2).unwrap();
+    assert_eq!(composite_verify(&pk, &m, &s), Ok(()));
+    let ms = MLDSA_SIGNATURE;
+    let cat = |a: &[u8], b: &[u8]| [a, b].concat();
+    let ed_seed: [u8; 32] = sk.expose()[32..].try_into().unwrap();
+    let ed_over_m = ed25519_dalek::SigningKey::from_bytes(&ed_seed)
+        .sign(&m)
+        .to_bytes();
+    let signatures: Vec<(&str, Vec<u8>)> = vec![
+        ("3,372 bytes", s[..SIGNATURE - 1].to_vec()),
+        ("3,374 bytes, a byte added at the end", cat(&s, &[0])),
+        ("3,374 bytes, a byte added at the start", cat(&[0], &s)),
+        ("the ML-DSA half alone", s[..ms].to_vec()),
+        ("the Ed25519 half alone", s[ms..].to_vec()),
+        (
+            "the ML-DSA half zeroed",
+            cat(&[0; MLDSA_SIGNATURE], &s[ms..]),
+        ),
+        ("the Ed25519 half zeroed", cat(&s[..ms], &[0; 64])),
+        (
+            "another key's ML-DSA half",
+            cat(&by_other_key[..ms], &s[ms..]),
+        ),
+        (
+            "another key's Ed25519 half",
+            cat(&s[..ms], &by_other_key[ms..]),
+        ),
+        (
+            "another message's ML-DSA half",
+            cat(&over_other_message[..ms], &s[ms..]),
+        ),
+        (
+            "another message's Ed25519 half",
+            cat(&s[..ms], &over_other_message[ms..]),
+        ),
+        (
+            "both halves from donors",
+            cat(&by_other_key[..ms], &over_other_message[ms..]),
+        ),
+        (
+            "an Ed25519 signature over M in zero ML-DSA clothes",
+            cat(&[0; MLDSA_SIGNATURE], &ed_over_m),
+        ),
+        (
+            "a real ML-DSA half and an Ed25519 half over M, not M'",
+            cat(&s[..ms], &ed_over_m),
+        ),
+    ];
+    for (what, sig) in &signatures {
+        assert_eq!(
+            composite_verify(&pk, &m, sig),
+            Err(Error::SignatureInvalid),
+            "{what}"
+        );
+    }
+    for (what, key) in [
+        ("a 1,983-byte key", pk[..IDENTITY_PUBLIC - 1].to_vec()),
+        ("a 1,985-byte key", cat(&pk, &[0])),
+        (
+            "the ML-DSA-65 key alone (1,952)",
+            pk[..MLDSA_PUBLIC].to_vec(),
+        ),
+        ("the Ed25519 key alone (32)", pk[MLDSA_PUBLIC..].to_vec()),
+        (
+            "an Ed25519 key in zero ML-DSA clothes",
+            cat(&[0; MLDSA_PUBLIC], &pk[MLDSA_PUBLIC..]),
+        ),
+    ] {
+        assert_eq!(
+            composite_verify(&key, &m, &s),
+            Err(Error::SignatureInvalid),
+            "{what}"
+        );
+    }
+    // An Ed25519-only identity, bare: a classical key and signature.
+    assert_eq!(
+        sign::ed25519_verify(&pk[MLDSA_PUBLIC..], &m, &ed_over_m),
+        Ok(())
+    );
+    assert_eq!(
+        composite_verify(&pk[MLDSA_PUBLIC..], &m, &ed_over_m),
+        Err(Error::SignatureInvalid)
+    );
+}
+
+/// E25-S6 attack (5) on CRY-05.5's domain separation: a signature by the
+/// right key whose M' has another Prefix or none, another composite's Label
+/// or none, a non-empty ctx, or whose ML-DSA half was made with another
+/// context (none, or the Label one byte short) is refused. The signer below
+/// makes RFC 10073's M' by hand from the key's two seeds; the control shows
+/// that with the RFC's Prefix and Label, an empty ctx and context Label it
+/// makes a signature that verifies, so each refusal is the changed part's.
+#[test]
+fn cry05_rt_composite_prefix_label_or_ctx_changed_is_refused() {
+    use ed25519_dalek::Signer as _;
+    let (sk, pk) = identity_keypair().unwrap();
+    let m = sign::field_list(&[b"sync-kem-key-v1", &[1; 16], b"demo receiving key"]).unwrap();
+    let (ml_seed, ed_seed) = halves(&sk).unwrap();
+    let digest = hash::sha512(&[&m]);
+    let by_hand = |prefix: &[u8], label: &[u8], ctx: &[u8], ml_ctx: &[u8]| -> Vec<u8> {
+        let len = [u8::try_from(ctx.len()).unwrap()];
+        let m_prime = [prefix, label, &len, ctx, digest.expose()].concat();
+        let key = ExpandedSigningKey::<MlDsa65>::from_seed(ml_seed.into());
+        let ml = key.sign_deterministic(&m_prime, ml_ctx).unwrap().encode();
+        let ed = ed25519_dalek::SigningKey::from_bytes(ed_seed)
+            .sign(&m_prime)
+            .to_bytes();
+        [ml.as_slice(), &ed].concat()
+    };
+    assert_eq!(
+        composite_verify(&pk, &m, &by_hand(PREFIX, LABEL, &[], LABEL)),
+        Ok(()),
+        "control"
+    );
+    let other_label: &[u8] = b"COMPSIG-MLDSA65-ECDSA-P256-SHA512";
+    let short_label = &LABEL[..LABEL.len() - 1];
+    for (what, sig) in [
+        (
+            "another Prefix",
+            by_hand(b"CompositeAlgorithmSignatures2024", LABEL, &[], LABEL),
+        ),
+        ("no Prefix", by_hand(b"", LABEL, &[], LABEL)),
+        (
+            "another composite's Label",
+            by_hand(PREFIX, other_label, &[], other_label),
+        ),
+        ("no Label", by_hand(PREFIX, b"", &[], LABEL)),
+        ("a non-empty ctx", by_hand(PREFIX, LABEL, b"larsal", LABEL)),
+        ("ML-DSA context empty", by_hand(PREFIX, LABEL, &[], &[])),
+        (
+            "ML-DSA context the Label one byte short",
+            by_hand(PREFIX, LABEL, &[], short_label),
+        ),
+        (
+            "the module's own signer with a ctx",
+            sign_with(random::bytes, &sk, &m, b"larsal").unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            composite_verify(&pk, &m, &sig),
+            Err(Error::SignatureInvalid),
+            "{what}"
+        );
+    }
+}
+
+// --- E25-S6 round 2 (R2-2): an ML-KEM part whose t-hat is all zero ---------
+
+/// E25-S6 round 2, R2-2 (Checker 1 C1-F2; CRY-05.3, CRY-05.8, CRY-05.12): an
+/// ML-KEM part whose t-hat is all zero passes FIPS 203 section 7.2's type
+/// and modulus checks, yet anyone decapsulates to it (each ciphertext's v is
+/// Decompress(m) plus small noise), so a seal to it would be X25519 alone
+/// under a quantum-safe label. `receiving_key` refuses it, so `check_public`
+/// and `seal` refuse it before any random draw, with any rho and a real
+/// X25519 part. Controls: the real key passes, and so does the zero t-hat
+/// with one coefficient of 1 (a weak key made by its own owner is out of
+/// scope, CRY-05.8 and CRY-05.12).
+#[test]
+fn cry05_3_r2_2_an_mlkem_t_hat_of_all_zero_is_refused_before_any_draw() {
+    let (_, pk) = xwing_keypair().unwrap();
+    let draws = Rc::new(Cell::new(0));
+    let zero_t_hat = [&[0u8; MLKEM_T_HAT][..], &pk[MLKEM_T_HAT..]].concat();
+    let zero_ek = [&[0u8; PUBLIC_KEY - 32][..], &pk[PUBLIC_KEY - 32..]].concat();
+    for (what, key) in [
+        ("t-hat zero", &zero_t_hat),
+        ("t-hat and rho zero", &zero_ek),
+    ] {
+        assert_eq!(receiving_key(key).err(), Some(Error::WrapInvalid), "{what}");
+        assert_eq!(check_public(key), Err(Error::WrapInvalid), "{what}");
+        assert_eq!(
+            seal_with(counted(&draws), key, b"i", &[], b"demo").err(),
+            Some(Error::WrapInvalid),
+            "{what}: seal"
+        );
+    }
+    assert_eq!(draws.get(), 0, "a zero t-hat reached the draw");
+    let mut one = zero_t_hat.clone();
+    one[0] = 1;
+    for (what, key) in [("the real key", &pk), ("one coefficient of 1", &one)] {
+        assert_eq!(check_public(key), Ok(()), "control: {what}");
+        assert!(
+            seal_with(counted(&draws), key, b"i", &[], b"demo").is_ok(),
+            "control: {what}"
+        );
+    }
+    assert_eq!(draws.get(), 2);
+}

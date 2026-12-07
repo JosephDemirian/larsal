@@ -448,3 +448,125 @@ fn fil01_t11_fil01_23_a_low_order_x25519_part_of_a_hybrid_key_is_refused_at_pars
     let file = seal_to(PLAIN, &[Recipient::parse(&text).unwrap()]);
     assert_eq!(open(&file, &Unlock::Identities(&ids(PQ_A))).unwrap(), PLAIN);
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// E25-S6 attack (2) at the file layer (FIL-01.23, CRY-05.12): Bech32 text
+/// whose checksum is right but whose key is malformed. An `age1pq` recipient
+/// whose ML-KEM part has coefficient 0 at 3,329 (q) or 4,095 fails FIPS
+/// 203's modulus check, so it is refused at parse and nothing is sealed to
+/// it; an `AGE-SECRET-KEY-PQ-` identity of a 31- or 33-byte seed is no
+/// identity. Controls: the same encoders give back the real recipient and
+/// identity, and 3,328 (q - 1) still parses.
+#[test]
+fn cry05_rt_age1pq_with_a_right_checksum_but_a_malformed_key_or_seed_is_refused() {
+    use larsal_crypto::bech32;
+    let real = pq_rec(PQ_A).to_text().unwrap();
+    let key = bech32::decode_long(&real).unwrap();
+    assert_eq!(bech32::encode_long_lower(&key).unwrap(), real, "control");
+    let with = |value: u16| {
+        let [low, high] = value.to_le_bytes();
+        let mut k = key.clone();
+        k[0] = low;
+        k[1] = (k[1] & 0xf0) | high;
+        bech32::encode_long_lower(&k).unwrap()
+    };
+    assert!(Recipient::parse(&with(3328)).is_ok(), "control: q - 1");
+    for value in [3329, 4095] {
+        let text = with(value);
+        assert_eq!(
+            bech32::decode_long(&text).map(|k| k.len()),
+            Ok(pq::PUBLIC_KEY)
+        );
+        assert_eq!(
+            Recipient::parse(&text),
+            Err(Error::Recipient),
+            "coefficient {value}"
+        );
+    }
+    let mut read = ids(PQ_A);
+    let seed = read.hybrid.remove(0);
+    let again = bech32::encode_upper_secret("AGE-SECRET-KEY-PQ-", &seed).unwrap();
+    assert_eq!(again.expose(), PQ_A, "control");
+    for (what, bytes) in [
+        ("a 31-byte seed", seed.expose()[..31].to_vec()),
+        ("a 33-byte seed", [seed.expose(), &[0][..]].concat()),
+    ] {
+        let text =
+            bech32::encode_upper_secret("AGE-SECRET-KEY-PQ-", &SecretBytes::new(bytes)).unwrap();
+        assert_eq!(
+            Identities::single(&secret(text.expose())).map(|_| ()),
+            Err(Error::Decrypt),
+            "{what}"
+        );
+    }
+}
+
+// --- E25-S6: the Builder (F-892) ----------------------------------------------
+
+/// E25-S6, F-892 (E25-S4 ruling (d)): a hybrid header tried with hybrid
+/// identities that are none of its recipients makes one contributory check
+/// per stanza, not one per (stanza, identity) pair, since the check does not
+/// depend on the identity (FIL-01.11); and `control` is asked before each
+/// stanza, so a cancel ends the header's work there, with `Cancelled`.
+#[test]
+fn cry05_rt_f892_one_contributory_check_per_stanza_and_a_safe_point_before_each() {
+    let to: Vec<Recipient> = (0..3).map(|_| generate_identity().unwrap().1).collect();
+    let file = seal_to(PLAIN, &to);
+    let mut list = String::new();
+    for _ in 0..4 {
+        list.push_str(generate_identity().unwrap().0.expose());
+        list.push('\n');
+    }
+    let others = Identities::from_list(list.as_bytes()).unwrap();
+    assert_eq!(others.hybrid.len(), 4);
+    crate::decrypt::enc_probe::take();
+    assert_eq!(
+        refused(&file, &Unlock::Identities(&others)),
+        Failure::NoMatch
+    );
+    assert_eq!(crate::decrypt::enc_probe::take(), 3, "one check per stanza");
+    let mut asked = 0;
+    let result = snapshot(&file).unlock_until(&Unlock::Identities(&others), &mut |phase, done| {
+        assert_eq!((phase, done), (Phase::Validate, 0));
+        asked += 1;
+        asked < 2
+    });
+    assert!(matches!(result, Err(Failure::Other(Error::Cancelled))));
+    assert_eq!(asked, 2, "asked before the first and the second stanza");
+    assert_eq!(
+        crate::decrypt::enc_probe::take(),
+        1,
+        "the first stanza only"
+    );
+}
+
+// --- E25-S6 round 2 (R2-2) ---------------------------------------------------
+
+/// E25-S6 round 2, R2-2 (Checker 1 C1-F2, E25-S4's C1R2-F4; CRY-05.12,
+/// FIL-01.23): an `age1pq` recipient whose ML-KEM t-hat is all zero, with
+/// its own rho or a zero one and its real X25519 part, has a right checksum
+/// and passes FIPS 203's checks, yet anyone could open the ML-KEM half of a
+/// file to it. It is refused at parse, so no screen labels it W-QS-05 and
+/// nothing is sealed to it. Control: the real recipient text parses and a
+/// file to it opens.
+#[test]
+fn cry05_12_r2_2_an_age1pq_recipient_whose_mlkem_t_hat_is_all_zero_is_refused() {
+    use larsal_crypto::bech32;
+    let real = pq_rec(PQ_A).to_text().unwrap();
+    let key = bech32::decode_long(&real).unwrap();
+    for (what, zeros) in [
+        ("t-hat zero", 1152),
+        ("t-hat and rho zero", pq::PUBLIC_KEY - 32),
+    ] {
+        let mut bad = key.clone();
+        bad[..zeros].fill(0);
+        let text = bech32::encode_long_lower(&bad).unwrap();
+        assert_eq!(bech32::decode_long(&text).ok(), Some(bad.clone()), "{what}");
+        assert_eq!(Recipient::parse(&text), Err(Error::Recipient), "{what}");
+    }
+    let to = Recipient::parse(&real).unwrap();
+    assert!(to.is_hybrid(), "control");
+    let file = seal_to(PLAIN, &[to]);
+    assert_eq!(open(&file, &Unlock::Identities(&ids(PQ_A))).unwrap(), PLAIN);
+}

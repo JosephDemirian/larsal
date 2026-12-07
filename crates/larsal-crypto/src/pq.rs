@@ -92,6 +92,9 @@ pub const SIGNATURE: usize = 3373;
 const TAG: usize = 16;
 /// The random bytes of one X-Wing encapsulation.
 const ENCAP_RANDOMNESS: usize = 64;
+/// The t-hat of an ML-KEM-768 encapsulation key: 3 × 256 coefficients of 12
+/// bits (FIPS 203 section 7.2), before its 32-byte rho.
+const MLKEM_T_HAT: usize = 1152;
 /// The ML-DSA-65 parts of the composite.
 const MLDSA_PUBLIC: usize = 1952;
 const MLDSA_SIGNATURE: usize = 3309;
@@ -148,19 +151,26 @@ fn xwing_public_in(seed: &[u8], public: &mut [u8]) -> Result<(), Error> {
 }
 
 /// Another party's receiving key, decoded (CRY-05.3; CRY-05's edge cases):
-/// exactly 1,216 bytes, and the vendored X-Wing decode, which runs FIPS 203
-/// section 7.2's encapsulation key check on the ML-KEM part (type check, and
-/// the modulus check ByteEncode12(ByteDecode12(ek)) = ek). [`seal`] and
-/// [`check_public`] (through `public_key`, which then checks the X25519 part,
-/// E25-S4) and the account keys' binding check and pin compare (E25-S3) all
-/// go through it.
+/// exactly 1,216 bytes; an ML-KEM part whose t-hat is not all zero (E25-S6,
+/// R2-2); and the vendored X-Wing decode, which runs FIPS 203 section 7.2's
+/// encapsulation key check on the ML-KEM part (type check, and the modulus
+/// check ByteEncode12(ByteDecode12(ek)) = ek). [`seal`] and [`check_public`]
+/// (through `public_key`, which then checks the X25519 part, E25-S4) and the
+/// account keys' binding check and pin compare (E25-S3) all go through it.
 ///
 /// # Errors
 /// [`Error::KeyLength`] for a key that is not 1,216 bytes;
-/// [`Error::WrapInvalid`] for one whose ML-KEM part fails the check.
+/// [`Error::WrapInvalid`] for one whose ML-KEM part fails either check.
 pub(crate) fn receiving_key(recipient: &[u8]) -> Result<PublicKey, Error> {
     if recipient.len() != PUBLIC_KEY {
         return Err(Error::KeyLength);
+    }
+    // ek = ByteEncode12(t-hat) ‖ rho. A zero t-hat passes FIPS 203's checks,
+    // but every ciphertext to it is v = Decompress(m) plus small noise, which
+    // anyone decodes: a seal to it would be X25519 alone (Checker 1, C1-F2).
+    // A zero coefficient is 12 zero bits, so a zero t-hat is 1,152 zero bytes.
+    if recipient.iter().take(MLKEM_T_HAT).all(|&b| b == 0) {
+        return Err(Error::WrapInvalid);
     }
     PublicKey::from_bytes(recipient).map_err(|_| Error::WrapInvalid)
 }
@@ -186,7 +196,8 @@ pub fn seal(recipient: &[u8], info: &[u8], plaintext: &[u8]) -> Result<(Vec<u8>,
 /// Checks a receiving public key the way [`seal`] does before it
 /// encapsulates, for a recipient the moment it is read (FIL-01.11,
 /// FIL-01.23): exactly 1,216 bytes; its ML-KEM part passes FIPS 203 section
-/// 7.2's encapsulation key check (the vendored decode); its X25519 part is
+/// 7.2's encapsulation key check (the vendored decode) and its t-hat is not
+/// all zero (E25-S6, R2-2); its X25519 part is
 /// contributory: X25519 of a fresh secret with it is not all zero bytes, the
 /// agreement and the rule of the X25519 file writer
 /// ([`Secret::agree`] returns `None`), so every low-order point is refused

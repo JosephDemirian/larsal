@@ -139,9 +139,13 @@ fn open_file_key(wrap: &SecretBytes, body: &[u8; BODY]) -> Result<SecretBytes, F
 
 /// The file key from the stanzas, with the work factor that guarded it. Every
 /// stanza's shape was checked when it was read, before any primitive here.
+/// With identities, `control` is asked before each stanza (E25-S6, F-892):
+/// a header of 1,024 hybrid stanzas tried with 64 identities is about 66,000
+/// decapsulations, so a cancel must not wait for all of them.
 fn unwrap_file_key(
     stanzas: &[Stanza],
     unlock: &Unlock<'_>,
+    control: Control<'_>,
 ) -> Result<(SecretBytes, Option<u8>), Failure> {
     let has_scrypt = stanzas.iter().any(|s| matches!(s, Stanza::Scrypt { .. }));
     if has_scrypt && stanzas.len() != 1 {
@@ -157,6 +161,9 @@ fn unwrap_file_key(
         }
         Unlock::Identities(ids) => {
             for stanza in stanzas {
+                if !control(Phase::Validate, 0) {
+                    return Err(Failure::Other(Error::Cancelled));
+                }
                 if let Some(key) = unwrap_stanza(stanza, ids)? {
                     return Ok((key, None));
                 }
@@ -185,9 +192,15 @@ fn unwrap_stanza(stanza: &Stanza, ids: &Identities) -> Result<Option<SecretBytes
             Ok(None)
         }
         Stanza::Hybrid { enc, body } => {
-            for seed in &ids.hybrid {
-                // A low-order X25519 part fails the file, as above (FIL-01.11).
+            // A low-order X25519 part fails the file, as above (FIL-01.11).
+            // That does not depend on the identity, so once per stanza
+            // (E25-S6, F-892).
+            if let Some(seed) = ids.hybrid.first() {
+                #[cfg(test)]
+                enc_probe::count();
                 pq::check_enc(seed, &enc[..]).map_err(|_| Failure::Header)?;
+            }
+            for seed in &ids.hybrid {
                 // HPKE OpenBase with empty associated data; a tag that fails
                 // is another identity's stanza (CRY-05.12).
                 if let Ok(key) = pq::open(seed, &enc[..], HYBRID_LABEL, body) {
@@ -235,15 +248,38 @@ impl<R: Read + Seek> Snapshot<R> {
     /// not open it; [`Error::Passphrase`] for one empty or over the limit, with
     /// no work done; [`Error::Io`] for an actual read fault.
     pub fn unlock(self, unlock: &Unlock<'_>) -> Result<Unwrapped<R>, Error> {
-        check_credential(unlock)?;
-        Ok(self.unlock_inner(unlock)?)
+        self.unlock_with(unlock, &mut |_, _| true)
     }
 
-    pub(crate) fn unlock_inner(mut self, unlock: &Unlock<'_>) -> Result<Unwrapped<R>, Failure> {
+    /// As [`Self::unlock`], with a safe point before each stanza the
+    /// identities try (E25-S6, F-892): `control` is asked with
+    /// [`Phase::Validate`] and 0, and false ends the header's work there.
+    ///
+    /// # Errors
+    /// As [`Self::unlock`]; [`Error::Cancelled`] if `control` said stop.
+    pub fn unlock_with(
+        self,
+        unlock: &Unlock<'_>,
+        control: Control<'_>,
+    ) -> Result<Unwrapped<R>, Error> {
+        check_credential(unlock)?;
+        Ok(self.unlock_until(unlock, control)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlock_inner(self, unlock: &Unlock<'_>) -> Result<Unwrapped<R>, Failure> {
+        self.unlock_until(unlock, &mut |_, _| true)
+    }
+
+    pub(crate) fn unlock_until(
+        mut self,
+        unlock: &Unlock<'_>,
+        control: Control<'_>,
+    ) -> Result<Unwrapped<R>, Failure> {
         rewind(&mut self.src)?;
         let mut src = Source::detect(&mut self.src)?;
         let head = header::read(&mut src)?;
-        let (file_key, log_n) = unwrap_file_key(&head.stanzas, unlock)?;
+        let (file_key, log_n) = unwrap_file_key(&head.stanzas, unlock, control)?;
         let mac_key =
             wrap::hkdf_sha256(&[], &file_key, HEADER_LABEL).map_err(|_| Failure::Header)?;
         if !mac::verify_hmac_sha256(mac_key.expose(), &[head.covered()], &head.mac) {
@@ -435,6 +471,20 @@ pub(crate) fn open_bounded(
     let mut to: &mut [u8] = plain.expose_mut();
     checked.write_to(&mut to, keep_going)?;
     Ok((plain, weak))
+}
+
+/// Test-only (E25-S6, F-892): how many hybrid contributory checks ran on
+/// this thread.
+#[cfg(test)]
+pub(crate) mod enc_probe {
+    use std::cell::Cell;
+    thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
+    pub(crate) fn count() {
+        CALLS.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    pub(crate) fn take() -> usize {
+        CALLS.with(Cell::take)
+    }
 }
 
 /// Test-only: how many key derivations ran on this thread.

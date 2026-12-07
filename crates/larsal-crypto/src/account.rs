@@ -170,15 +170,17 @@ fn binding(account_id: &[u8; 16], kem_public_key: &[u8]) -> Result<Vec<u8>, Erro
 }
 
 /// Checks another account's receiving key binding (CRY-05.8, CRY-05.7): the
-/// receiving key passes `pq::receiving_key`'s check (1,216 bytes, and FIPS 203
-/// section 7.2's type and modulus check on its ML-KEM part), then
-/// `kem_signature` is a composite signature by `identity_public_key` over
-/// (`sync-kem-key-v1`, `account_id`, `kem_public_key`).
+/// receiving key passes `pq::check_public`, the check `seal` makes (1,216
+/// bytes, FIPS 203 section 7.2's type and modulus check on its ML-KEM part,
+/// and its X25519 part contributory), then `kem_signature` is a composite
+/// signature by `identity_public_key` over (`sync-kem-key-v1`, `account_id`,
+/// `kem_public_key`).
 ///
-/// Guarantees: a 32-byte X25519 receiving key, and a 1,216-byte one with an
-/// ML-KEM coefficient of 3,329 or more, are refused before any signature
-/// check (CRY-05's edge cases); an Ed25519-only binding and a binding over
-/// `sync-x25519-v1` are refused.
+/// Guarantees: a 32-byte X25519 receiving key, a 1,216-byte one with an
+/// ML-KEM coefficient of 3,329 or more, one whose ML-KEM t-hat is all zero
+/// (E25-S6, R2-2) and one whose X25519 part is low order (E25-S6, F-893) are
+/// refused before any signature check (CRY-05's edge cases); an Ed25519-only
+/// binding and a binding over `sync-x25519-v1` are refused.
 ///
 /// # Errors
 /// [`Error::SignatureInvalid`] for every failure, with no detail.
@@ -188,7 +190,7 @@ pub fn check_kem_binding(
     kem_public_key: &[u8],
     kem_signature: &[u8],
 ) -> Result<(), Error> {
-    pq::receiving_key(kem_public_key).map_err(|_| Error::SignatureInvalid)?;
+    pq::check_public(kem_public_key).map_err(|_| Error::SignatureInvalid)?;
     let signed = binding(account_id, kem_public_key).map_err(|_| Error::SignatureInvalid)?;
     pq::composite_verify(identity_public_key, &signed, kem_signature)
 }
@@ -196,11 +198,12 @@ pub fn check_kem_binding(
 /// True when an account's keys equal its pin (CRY-05.8, SYN-06.6,
 /// SHR-02.11): the whole 1,984-byte identity key and the whole 1,216-byte
 /// receiving key, each compared in constant time (CRY-04.11), and the
-/// receiving key passes `pq::receiving_key`'s check.
+/// receiving key passes `pq::check_public`, as for the binding.
 ///
 /// Guarantees: a pin of any other size, or a receiving key that fails FIPS
-/// 203's check, never matches; the compare does not stop at the first
-/// differing byte.
+/// 203's check, whose ML-KEM t-hat is all zero (R2-2) or whose X25519 part
+/// is low order (E25-S6, F-893), never matches; the compare does not stop at
+/// the first differing byte.
 #[must_use]
 pub fn pins_match(
     pinned_identity: &[u8],
@@ -210,7 +213,7 @@ pub fn pins_match(
 ) -> bool {
     let sizes =
         (pinned_identity.len() == pq::IDENTITY_PUBLIC) & (pinned_kem.len() == pq::PUBLIC_KEY);
-    let key = pq::receiving_key(kem_public_key).is_ok();
+    let key = pq::check_public(kem_public_key).is_ok();
     sizes & key & ct_eq(pinned_identity, identity_public_key) & ct_eq(pinned_kem, kem_public_key)
 }
 

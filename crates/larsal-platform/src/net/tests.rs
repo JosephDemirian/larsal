@@ -1463,3 +1463,148 @@ fn cry05_11_sync_client_refuses_an_all_zero_x25519_result_with_one_fatal_alert()
         assert!(one_fatal_alert(&sent), "{sent:02X?}");
     }
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// The records of `bytes` (RFC 8446 5.1): each one's content type and body.
+fn records(mut bytes: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut all = Vec::new();
+    while bytes.len() >= 5 {
+        let n = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+        all.push((bytes[0], &bytes[5..5 + n]));
+        bytes = &bytes[5 + n..];
+    }
+    all
+}
+
+/// The extensions of the ClientHello message `m` (with its 4-byte header;
+/// RFC 8446 4.1.2), as (type, data).
+fn hello_extensions(m: &[u8]) -> Vec<(u16, &[u8])> {
+    let word = |i: usize| u16::from_be_bytes([m[i], m[i + 1]]);
+    let mut i = 4 + 2 + 32;
+    i += 1 + usize::from(m[i]);
+    i += 2 + usize::from(word(i));
+    i += 1 + usize::from(m[i]);
+    let end = i + 2 + usize::from(word(i));
+    i += 2;
+    let mut all = Vec::new();
+    while i + 4 <= end {
+        let n = usize::from(word(i + 2));
+        all.push((word(i), &m[i + 4..i + 4 + n]));
+        i += 4 + n;
+    }
+    all
+}
+
+/// A HelloRetryRequest (RFC 8446 4.1.3, 4.1.4) for the ClientHello record
+/// `hello`, as a man in the middle writes it: the retry random, the
+/// client's session id echoed, its first TLS 1.3 suite, no compression,
+/// `supported_versions` 0x0304 and `key_share` asking for `group`. One
+/// handshake record.
+fn hello_retry(hello: &[u8], group: u16) -> Vec<u8> {
+    const RETRY: [u8; 32] = [
+        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8,
+        0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8,
+        0x33, 0x9C,
+    ];
+    let m = records(hello)[0].1;
+    assert_eq!(m[0], 1, "a ClientHello");
+    let mut i = 4 + 2 + 32;
+    let session = &m[i..i + 1 + usize::from(m[i])];
+    i += session.len();
+    let n = usize::from(u16::from_be_bytes([m[i], m[i + 1]]));
+    let suite = m[i + 2..i + 2 + n]
+        .chunks(2)
+        .find(|s| s[0] == 0x13)
+        .unwrap();
+    let extensions = [
+        &[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04][..],
+        &[0x00, 0x33, 0x00, 0x02],
+        &group.to_be_bytes(),
+    ]
+    .concat();
+    let length = u16::try_from(extensions.len()).unwrap().to_be_bytes();
+    let body = [
+        &[0x03, 0x03][..],
+        &RETRY,
+        session,
+        suite,
+        &[0],
+        &length,
+        &extensions,
+    ]
+    .concat();
+    let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+    let message = [&[2, size[1], size[2], size[3]][..], &body].concat();
+    let record = u16::try_from(message.len()).unwrap().to_be_bytes();
+    [&[22, 3, 3, record[0], record[1]][..], &message].concat()
+}
+
+/// The client of `tls`, in memory: its ClientHello answered by
+/// [`hello_retry`] for `group`; what it made of the retry, and every byte it
+/// wrote after it.
+fn retried(tls: &Tls, group: u16) -> (Result<(), rustls::Error>, Vec<u8>) {
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let mut client = ClientConnection::new(tls.0.clone(), name).unwrap();
+    let mut hello = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut hello).unwrap();
+    }
+    let retry = hello_retry(&hello, group);
+    let mut from_server = retry.as_slice();
+    client.read_tls(&mut from_server).unwrap();
+    let got = client.process_new_packets().map(|_| ());
+    let mut sent = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut sent).unwrap();
+    }
+    (got, sent)
+}
+
+/// E25-S6 attack (1) on the link (CRY-05.11; RFC 8446 4.1.4): a man in the
+/// middle answers the sync client's ClientHello with a HelloRetryRequest
+/// that asks for a classical group (X25519, or secp256r1). Larsal's pinned
+/// client and its fingerprint read list X25519MLKEM768 alone, so each ends
+/// the handshake with one fatal alert and sends no second ClientHello: no
+/// classical key exchange can follow. Control: Larsal's other opt-in HTTPS,
+/// which lists the classical groups after the hybrid one, follows the same
+/// retry with a second ClientHello whose key share is the group asked for,
+/// the downgrade the sync client must never make.
+#[test]
+fn cry05_rt_hello_retry_toward_a_classical_group_ends_the_sync_handshake_with_one_alert() {
+    let refused = rustls::Error::PeerMisbehaved(
+        rustls::PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup,
+    );
+    for (case, check) in [
+        ("the pinned client", Check::Pin([0; 32])),
+        ("the fingerprint read", Check::Peek(Arc::default())),
+    ] {
+        let tls = Tls::new(check).unwrap();
+        for group in [0x001D_u16, 0x0017] {
+            let (got, sent) = retried(&tls, group);
+            println!(
+                "E25-S6 {case}, HelloRetryRequest for {group:#06X}: {got:?}, sent {sent:02X?}"
+            );
+            assert_eq!(got, Err(refused.clone()), "{case}, {group:#06X}");
+            assert!(one_fatal_alert(&sent), "{case}, {group:#06X}: {sent:02X?}");
+        }
+    }
+    let other = Tls::new(Check::System(Vec::new())).unwrap();
+    for group in [0x001D_u16, 0x0017] {
+        let (got, sent) = retried(&other, group);
+        assert_eq!(got, Ok(()), "control, {group:#06X}");
+        let hellos: Vec<&[u8]> = records(&sent)
+            .into_iter()
+            .filter(|(kind, body)| *kind == 22 && body[0] == 1)
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(hellos.len(), 1, "control, {group:#06X}: {sent:02X?}");
+        let extensions = hello_extensions(hellos[0]);
+        let shares = extensions.iter().find(|(k, _)| *k == 0x0033).unwrap().1;
+        println!(
+            "E25-S6 control, other HTTPS, HelloRetryRequest for {group:#06X}: second ClientHello's key share {:02X?}",
+            &shares[..shares.len().min(6)]
+        );
+        assert_eq!(shares[2..4], group.to_be_bytes(), "control");
+    }
+}

@@ -612,3 +612,48 @@ proptest::proptest! {
         proptest::prop_assert_eq!(open(&r, &k.ipk, &info, &k.seed).err(), Some(Error::WrapInvalid));
     }
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// E25-S6 attack (3), a record whose suite field says hybrid but whose bytes
+/// are classical (CRY-05.4, CRY-05.7): CRY-04.5's classical wrap of the key
+/// (a 32-byte enc) under the suite `[25722, 1, 3]`, signed (a) validly with
+/// a composite signature by the sender the Mac pinned, (b) with its Ed25519
+/// signature padded to 3,373 bytes, and (c) with the Ed25519 signature
+/// alone. None opens and nothing decapsulates; (a) reaches the signature
+/// check and is refused only at step 4's length check.
+#[test]
+fn cry05_rt_a_record_labelled_hybrid_whose_bytes_are_classical_is_refused() {
+    let k = keys();
+    let (_, x25519_public) = hpke::x25519_keypair().unwrap();
+    let (enc, ct) = hpke::seal(&x25519_public, INFO, KEY).unwrap();
+    let ed_seed = SecretBytes::new(k.sk.expose()[32..].to_vec());
+    let signed = signed_part(SUITE, &enc, &ct, INFO, &[3; 16]).unwrap();
+    let ed = sign::ed25519_sign(&ed_seed, &signed).unwrap().to_vec();
+    let base = WrapRecord {
+        suite: SUITE,
+        enc: enc.to_vec(),
+        ct,
+        info: INFO.to_vec(),
+        signer: [3; 16],
+        signature: Vec::new(),
+    };
+    let composite = resigned(&base, &k.sk, |_| {});
+    let mut padded = base.clone();
+    padded.signature = [&[0u8; SIGNATURE - 64][..], &ed].concat();
+    let mut bare = base.clone();
+    bare.signature = ed;
+    counts();
+    for (what, r, want) in [
+        ("a valid composite signature", composite, (1, 1, 0)),
+        ("its Ed25519 signature padded", padded, (1, 0, 0)),
+        ("its Ed25519 signature alone", bare, (1, 0, 0)),
+    ] {
+        assert_eq!(
+            open(&r, &k.ipk, INFO, &k.seed).err(),
+            Some(Error::WrapInvalid),
+            "{what}"
+        );
+        assert_eq!(counts(), want, "{what}");
+    }
+}

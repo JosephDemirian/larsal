@@ -3617,3 +3617,77 @@ fn e22s6_f552_vault_side_texts_name_the_option_never_the_typed_words() {
         assert_absent(&d.path(out));
     }
 }
+
+/// E25-S6, F-892 (E25-S4 ruling (d)): the worst hybrid header the limits
+/// allow, a file to 1,024 `age1pq` recipients tried with a list of 64 other
+/// hybrid identities. `larsal decrypt` ends with MSG-FILE-DECRYPT and exit 1,
+/// with no output and no scratch left; and a quit signal while the header is
+/// being tried ends it within 1 s, cancelled and by that signal, with no
+/// output and no scratch left.
+#[test]
+fn cry05_rt_f892_larsal_decrypt_of_the_worst_hybrid_header_refuses_or_quits_within_one_second() {
+    let d = Dir::new("f892");
+    let mut list = String::new();
+    for _ in 0..larsal_files::limits::MAX_IDENTITIES {
+        list.push_str(identity().0.expose());
+        list.push('\n');
+    }
+    d.put("ids.txt", list.as_bytes());
+    let to: Vec<Recipient> = (0..larsal_files::limits::MAX_RECIPIENTS)
+        .map(|_| Recipient::parse(&identity().1).unwrap())
+        .collect();
+    d.put("in.bin", &demo(1_000, 892));
+    lib_encrypt(
+        &d.path("in.bin"),
+        &d.path("hostile.age"),
+        &Lock::Recipients(&to),
+    );
+    let args = [
+        "decrypt",
+        "hostile.age",
+        "--output",
+        "o.bin",
+        "--identity-file",
+        "ids.txt",
+    ];
+    let start = Instant::now();
+    let o = d.run(&args, b"");
+    let whole = start.elapsed();
+    assert_eq!(o.code, Some(1), "{}", o.err);
+    assert!(o.err.ends_with(DECRYPT_MSG), "{}", o.err);
+    assert_absent(&d.path("o.bin"));
+    assert!(d.scratch_left().is_empty());
+    // A quit signal while the header is being tried.
+    let mut child = d
+        .command(APP)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let err = collect(child.stderr.take().unwrap());
+    thread::sleep(Duration::from_millis(500));
+    kill("-INT", &child.id().to_string());
+    let sent = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if sent.elapsed() > Duration::from_secs(120) {
+            let _ = child.kill();
+            panic!("larsal did not end");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let quit = sent.elapsed();
+    thread::sleep(Duration::from_millis(50));
+    println!(
+        "E25-S6 F-892: larsal decrypt of the worst header: refused after {whole:?}; over {quit:?} after SIGINT"
+    );
+    assert!(quit <= Duration::from_secs(1), "the quit waited {quit:?}");
+    assert_eq!(status.signal(), Some(2), "{}", text(&err));
+    assert!(text(&err).contains(CANCELLED_MSG), "{}", text(&err));
+    assert_absent(&d.path("o.bin"));
+    assert!(d.scratch_left().is_empty());
+}

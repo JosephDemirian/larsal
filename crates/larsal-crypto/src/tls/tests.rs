@@ -639,3 +639,189 @@ fn measure_depths() {
     );
     secret.fill(0);
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// Fresh random bytes, as `random::bytes` gives the group.
+fn fresh(n: usize) -> Vec<u8> {
+    random::bytes(n).unwrap().expose().to_vec()
+}
+
+/// One exchange through the three calls with these draws: the client's
+/// share, the server's share and the 64-byte secret both sides agreed.
+fn recorded_exchange(seed: &[u8], xc: &[u8], m: &[u8], xs: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let client = start_with(script(vec![seed.to_vec(), xc.to_vec()])).unwrap();
+    let client_share = client.pub_key().to_vec();
+    let server =
+        start_and_complete_with(script(vec![m.to_vec(), xs.to_vec()]), &client_share).unwrap();
+    let secret = Box::new(client).complete(&server.pub_key).unwrap();
+    assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+    (
+        client_share,
+        server.pub_key.clone(),
+        secret.secret_bytes().to_vec(),
+    )
+}
+
+/// E25-S6 attack (4), the quantum oracle, on the link's key exchange
+/// (CRY-05.11; E25-S5): a recorded X25519MLKEM768 exchange (both shares on
+/// the wire), with the X25519 private half of both sides handed to the
+/// attacker, as a quantum computer would recover them. The 64-byte secret
+/// is the only thing the group gives rustls's key schedule, so a transcript
+/// opens exactly when the secret is rebuilt. The attacker rebuilds the
+/// X25519 half; for the ML-KEM half it encapsulates again to the client's
+/// recorded encapsulation key with guessed randomness, decapsulates the
+/// recorded ciphertext with an ML-KEM key of its own, or pads. Control:
+/// given the server's ML-KEM randomness too, the same method rebuilds the
+/// server's share and the secret byte for byte. Without it no guess gives
+/// the secret.
+#[test]
+fn cry05_rt_tls_quantum_oracle_with_both_x25519_secrets_cannot_rebuild_the_secret() {
+    let (seed, xc, m, xs) = (fresh(SEED), fresh(X25519), fresh(M), fresh(X25519));
+    let (client_share, server_share, real) = recorded_exchange(&seed, &xc, &m, &xs);
+    // The oracle's X25519 half, from either side's secret and the other's share.
+    let public = |share: &[u8]| PublicKey::from(<[u8; 32]>::try_from(share).unwrap());
+    let client_x = static_secret(&xc).unwrap();
+    let x_half = client_x.diffie_hellman(&public(&server_share[CT..]));
+    let x_half_server = static_secret(&xs)
+        .unwrap()
+        .diffie_hellman(&public(&client_share[EK..]));
+    assert_eq!(x_half.as_bytes(), x_half_server.as_bytes());
+    assert_eq!(
+        &real[32..],
+        x_half.as_bytes(),
+        "the oracle holds the X25519 half"
+    );
+    let ek = EncapsulationKey768::new(client_share[..EK].try_into().unwrap()).unwrap();
+    let rebuild = |guess: &[u8]| {
+        let (ct, k) = ek.encapsulate_deterministic(guess.try_into().unwrap());
+        (ct.to_vec(), [k.as_slice(), x_half.as_bytes()].concat())
+    };
+    let (ct, secret) = rebuild(&m);
+    assert_eq!(
+        ct,
+        server_share[..CT],
+        "control: the server's share rebuilt"
+    );
+    assert_eq!(secret, real, "control: the oracle with every secret");
+    for (how, guess) in [
+        ("zero", vec![0u8; 32]),
+        ("another exchange's", fresh(M)),
+        ("the server's X25519 secret as", xs.clone()),
+        ("the client's X25519 secret as", xc.clone()),
+    ] {
+        let (ct, secret) = rebuild(&guess);
+        assert_ne!(ct, server_share[..CT], "{how} ML-KEM randomness");
+        assert_ne!(
+            secret, real,
+            "rebuilt with both X25519 secrets and {how} ML-KEM randomness"
+        );
+    }
+    use ml_kem::Decapsulate as _;
+    let ct: &Ciphertext<MlKem768> = server_share[..CT].try_into().unwrap();
+    let own = decapsulation_key(&fresh(SEED)).unwrap().decapsulate(ct);
+    assert_ne!(
+        [own.as_slice(), x_half.as_bytes()].concat(),
+        real,
+        "another ML-KEM key"
+    );
+    for pad in [[0u8; 32], [0xff; 32], *x_half.as_bytes()] {
+        assert_ne!(
+            [&pad[..], x_half.as_bytes()].concat(),
+            real,
+            "a padded X25519 half"
+        );
+    }
+}
+
+/// E25-S6 attack (1) on the link (CRY-05.11): a man in the middle who
+/// strips the client's offer to its X25519 part is refused; one who swaps
+/// the ML-KEM half of either share for one it made (its own client's
+/// encapsulation key, or its own encapsulation to the real client) keeps
+/// the X25519 half real, so neither side's secret is the other's and the
+/// handshake cannot finish (TLS 1.3's Finished is keyed by the secret).
+#[test]
+fn cry05_rt_tls_mlkem_half_stripped_or_swapped_from_another_offer_never_agrees() {
+    let client = X25519MLKEM768.start().unwrap();
+    let share = client.pub_key().to_vec();
+    assert!(is_refused(X25519MLKEM768.start_and_complete(&share[EK..])));
+    // The attacker's own client: it knows that client's ML-KEM seed.
+    let own = X25519MLKEM768.start().unwrap();
+    let spliced = [&own.pub_key()[..EK], &share[EK..]].concat();
+    let server = X25519MLKEM768.start_and_complete(&spliced).unwrap();
+    let client_secret = client.complete(&server.pub_key).unwrap();
+    assert_ne!(
+        client_secret.secret_bytes(),
+        server.secret.secret_bytes(),
+        "a client offer with another offer's ML-KEM half"
+    );
+    // The server's share with the attacker's own encapsulation to the client.
+    let client = X25519MLKEM768.start().unwrap();
+    let share = client.pub_key().to_vec();
+    let server = X25519MLKEM768.start_and_complete(&share).unwrap();
+    let ek = EncapsulationKey768::new(share[..EK].try_into().unwrap()).unwrap();
+    let m = fresh(M);
+    let (ct, _) = ek.encapsulate_deterministic(m.as_slice().try_into().unwrap());
+    let swapped = [ct.as_slice(), &server.pub_key[CT..]].concat();
+    let client_secret = client.complete(&swapped).unwrap();
+    assert_ne!(
+        client_secret.secret_bytes(),
+        server.secret.secret_bytes(),
+        "a server share with another encapsulation's ML-KEM half"
+    );
+}
+
+// --- E25-S6: the Builder (F-959, X9) ----------------------------------------
+
+/// F-959 (E25-S6; CRY-05.17, T27c): after an exchange through the three
+/// calls, no freed heap block holds 8 bytes of a draw: the client's ML-KEM
+/// seed or X25519 secret, or the server's m or X25519 secret. This test
+/// program's allocator (lib.rs, tests only) looks at each block handed back
+/// before the system allocator takes it, so a dropped, unwiped copy of a draw
+/// (Checker 2's X9) is seen. Control: a planted freed copy is seen once.
+#[test]
+fn cry05_17_tls_no_freed_block_holds_a_draw() {
+    use larsal_platform::memory::set_needle;
+    use std::sync::atomic::Ordering::Relaxed;
+    let draw = |n: usize| masked(random::bytes(n).unwrap().expose());
+    let mut held = Vec::new();
+    for (what, at) in [
+        ("the client's seed", 0),
+        ("the client's X25519 secret", 1),
+        ("m", 2),
+        ("the server's X25519 secret", 3),
+    ] {
+        let draws = [draw(SEED), draw(X25519), draw(M), draw(X25519)];
+        let needle: [u8; 8] = core::array::from_fn(|i| draws[at][i] ^ MASK);
+        set_needle(needle);
+        crate::SEEN.reset();
+        let client = start_with(masked_script(draws[..2].to_vec())).unwrap();
+        let server =
+            start_and_complete_with(masked_script(draws[2..].to_vec()), client.pub_key()).unwrap();
+        let secret = Box::new(client).complete(&server.pub_key).unwrap();
+        let agreed = secret.secret_bytes() == server.secret.secret_bytes();
+        drop(secret);
+        drop(server);
+        let (freed, with) = (
+            crate::SEEN.freed.load(Relaxed),
+            crate::SEEN.with_needle.load(Relaxed),
+        );
+        set_needle([0; 8]);
+        held.push((what, agreed, freed, with));
+    }
+    let planted = draw(SEED);
+    set_needle(core::array::from_fn(|i| planted[i] ^ MASK));
+    crate::SEEN.reset();
+    drop(black_box(unmasked(&planted).expose().to_vec()));
+    let control = crate::SEEN.with_needle.load(Relaxed);
+    set_needle([0; 8]);
+    println!(
+        "F-959 X9 HEAP (draw, agreed, blocks freed, blocks with the needle): {held:?}; control {control}"
+    );
+    assert_eq!(control, 1, "a freed block with the needle is seen");
+    for (what, agreed, freed, with) in held {
+        assert!(agreed, "{what}: the two sides agree");
+        assert!(freed > 0, "{what}: the probe saw no free");
+        assert_eq!(with, 0, "a freed block held {what}");
+    }
+}

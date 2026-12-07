@@ -355,3 +355,174 @@ fn cry05_17_t27_account_keys_print_hidden() {
         "[hidden] [hidden] [hidden] [hidden]"
     );
 }
+
+// --- E25-S6: the Red team's attacks -----------------------------------------
+
+/// E25-S6 attack (2) at the binding and the pin (CRY-05.8, CRY-05.14): a
+/// receiving key one byte short or long, bound by a valid composite
+/// signature over exactly those bytes, is refused before any signature
+/// check and never matches a pin of itself; nothing is sealed to it.
+#[test]
+fn cry05_rt_receiving_key_one_byte_short_or_long_with_a_valid_binding_is_refused() {
+    let a = AccountKeys::new().unwrap();
+    let ipk = a.identity_public_key();
+    let kem = a.kem_public_key();
+    for (what, bad) in [
+        ("1,215 bytes", kem[..pq::PUBLIC_KEY - 1].to_vec()),
+        ("1,217 bytes", [kem, &[0][..]].concat()),
+        ("the X25519 part alone", kem[pq::PUBLIC_KEY - 32..].to_vec()),
+        ("the ML-KEM part alone", kem[..pq::PUBLIC_KEY - 32].to_vec()),
+    ] {
+        let sig =
+            pq::composite_sign(a.identity_private_key(), &binding(&ID, &bad).unwrap()).unwrap();
+        sign::probe::take();
+        assert_eq!(
+            check_kem_binding(ipk, &ID, &bad, &sig),
+            Err(Error::SignatureInvalid),
+            "{what}"
+        );
+        assert_eq!(sign::probe::take(), 0, "{what}: a signature check ran");
+        assert!(!pins_match(ipk, &bad, ipk, &bad), "{what}");
+        assert!(
+            crate::wrap_record::make(&bad, b"i", b"k", ID, a.identity_private_key()).is_err(),
+            "{what}"
+        );
+    }
+}
+
+/// E25-S6 attack (5), key and domain separation (CRY-05.6, CRY-05.8): a
+/// valid binding is refused for another account id or another receiving
+/// key, as a wrap record's signature, and as an upload signature's; a wrap
+/// record's and an upload's valid signatures by the same identity key are
+/// refused as a binding; the receiving key is no identity key. Each record's
+/// field list starts with its own label (CRY-04.2), so a signature over one
+/// is no signature over another.
+#[test]
+fn cry05_rt_a_signature_over_one_record_is_refused_for_another_record_or_purpose() {
+    let a = AccountKeys::new().unwrap();
+    let b = AccountKeys::new().unwrap();
+    let (ipk, kem) = (a.identity_public_key(), a.kem_public_key());
+    let other_id = [0x15; 16];
+    let bound = a.kem_signature(&ID).unwrap();
+    assert_eq!(check_kem_binding(ipk, &ID, kem, &bound), Ok(()), "control");
+    assert_eq!(
+        check_kem_binding(ipk, &other_id, kem, &bound),
+        Err(Error::SignatureInvalid),
+        "another account id"
+    );
+    assert_eq!(
+        check_kem_binding(ipk, &ID, b.kem_public_key(), &bound),
+        Err(Error::SignatureInvalid),
+        "another receiving key"
+    );
+    // A wrap record by the same identity key, then with the binding as its
+    // signature.
+    let record =
+        crate::wrap_record::make(kem, b"i", b"demo key", ID, a.identity_private_key()).unwrap();
+    assert!(crate::wrap_record::open(&record, ipk, b"i", a.kem_seed()).is_ok());
+    let mut as_wrap = record.clone();
+    as_wrap.signature = bound.clone();
+    assert_eq!(
+        crate::wrap_record::open(&as_wrap, ipk, b"i", a.kem_seed()).err(),
+        Some(Error::WrapInvalid),
+        "the binding as a wrap record's signature"
+    );
+    assert_eq!(
+        check_kem_binding(ipk, &ID, kem, &record.signature),
+        Err(Error::SignatureInvalid),
+        "a wrap record's signature as the binding"
+    );
+    // An upload signature (SYN-01.7's label) by the same key.
+    let upload =
+        sign::field_list(&[b"sync-upload-v1", &ID, &1u64.to_be_bytes(), &[7; 32]]).unwrap();
+    let upload_sig = pq::composite_sign(a.identity_private_key(), &upload).unwrap();
+    assert_eq!(pq::composite_verify(ipk, &upload, &upload_sig), Ok(()));
+    assert_eq!(
+        check_kem_binding(ipk, &ID, kem, &upload_sig),
+        Err(Error::SignatureInvalid),
+        "an upload signature as the binding"
+    );
+    assert_eq!(
+        pq::composite_verify(ipk, &upload, &bound),
+        Err(Error::SignatureInvalid),
+        "the binding as an upload signature"
+    );
+    // The receiving key is no identity key, and the identity key no
+    // receiving key.
+    assert_eq!(
+        check_kem_binding(kem, &ID, kem, &bound),
+        Err(Error::SignatureInvalid)
+    );
+    assert!(pq::check_public(ipk).is_err());
+}
+
+/// E25-S6 attack (2), F-893 (Low, carried to E25-S6 as Red team input): a
+/// receiving key whose X25519 part is a low-order point (RFC 7748 section
+/// 6.1), bound by a valid composite signature, passes the binding check and
+/// the pin compare at the base, because both call `pq::receiving_key`
+/// (length and FIPS 203) and not the full check of `pq::check_public`. It is
+/// refused at its first seal (control below). The Builder moves both to the
+/// full check; this test then passes.
+#[test]
+fn cry05_rt_f893_a_receiving_key_whose_x25519_part_is_low_order_is_refused_at_binding_and_pin() {
+    let a = AccountKeys::new().unwrap();
+    let ipk = a.identity_public_key();
+    let mut identity_point = [0u8; 32];
+    identity_point[0] = 1;
+    for (what, point) in [("zero", [0u8; 32]), ("one", identity_point)] {
+        let mut bad = a.kem_public_key().to_vec();
+        bad[pq::PUBLIC_KEY - 32..].copy_from_slice(&point);
+        let sig =
+            pq::composite_sign(a.identity_private_key(), &binding(&ID, &bad).unwrap()).unwrap();
+        // Control: nothing is sealed to it.
+        assert_eq!(pq::check_public(&bad), Err(Error::WrapInvalid), "{what}");
+        assert!(
+            crate::wrap_record::make(&bad, b"i", b"k", ID, a.identity_private_key()).is_err(),
+            "{what}"
+        );
+        assert_eq!(
+            check_kem_binding(ipk, &ID, &bad, &sig),
+            Err(Error::SignatureInvalid),
+            "{what}: the binding check"
+        );
+        assert!(!pins_match(ipk, &bad, ipk, &bad), "{what}: the pin compare");
+    }
+}
+
+/// E25-S6 round 2, R2-2 (Checker 1 C1-F2, E25-S4's C1R2-F4; CRY-05.8): a
+/// receiving key whose ML-KEM t-hat is all zero, with its own rho or a zero
+/// one and its real X25519 part, bound by a valid composite signature, is
+/// refused at the binding check before any signature check, never matches a
+/// pin of itself, and nothing is sealed to it: anyone could open the ML-KEM
+/// half of a seal to it. Control: the real key and its binding pass both.
+#[test]
+fn cry05_8_r2_2_a_receiving_key_whose_mlkem_t_hat_is_all_zero_is_refused_at_binding_and_pin() {
+    let a = AccountKeys::new().unwrap();
+    let (ipk, kem) = (a.identity_public_key(), a.kem_public_key());
+    let real = a.kem_signature(&ID).unwrap();
+    sign::probe::take();
+    assert_eq!(check_kem_binding(ipk, &ID, kem, &real), Ok(()), "control");
+    assert_eq!(sign::probe::take(), 1, "control");
+    assert!(pins_match(ipk, kem, ipk, kem), "control");
+    for (what, zeros) in [
+        ("t-hat zero", 1152),
+        ("t-hat and rho zero", pq::PUBLIC_KEY - 32),
+    ] {
+        let mut bad = kem.to_vec();
+        bad[..zeros].fill(0);
+        let sig =
+            pq::composite_sign(a.identity_private_key(), &binding(&ID, &bad).unwrap()).unwrap();
+        sign::probe::take();
+        assert_eq!(
+            check_kem_binding(ipk, &ID, &bad, &sig),
+            Err(Error::SignatureInvalid),
+            "{what}: the binding check"
+        );
+        assert_eq!(sign::probe::take(), 0, "{what}: a signature check ran");
+        assert!(!pins_match(ipk, &bad, ipk, &bad), "{what}: the pin compare");
+        assert!(
+            crate::wrap_record::make(&bad, b"i", b"k", ID, a.identity_private_key()).is_err(),
+            "{what}: a wrap record was sealed to it"
+        );
+    }
+}
