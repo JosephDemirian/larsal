@@ -292,8 +292,8 @@ Show as QR Code's encoder (FEA-10.4 to .10, E21-S3): `encode()` (the 1,272-byte 
 |---|---|---|
 | `larsal-browser` | E7 | Browser bridge host, encrypted channel, URL matching, site access prompts, passkeys |
 | `larsal-autotype` | E8 | Sequence parser, window matching, typing on macOS (Accessibility permission) |
-| `larsal-sshagent` | E9, E24 | Larsal's own SSH agent: serves the vault's keys on Larsal's socket, signs only through larsal-crypto, and never contacts another agent (LD-385) |
-| `larsal-hwkey` | E10 | Hardware key challenge-response over USB |
+| `larsal-sshagent` | E9, E24 | Larsal's own SSH agent: serves the vault's keys on Larsal's socket, signs only through larsal-crypto, and never contacts another agent (LD-385); an sk key signs through larsal-hwkey's FIDO client, which larsal-ffi hands it through a trait, so larsal-sshagent does not depend on larsal-hwkey |
+| `larsal-hwkey` | E10, E24 | Hardware key challenge-response over USB, and Larsal's own FIDO client (CTAPHID, CTAP2 getAssertion, U2F authenticate) for SSH keys on a security key (LD-389); its IOKit code lives only in `usb/` |
 | `larsal-share` | E11 | Shared groups and remote sync |
 | `larsal-files` | E22 | File encryption in the public file format: see its section above. No FFI until E22-S4 |
 | `larsal-folders` | E23 | Encrypted folders in the public classic format 8: see its section above. No FFI until E23-S4 |
