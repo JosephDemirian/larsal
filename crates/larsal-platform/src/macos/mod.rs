@@ -10,6 +10,8 @@ mod codesign;
 mod folder;
 mod instance;
 pub mod keyboard;
+#[cfg(feature = "device-key")]
+pub(crate) mod keychain;
 #[cfg(feature = "memory")]
 pub(crate) mod memory;
 #[cfg(feature = "appkit")]

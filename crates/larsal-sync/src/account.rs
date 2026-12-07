@@ -141,6 +141,13 @@ pub trait Keep {
 
     /// The secret under `label`, if there is one.
     fn get(&self, label: &str) -> Option<SecretBytes>;
+
+    /// E17-S3 (the drop, SYN-04.9): removes the item under exactly `label`,
+    /// never by prefix; none there is no error.
+    ///
+    /// # Errors
+    /// The store refused.
+    fn remove(&self, label: &str) -> Result<(), AccountFail>;
 }
 
 /// The product store: larsal-platform `device_key.rs`'s items (E16-S6).
@@ -156,6 +163,10 @@ impl Keep for Keychain {
 
     fn get(&self, label: &str) -> Option<SecretBytes> {
         larsal_platform::device_key::part_get(label).ok()
+    }
+
+    fn remove(&self, label: &str) -> Result<(), AccountFail> {
+        larsal_platform::device_key::part_remove(label).map_err(|_| AccountFail::Store)
     }
 }
 
@@ -386,16 +397,27 @@ pub(crate) const JSON: (&str, &str) = ("content-type", "application/json");
 /// `[0]` cleared by the user's restore or approval.
 const STOPPED: [u8; 1] = [1];
 
+/// The device store label of `account`'s secrets on the server at
+/// `address` (its canonical `https://<host>:<port>`).
+pub(crate) fn secrets_label(address: &str, account: &AccountId) -> String {
+    format!("{address} account {account}")
+}
+
+/// The device store label of the stop of `account` on the server at
+/// `address` (SYN-06.6, E17-S2): kept apart from the secrets.
+pub(crate) fn stop_label(address: &str, account: &AccountId) -> String {
+    format!("{address} account {account} stopped")
+}
+
 impl<K: Signer> Server<K> {
     /// The device store label of `account`'s secrets on this server.
     pub(crate) fn label(&self, account: &AccountId) -> String {
-        format!("{} account {account}", self.base)
+        secrets_label(&self.base, account)
     }
 
-    /// The device store label of the stop of `account` on this server
-    /// (SYN-06.6, E17-S2): kept apart from the secrets.
+    /// The device store label of the stop of `account` on this server.
     pub(crate) fn stop_label(&self, account: &AccountId) -> String {
-        format!("{} account {account} stopped", self.base)
+        stop_label(&self.base, account)
     }
 
     /// SYN-06.6: stops the account until the user acts, here and in the
@@ -822,6 +844,20 @@ impl<K: Signer> Server<K> {
         compared: Option<&[u8]>,
         keep: &dyn Keep,
     ) -> Result<(), AccountFail> {
+        let keys = self.checked(account, secret, record, password, compared)?;
+        self.keep_adopted(*account, keys, keep)
+    }
+
+    /// [`Server::adopt`]'s checks alone: the keys, once every check passed;
+    /// nothing is kept or pinned (E17-S3: N confirms between the two).
+    pub(crate) fn checked(
+        &self,
+        account: &AccountId,
+        secret: &SecretBytes,
+        record: &KeysRecord,
+        password: &SecretString,
+        compared: Option<&[u8]>,
+    ) -> Result<AccountKeys, AccountFail> {
         let account = *account;
         let plaintext = open_blob(&record.blob, &account, secret, password)?;
         let secret = SecretBytes::new(secret.expose().to_vec());
@@ -849,6 +885,17 @@ impl<K: Signer> Server<K> {
         if !(bound && pinned) {
             return Err(AccountFail::KeysChanged);
         }
+        Ok(keys)
+    }
+
+    /// [`Server::adopt`]'s tail: keeps the checked `keys` of `account` in
+    /// `keep`, pins them and clears a kept stop (the user's action).
+    pub(crate) fn keep_adopted(
+        &mut self,
+        account: AccountId,
+        keys: AccountKeys,
+        keep: &dyn Keep,
+    ) -> Result<(), AccountFail> {
         keep.put(&self.label(&account), &kept(&keys))?;
         let stop = self.stop_label(&account);
         if keep.get(&stop).is_some() {

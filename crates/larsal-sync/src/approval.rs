@@ -38,6 +38,7 @@ use crate::sync::Clock;
 use larsal_crypto::secret::{SecretBytes, SecretString, ct_eq};
 use larsal_crypto::{pq, random, wrap_record};
 use larsal_platform::net::Method;
+use larsal_proto::account::AccountKeys as KeysRecord;
 use larsal_proto::approval::{
     self as wire, ApprovalClaim, ApprovalClaimed, ApprovalCreate, ApprovalSeal, ApprovalStart,
     ApprovalState, CODE_BYTES, CompareCommit, CompareKeys, DEVICE_KEY, KEYS_C, KEYS_R,
@@ -261,7 +262,7 @@ fn end_by_session<K: Signer>(server: &mut Server<K>, id: &Id) -> AccountFail {
 /// Ends N's request: `DELETE` with the approval code.
 fn end_by_code<K: Signer>(server: &Server<K>, id: &Id, code: &SecretBytes) -> AccountFail {
     let auth = wire::authorization(code);
-    let _ = server.send(
+    let _ = server.send_alone(
         Method::Delete,
         &path(id, ""),
         &[("authorization", auth.expose())],
@@ -293,7 +294,7 @@ fn state_by_code<K: Signer>(
 ) -> Result<ApprovalState, AccountFail> {
     let auth = wire::authorization(code);
     let a = server
-        .send(
+        .send_alone(
             Method::Get,
             &path(id, ""),
             &[("authorization", auth.expose())],
@@ -317,7 +318,7 @@ fn post_by_code<K: Signer>(
 ) -> Result<(), AccountFail> {
     let auth = wire::authorization(code);
     let a = server
-        .send(
+        .send_alone(
             Method::Post(body),
             &path(id, tail),
             &[JSON, ("authorization", auth.expose())],
@@ -432,7 +433,7 @@ impl<K: Signer> Server<K> {
         .to_json();
         let a = {
             let auth = wire::authorization(&code);
-            self.send(
+            self.send_alone(
                 Method::Post(&body),
                 routes::APPROVAL_CLAIM,
                 &[JSON, ("authorization", auth.expose())],
@@ -918,14 +919,21 @@ impl<K: Signer> NMatched<K> {
         let Some((sealed, device_id)) = state.seal else {
             return Ok(Polled::Waiting(self));
         };
-        let secret = open_seal(&sealed, n)?;
+        // E17-S3 (ruling (10) (b)): a seal N refuses ends the request, which
+        // removes the device the seal registered (pending until N confirms).
+        let Ok(secret) = open_seal(&sealed, n) else {
+            return Err(end_by_code(server, &n.id, &n.code));
+        };
         let n = self.0;
         server.set_device(device_id, n.key);
         Ok(Polled::Ready(NSealed {
+            code: n.code,
+            id: n.id,
             account: n.account,
             device: device_id,
             identity: n.identity,
             secret,
+            keys: None,
         }))
     }
 }
@@ -946,12 +954,16 @@ fn open_seal<K: Signer>(sealed: &[u8], n: &NCompared<K>) -> Result<SecretBytes, 
 }
 
 /// N with E's seal opened: `S_acct` and the identity key both Macs
-/// compared, until [`NSealed::finish`] keeps them.
+/// compared, until [`NSealed::finish`] keeps them; the approval code, to
+/// end the request on a refusal; the account keys' record once read.
 pub struct NSealed {
+    code: SecretBytes,
+    id: Id,
     account: AccountId,
     device: DeviceId,
     identity: Vec<u8>,
     secret: SecretBytes,
+    keys: Option<KeysRecord>,
 }
 
 /// The ids only.
@@ -977,33 +989,71 @@ impl NSealed {
         self.device
     }
 
-    /// SYN-06.11 step 6's second half: signs in with N's device key and
-    /// reads the account keys, unwraps the blob with `S_acct` and
-    /// `password`, checks that the unwrapped identity seed gives the
-    /// identity key both Macs compared and that the record is these keys
-    /// with a binding that verifies; only then pins them and keeps the
-    /// secrets in `keep` (SYN-06.8). It may be called again after a wrong
-    /// password: N stays registered.
+    /// SYN-06.11 step 6's second half (E17-S3, the lead's ruling (10) (b)):
+    /// signs in with N's device key (pending until the confirm) and reads
+    /// the account keys once; unwraps the blob with `S_acct` and `password`,
+    /// checks that the unwrapped identity seed gives the identity key both
+    /// Macs compared and that the record is these keys with a binding that
+    /// verifies; then confirms (`GET /v1/approvals/{approval_id}` with this
+    /// session, which ends the request and makes the device N's for good);
+    /// only then pins the keys and keeps the secrets in `keep` (SYN-06.8).
+    /// A failed check ends the request with the code (`DELETE`), which
+    /// removes the pending device. It may be called again after a wrong
+    /// password while the request is open (15 minutes from step 1).
     ///
     /// # Errors
     /// [`AccountFail::RestoreFailed`] for a wrong password;
-    /// [`AccountFail::NeedsUpdate`]; [`AccountFail::KeysChanged`];
+    /// [`AccountFail::NeedsUpdate`], [`AccountFail::KeysChanged`] or a
+    /// record that does not read ([`Fail::Protocol`]): the request ended;
+    /// [`AccountFail::CodeFailed`] when the confirm is
+    /// refused (the request ended, its pending device went);
     /// [`AccountFail::Store`]; else [`AccountFail::Net`].
     pub fn finish<K: Signer>(
-        &self,
+        &mut self,
         server: &mut Server<K>,
         password: &SecretString,
         keep: &dyn Keep,
     ) -> Result<(), AccountFail> {
-        let keys = server.get_keys()?;
-        server.adopt(
+        let record = match self.keys.take() {
+            Some(record) => record,
+            None => match server.get_keys() {
+                Ok(record) => record,
+                // A record the reader refuses (SYN-06.14) is a refusal.
+                Err(e @ AccountFail::Net(Fail::Protocol)) => {
+                    end_by_code(server, &self.id, &self.code);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        let checked = server.checked(
             &self.account,
             &self.secret,
-            &keys,
+            &record,
             password,
             Some(&self.identity),
-            keep,
-        )
+        );
+        self.keys = Some(record);
+        let keys = match checked {
+            Ok(keys) => keys,
+            // A wrong password may be typed again; any other check ends it.
+            Err(e @ (AccountFail::KeysChanged | AccountFail::NeedsUpdate)) => {
+                end_by_code(server, &self.id, &self.code);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let r = server
+            .call(Method::Get, &path(&self.id, ""), &[], MAX_JSON as u64)
+            .map_err(|f| match f {
+                Fail::SignedOut => AccountFail::CodeFailed,
+                f => AccountFail::Net(f),
+            })?;
+        match r.status {
+            200 => server.keep_adopted(self.account, keys, keep),
+            401 | 403 | 404 => Err(AccountFail::CodeFailed),
+            s => Err(status_fail(s, r.retry_after)),
+        }
     }
 }
 

@@ -14,6 +14,10 @@
 //!   [`Server`]'s `Debug` output never shows it.
 //! - A 401 signs in again once and repeats the request; a second 401 is
 //!   [`Fail::SignedOut`] (SYN-03.10, SYN-04.6).
+//! - E17-S3 (SYN-04.8, SYN-04.9): the device list, revoke and sign out
+//!   everywhere; [`Server::must_drop`] says when this Mac must drop its
+//!   cached account data for this server (the lead's ruling (4); the drop
+//!   itself is `drop.rs`'s).
 //! - Every reply is read with its route's limit (SYN-01.10): JSON records
 //!   1 MiB, a vault [`MAX_VAULT`]; a longer one is [`Fail::Protocol`].
 //! - No text from the server is kept or shown (SYN-01.9): only statuses,
@@ -33,11 +37,12 @@ use larsal_platform::net::{self, Answer, Method, NetError, Timeouts};
 use larsal_proto::account::{UPLOAD_SIGNATURE, UPLOAD_SIGNER, upload_message, upload_signature};
 use larsal_proto::limits::{MAX_JSON, MAX_VAULT};
 use larsal_proto::messages::{
-    AccountCreate, AccountCreated, AccountId, Challenge, ChallengeRequest, DeviceId, Health,
-    Session, SignIn, VaultId, VaultVersion, read_vault_list,
+    AccountCreate, AccountCreated, AccountId, Challenge, ChallengeRequest, DeviceId, DeviceItem,
+    Health, Session, SignIn, VaultId, VaultVersion, read_device_list, read_vault_list,
 };
 use larsal_proto::{routes, signin};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 /// The longest `Retry-After` Larsal waits, and the wait for one it cannot
@@ -239,6 +244,26 @@ pub struct Server<K: Signer> {
     /// SYN-06.6: the server sent other account keys than this Mac's. Until
     /// the user acts, no upload is signed and no wrap is opened.
     pub(crate) stopped: bool,
+    /// E17-S3 (the lead's ruling (4)): the refusals in a row with no other
+    /// request between: a session call's 401 counts 1, and each fresh
+    /// sign-in whose signature (a new challenge's) gets 401 one more. Any
+    /// other reply, or none, sets it to 0. In memory only, so a client made
+    /// again from the state file starts at 0.
+    strikes: AtomicU8,
+    /// E17-S3: this Mac must drop its cached account data for this server
+    /// ([`Server::must_drop`]).
+    dropping: AtomicBool,
+}
+
+/// What `DELETE /v1/devices/{device_id}` came to (SYN-04.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoked {
+    /// 204: the device, its sessions and its open challenges are gone.
+    Done,
+    /// 404: no device of this account has that id.
+    NotFound,
+    /// 409: it is the account's last device; nothing changed.
+    Last,
 }
 
 /// The base URL only: never the token or a key.
@@ -268,7 +293,43 @@ impl<K: Signer> Server<K> {
             bearer: None,
             account: None,
             stopped: false,
+            strikes: AtomicU8::new(0),
+            dropping: AtomicBool::new(false),
         })
+    }
+
+    /// E17-S3 (SYN-04.9, the lead's ruling (4)): this Mac must drop its
+    /// cached account data for this server: a call answered 401 and at once
+    /// a fresh sign-in (a new challenge, a new signature) answered 401; or,
+    /// holding no session, two fresh sign-ins in a row answered 401 with no
+    /// other request between; or a 204 to `DELETE /v1/devices/{its own id}`.
+    /// Never on one refused sign-in alone, a 429, a 5xx, a timeout, a TLS or
+    /// pin failure, a 400, a 401 of the challenge, or a 401 followed by a
+    /// sign-in that passed. The caller drops (`drop.rs`) and then
+    /// [`Server::forget`]s.
+    #[must_use]
+    pub fn must_drop(&self) -> bool {
+        self.dropping.load(Ordering::SeqCst)
+    }
+
+    /// E17-S3: this client forgets its device key, its session and the
+    /// account's keys, which wipes them (the key's reference is released,
+    /// the token and the secrets are wiping values); it signs in no more.
+    pub fn forget(&mut self) {
+        self.device = None;
+        self.bearer = None;
+        self.account = None;
+        self.stopped = false;
+    }
+
+    /// A fresh sign-in's signature got 401: one more refusal after the
+    /// `before` in a row (read before the sign-in's own requests).
+    fn refused(&self, before: u8) {
+        let now = before.saturating_add(1);
+        self.strikes.store(now, Ordering::SeqCst);
+        if now >= 2 {
+            self.dropping.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The canonical address, `https://<host>:<port>`.
@@ -306,6 +367,8 @@ impl<K: Signer> Server<K> {
         self.bearer.is_some()
     }
 
+    /// Every request goes through here; any request ends a run of refusals
+    /// (E17-S3: the callers that met a 401 count it again after).
     pub(crate) fn send(
         &self,
         method: Method<'_>,
@@ -313,8 +376,27 @@ impl<K: Signer> Server<K> {
         headers: &[(&str, &str)],
         limit: u64,
     ) -> Result<Answer, Fail> {
+        self.strikes.store(0, Ordering::SeqCst);
         let url = format!("{}{path}", self.base);
         self.net
+            .send(method, &url, headers, limit)
+            .map_err(|e| net_fail(&e))
+    }
+
+    /// [`Server::send`] on a pinned connection of its own, closed when the
+    /// call returns (E17-S3, the lead's ruling (10) (e)): the approval code
+    /// routes, so no pooled connection keeps the code's text in its buffers.
+    pub(crate) fn send_alone(
+        &self,
+        method: Method<'_>,
+        path: &str,
+        headers: &[(&str, &str)],
+        limit: u64,
+    ) -> Result<Answer, Fail> {
+        self.strikes.store(0, Ordering::SeqCst);
+        let url = format!("{}{path}", self.base);
+        let alone = net::Client::pinned(timeouts(), self.pin).map_err(|_| Fail::Offline)?;
+        alone
             .send(method, &url, headers, limit)
             .map_err(|e| net_fail(&e))
     }
@@ -371,6 +453,7 @@ impl<K: Signer> Server<K> {
         sign: impl FnOnce(&K, &[u8]) -> Result<Vec<u8>, Fail>,
     ) -> Result<(), Fail> {
         self.bearer = None;
+        let before = self.strikes.load(Ordering::SeqCst);
         let (device, key) = self.device.as_ref().ok_or(Fail::Key)?;
         let device = *device;
         let request = ChallengeRequest { device_id: device }.to_json();
@@ -402,6 +485,9 @@ impl<K: Signer> Server<K> {
         // LD-325 (5) (b): the reply holds the token; its bytes move into a
         // wiping buffer before anything reads them.
         let body = SecretBytes::new(std::mem::take(&mut a.body));
+        if a.status == 401 {
+            self.refused(before);
+        }
         if a.status != 200 {
             return Err(signin_fail(&a));
         }
@@ -444,12 +530,75 @@ impl<K: Signer> Server<K> {
             if a.status != 401 {
                 return Ok(reply(a));
             }
+            // E17-S3: a 401 to a call is the first refusal of a run.
+            self.strikes.store(1, Ordering::SeqCst);
             self.bearer = None;
             if fresh {
                 return Err(Fail::SignedOut);
             }
             self.sign_in()?;
             fresh = true;
+        }
+    }
+
+    /// `GET /v1/devices` (SYN-04.8): this account's devices, this Mac's
+    /// marked `this_device`.
+    ///
+    /// # Errors
+    /// As [`Fail`]; a status other than 200, 429 and 5xx, or a list that
+    /// does not read, is [`Fail::Protocol`].
+    pub fn devices(&mut self) -> Result<Vec<DeviceItem>, Fail> {
+        let r = self.call(Method::Get, routes::DEVICES, &[], MAX_JSON as u64)?;
+        match r.status {
+            200 => read_device_list(&r.body).map_err(|_| Fail::Protocol),
+            s => Err(other(s, r.retry_after)),
+        }
+    }
+
+    /// `DELETE /v1/devices/{device}` (SYN-04.8): revokes a device of this
+    /// account. A 204 for this Mac's own device means this Mac must drop
+    /// its account data for this server ([`Server::must_drop`]).
+    ///
+    /// # Errors
+    /// As [`Fail`]; a status other than 204, 404, 409, 429 and 5xx is
+    /// [`Fail::Protocol`].
+    pub fn revoke(&mut self, device: &DeviceId) -> Result<Revoked, Fail> {
+        let path = format!("{}/{device}", routes::DEVICES);
+        let r = self.call(Method::Delete, &path, &[], MAX_JSON as u64)?;
+        match r.status {
+            204 => {
+                if self.device.as_ref().is_some_and(|(mine, _)| mine == device) {
+                    self.bearer = None;
+                    self.dropping.store(true, Ordering::SeqCst);
+                }
+                Ok(Revoked::Done)
+            }
+            404 => Ok(Revoked::NotFound),
+            409 => Ok(Revoked::Last),
+            s => Err(other(s, r.retry_after)),
+        }
+    }
+
+    /// `POST /v1/devices/signout-everywhere` (SYN-04.9): every session of
+    /// the account ends, this one too, and every other device goes; then
+    /// this Mac signs in again with its own device key.
+    ///
+    /// # Errors
+    /// As [`Fail`]; a status other than 204, 429 and 5xx is
+    /// [`Fail::Protocol`]; the sign-in's own failure after the 204.
+    pub fn sign_out_everywhere(&mut self) -> Result<(), Fail> {
+        let r = self.call(
+            Method::Post(&[]),
+            routes::SIGNOUT_EVERYWHERE,
+            &[],
+            MAX_JSON as u64,
+        )?;
+        match r.status {
+            204 => {
+                self.bearer = None;
+                self.sign_in()
+            }
+            s => Err(other(s, r.retry_after)),
         }
     }
 
@@ -546,6 +695,15 @@ fn reply(a: Answer) -> Reply {
         signature,
         signer: a.header(UPLOAD_SIGNER).and_then(AccountId::parse),
         body: a.body,
+    }
+}
+
+/// A JSON route's status other than its success.
+fn other(status: u16, retry_after: u64) -> Fail {
+    match status {
+        429 => Fail::Limited(retry_after),
+        500..=599 => Fail::Offline,
+        _ => Fail::Protocol,
     }
 }
 

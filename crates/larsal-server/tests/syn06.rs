@@ -13,8 +13,8 @@ mod common;
 
 use common::{
     Device, Reply, Running, account_keys, approval_line, bearer, block_on, challenge, exchange,
-    origin, put_keys, recovery_seed, request, second_device_with, set_clock, sign_in, sign_up,
-    signed, start_strict, upload_header,
+    origin, post_sign_in, put_keys, recovery_seed, request, second_device, second_device_with,
+    set_clock, sign_in, sign_up, signed, start_strict, upload_header,
 };
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::sign::P256TestKey;
@@ -26,7 +26,9 @@ use larsal_proto::approval::{
     self as approval, ApprovalClaim, ApprovalCreate, ApprovalSeal, ApprovalStart, ApprovalState,
     CompareCommit, CompareKeys,
 };
-use larsal_proto::messages::{AccountId, Challenge, Id, Session, VaultId};
+use larsal_proto::messages::{
+    AccountId, Challenge, DeviceId, Id, Session, VaultId, read_device_list,
+};
 use larsal_proto::{signin, wrap};
 use larsal_server::http::{Config, RateLimits};
 
@@ -574,10 +576,12 @@ fn syn06_12_recovery_challenge_and_sign_in() {
 }
 
 /// SYN-06.13, SYN-06 T15: no route, record or row of the server has an
-/// email field: a full run (sign-up, keys, a signed upload, a key-file
-/// part, a recovery sign-in) sends and gets no byte string `mail`, and no
-/// file of the data folder (the store's schema is in it) holds one, in any
-/// case.
+/// email field: in a full run (sign-up, keys, a signed upload, a key-file
+/// part, a recovery sign-in) no request, reply or file of the data folder
+/// holds the demo email address, in any case; and `mail`, in any case, is
+/// in no header name, no JSON key and nowhere in the store's schema
+/// (`sqlite_master`). E17-S3 (the lead's ruling (10) (g), F-869): `mail` is
+/// looked for only where a name can stand, never inside a base64 value.
 #[test]
 fn syn06_13_t15_no_email_in_any_route_record_or_row() {
     block_on(async {
@@ -604,25 +608,22 @@ fn syn06_13_t15_no_email_in_any_route_record_or_row() {
         let seed = recovery_seed(&k, &d.account);
         let r = recovery_sign_in(&s, &recovery(&seed, &origin(&s), &d.account, &n, &key)).await;
         assert_eq!(r.status, 200);
-        let mail = |hay: &[u8]| hay.windows(4).any(|w| w.eq_ignore_ascii_case(b"mail"));
         let sent = s.sent.lock().unwrap();
         assert!(sent.len() >= 8);
         for (request, reply) in sent.iter() {
+            let line = String::from_utf8_lossy(&request[..40]).into_owned();
+            assert!(!holds_ci(request, DEMO_EMAIL.as_bytes()), "{line}");
+            assert!(!holds_ci(&reply.body, DEMO_EMAIL.as_bytes()), "{line}");
+            assert!(!names_mail(request), "{line}");
+            let head: Vec<String> = reply.headers.iter().map(|(n, _)| n.clone()).collect();
             assert!(
-                !mail(request),
-                "{}",
-                String::from_utf8_lossy(&request[..40])
+                head.iter().all(|n| !holds_ci(n.as_bytes(), b"mail")),
+                "{line}"
             );
-            assert!(!mail(&reply.body));
-            assert!(
-                reply
-                    .headers
-                    .iter()
-                    .all(|(n, v)| !mail(n.as_bytes()) && !mail(v.as_bytes()))
-            );
+            assert!(!keys_name_mail(&reply.body), "{line}");
         }
         let mut dirs = vec![s.data.0.clone()];
-        let (mut files, mut schema_seen) = (0, false);
+        let mut files = 0;
         while let Some(dir) = dirs.pop() {
             for e in std::fs::read_dir(&dir).unwrap().flatten() {
                 let p = e.path();
@@ -631,14 +632,122 @@ fn syn06_13_t15_no_email_in_any_route_record_or_row() {
                 } else {
                     files += 1;
                     let bytes = std::fs::read(&p).unwrap();
-                    assert!(!mail(&bytes), "{}", p.display());
-                    schema_seen |= bytes.windows(8).any(|w| w == b"keyparts");
+                    assert!(!holds_ci(&bytes, DEMO_EMAIL.as_bytes()), "{}", p.display());
                 }
             }
         }
         assert!(files >= 3, "{files}");
-        assert!(schema_seen, "the store's schema is in the searched bytes");
+        let schema = schema_of(&s.data.0.join("store.sqlite"));
+        assert!(schema.contains("keyparts"), "the store's schema is read");
+        assert!(!holds_ci(schema.as_bytes(), b"mail"), "{schema}");
     });
+}
+
+/// E17-S3, the lead's ruling (10) (g) (F-869): a demo email address of the
+/// reserved `.invalid` domain; no route takes one, so it is in no byte.
+const DEMO_EMAIL: &str = "demo.owner@larsal-demo.invalid";
+
+/// Whether `needle` is in `hay`, in any case.
+fn holds_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// The keys of the JSON text `body` (every object, at any depth); none for
+/// a body that is not JSON text.
+fn json_keys(body: &[u8]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while j < body.len() && body[j] != b'"' {
+            j += if body[j] == b'\\' { 2 } else { 1 };
+        }
+        let text = String::from_utf8_lossy(&body[start..j.min(body.len())]).into_owned();
+        let mut k = j + 1;
+        while k < body.len() && body[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if body.get(k) == Some(&b':') {
+            keys.push(text);
+        }
+        i = j + 1;
+    }
+    keys
+}
+
+/// Whether a JSON key of `body` holds `mail`, in any case.
+fn keys_name_mail(body: &[u8]) -> bool {
+    json_keys(body)
+        .iter()
+        .any(|k| holds_ci(k.as_bytes(), b"mail"))
+}
+
+/// Whether a request's header names or its body's JSON keys hold `mail`:
+/// the places a name can stand; never a header's value or a JSON value,
+/// where base64 spells any four letters by chance.
+fn names_mail(request: &[u8]) -> bool {
+    let end = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(request.len());
+    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+    let named = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .any(|(name, _)| holds_ci(name.as_bytes(), b"mail"));
+    named || keys_name_mail(request.get(end + 4..).unwrap_or_default())
+}
+
+/// The store's schema: every `sql` of `sqlite_master`.
+fn schema_of(path: &std::path::Path) -> String {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut q = db
+        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+        .unwrap();
+    q.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The lead's ruling (10) (g): T15's own check. A planted email header name,
+/// JSON key or column fails it; a base64 value that spells `mail`, in a
+/// header or a JSON value, does not; the demo address is found in any case.
+#[test]
+fn syn06_13_t15_the_check_finds_a_planted_name_and_passes_base64() {
+    let planted = request("POST", "/v1/accounts", "X-Email: someone\r\n", b"{}");
+    assert!(names_mail(&planted));
+    let planted = request("POST", "/v1/accounts", "", br#"{"a":{"Email":"x"}}"#);
+    assert!(names_mail(&planted));
+    let spelled = request(
+        "PUT",
+        "/v1/vaults/x",
+        "Upload-Signature: QmFpbAmailMAIL\r\n",
+        br#"{"blob":"bWFpbA-mail-MaIl","keys":["mail"]}"#,
+    );
+    assert!(!names_mail(&spelled));
+    assert!(holds_ci(
+        b"to: DEMO.OWNER@LARSAL-DEMO.INVALID",
+        DEMO_EMAIL.as_bytes()
+    ));
+    let dir = std::env::temp_dir().join(format!("larsal-t15-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("planted.sqlite");
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE accounts (id BLOB, email TEXT);")
+        .unwrap();
+    assert!(holds_ci(schema_of(&path).as_bytes(), b"mail"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// SYN-01.12, SYN-01.4's 429 of the recovery routes: they are sign-in
@@ -845,7 +954,7 @@ fn syn06_11_t09_t19_n_is_registered_only_after_e_seals() {
         let devices = rows(&s, "devices");
         let seen = std::cell::RefCell::new(Vec::new());
         let n = second_device_with(&s, &d, &keys, &|step| {
-            let want = if matches!(step, "seal" | "taken") {
+            let want = if matches!(step, "seal" | "read" | "taken") {
                 devices + 1
             } else {
                 devices
@@ -859,7 +968,7 @@ fn syn06_11_t09_t19_n_is_registered_only_after_e_seals() {
         assert_eq!(
             *seen.borrow(),
             [
-                "create", "claim", "commit", "keys", "reveal", "seal", "taken"
+                "create", "claim", "commit", "keys", "reveal", "seal", "read", "taken"
             ]
         );
         let session = sign_in(&s, &n).await;
@@ -1011,9 +1120,10 @@ fn syn05_t06_a_message_out_of_order_ends_the_request() {
 }
 
 /// SYN-06 T11 (expired) and ruling (9): each route of a request made at T0
-/// gets 401 at T0 + 15 min 1 s (the claim, the commitment, `K_R`, the
-/// reveal, and N's `GET` and `DELETE` by the code) or 404 (the seal, as
-/// SYN-06's edge case says, and E's `GET` and `DELETE` by its session),
+/// gets 401 at T0 + 15 min 1 s (the claim, the commitment, the reveal, and
+/// N's `GET` and `DELETE` by the code) or 404 (the seal, as SYN-06's edge
+/// case says, and E's `K_R`, `GET` and `DELETE` by its session: E17-S3's
+/// ruling (10) (c)),
 /// the row goes and no device is registered; at T0 + 14 min 59 s the same
 /// route passes.
 #[test]
@@ -1057,7 +1167,12 @@ fn syn06_11_t11_a_request_older_than_15_minutes_is_refused() {
                     assert!(matches!(r.status, 200 | 201 | 204), "stage {stage}: {r:?}");
                     call(&s, "DELETE", &a.path(""), "", b"").await;
                 } else {
-                    let want = if matches!(stage, 4 | 7 | 8) { 404 } else { 401 };
+                    // E17-S3 (ruling (10) (c)): E's message (2) too.
+                    let want = if matches!(stage, 2 | 4 | 7 | 8) {
+                        404
+                    } else {
+                        401
+                    };
                     assert_eq!(r.status, want, "stage {stage}: {r:?}");
                     assert_eq!(rows(&s, "approvals"), 0, "stage {stage}: the row went");
                 }
@@ -1106,7 +1221,8 @@ fn syn06_11_t12_t19_the_server_registers_only_a_device_the_identity_key_signed()
         let r = a.seal(&s, &a.seal_body(&d, &keys)).await;
         assert_eq!(r.status, 204, "{r:?}");
         assert_eq!(rows(&s, "devices"), devices + 1);
-        // N takes the seal, opens it with its own info and signs in.
+        // N reads the seal, opens it with its own info, signs in with its
+        // pending device and confirms (E17-S3, ruling (10) (b)).
         let r = a.as_n(&s, "GET", "", b"").await;
         assert_eq!(r.status, 200, "{r:?}");
         let (sealed, id) = ApprovalState::read(&r.body).unwrap().seal.unwrap();
@@ -1116,13 +1232,19 @@ fn syn06_11_t12_t19_the_server_registers_only_a_device_the_identity_key_signed()
         let opened =
             wrap_record::open(&record, keys.identity_public_key(), &info, &a.seed).unwrap();
         assert_eq!(opened.expose(), keys.account_secret().expose());
-        assert_eq!(rows(&s, "approvals"), 0, "taken");
+        assert_eq!(rows(&s, "approvals"), 1, "read, not taken");
+        let confirm = a.path("");
         let n = Device {
             key: a.key,
             id,
             account: d.account,
         };
-        assert_eq!(sign_in(&s, &n).await.idle_seconds, 900);
+        let session = sign_in(&s, &n).await;
+        assert_eq!(session.idle_seconds, 900);
+        let pending = bearer(&session);
+        let r = exchange(&s, &request("GET", &confirm, &pending, b"")).await;
+        assert_eq!(r.status, 200, "{r:?}");
+        assert_eq!(rows(&s, "approvals"), 0, "taken");
 
         // An account with no keys row: 403, nothing registered.
         let (t, e) = strict().await;
@@ -1321,5 +1443,772 @@ fn syn01_12_the_claim_counts_in_the_sign_in_bucket() {
         exchange(&s, &request("POST", "/v1/approvals/claim", &line, b"{}"))
             .await
             .assert_error(429, "rate_limited");
+    });
+}
+
+// E17-S3: the device list, revoke and sign out everywhere (SYN-04.8,
+// SYN-04.9), the pending device of an approval and the sweep of the
+// requests past their 15 minutes (the lead's rulings (2), (3), (8), (10)).
+
+/// Every row of `sql`'s result, each column printed, read beside the server.
+fn dump(s: &Running, sql: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(s.data.0.join("store.sqlite")).unwrap();
+    let mut q = db.prepare(sql).unwrap();
+    let n = q.column_count();
+    q.query_map([], |r| {
+        Ok((0..n)
+            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+            .collect::<Vec<_>>()
+            .join("|"))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// One count of `sql`, read beside the server.
+fn count_of(s: &Running, sql: &str) -> i64 {
+    rusqlite::Connection::open(s.data.0.join("store.sqlite"))
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// Every row of `account`: its devices, their sessions and challenges, and
+/// its approval requests.
+fn account_rows(s: &Running, account: &AccountId) -> Vec<String> {
+    let a = hex_of(account.as_bytes());
+    let mut all = dump(
+        s,
+        &format!("SELECT * FROM devices WHERE account = x'{a}' ORDER BY id"),
+    );
+    all.extend(dump(
+        s,
+        &format!(
+            "SELECT sessions.* FROM sessions JOIN devices ON devices.id = sessions.device \
+             WHERE devices.account = x'{a}' ORDER BY hash"
+        ),
+    ));
+    all.extend(dump(
+        s,
+        &format!(
+            "SELECT challenges.* FROM challenges JOIN devices ON devices.id = challenges.device \
+             WHERE devices.account = x'{a}' ORDER BY nonce"
+        ),
+    ));
+    all.extend(dump(
+        s,
+        &format!("SELECT * FROM approvals WHERE account = x'{a}' ORDER BY id"),
+    ));
+    all
+}
+
+/// The sessions of `account`'s devices.
+fn sessions_of(s: &Running, account: &AccountId) -> i64 {
+    count_of(
+        s,
+        &format!(
+            "SELECT count(*) FROM sessions JOIN devices ON devices.id = sessions.device \
+             WHERE devices.account = x'{}'",
+            hex_of(account.as_bytes())
+        ),
+    )
+}
+
+/// How many rows of any table name the device `id`.
+fn rows_naming(s: &Running, id: &DeviceId) -> i64 {
+    let h = hex_of(id.as_bytes());
+    [
+        format!("SELECT count(*) FROM devices WHERE id = x'{h}'"),
+        format!("SELECT count(*) FROM sessions WHERE device = x'{h}'"),
+        format!("SELECT count(*) FROM challenges WHERE device = x'{h}'"),
+        format!("SELECT count(*) FROM approvals WHERE device = x'{h}'"),
+    ]
+    .iter()
+    .map(|q| count_of(s, q))
+    .sum()
+}
+
+/// A request sealed by E and not confirmed by N: N's device is pending.
+/// The request, and N's device with the id the seal registered.
+async fn pending(
+    s: &Running,
+    d: &Device,
+    keys: &larsal_crypto::account::AccountKeys,
+) -> (Approval, Device) {
+    let mut a = Approval::create(s, d, keys).await;
+    a.to_reveal(s).await;
+    assert_eq!(a.seal(s, &a.seal_body(d, keys)).await.status, 204);
+    let r = a.as_n(s, "GET", "", b"").await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let (_, id) = ApprovalState::read(&r.body).unwrap().seal.unwrap();
+    let key = std::mem::replace(&mut a.key, P256TestKey::new().unwrap());
+    let n = Device {
+        key,
+        id,
+        account: d.account,
+    };
+    (a, n)
+}
+
+/// SYN-04.8, SYN-04 T11 (server half) and the lead's ruling (2): the list
+/// holds the session's account's devices only, in the order they were
+/// added, with `this_device` true for the caller's device alone; another
+/// account's list is its own; `last_seen` is to the minute.
+#[test]
+fn syn04_8_t11_the_list_is_this_accounts_with_this_device_marked() {
+    block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0 + 7);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let n = second_device(&s, &d, &keys).await;
+        let r = call(&s, "GET", "/v1/devices", "", b"").await;
+        assert_eq!(r.status, 200, "{r:?}");
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        let list = read_device_list(&r.body).unwrap();
+        let seen: Vec<_> = list
+            .iter()
+            .map(|i| (i.device_id, i.name.as_str(), i.this_device))
+            .collect();
+        assert_eq!(seen, [(d.id, "Mac", true), (n.id, "Mac 2", false)]);
+        assert!(list.iter().all(|i| i.last_seen % 60 == 0), "{list:?}");
+        assert_eq!(list[1].added, T0 + 7);
+        // From N's session, N is this device.
+        let theirs = bearer(&sign_in(&s, &n).await);
+        let mine = std::mem::replace(&mut s.auth, theirs);
+        let list = read_device_list(&call(&s, "GET", "/v1/devices", "", b"").await.body).unwrap();
+        let marks: Vec<_> = list.iter().map(|i| (i.device_id, i.this_device)).collect();
+        assert_eq!(marks, [(d.id, false), (n.id, true)]);
+        // Another account sees its own device only.
+        let other = sign_up(&s).await;
+        s.auth = bearer(&sign_in(&s, &other).await);
+        let list = read_device_list(&call(&s, "GET", "/v1/devices", "", b"").await.body).unwrap();
+        let marks: Vec<_> = list.iter().map(|i| (i.device_id, i.this_device)).collect();
+        assert_eq!(marks, [(other.id, true)]);
+        s.auth = mine;
+        // Without a session: 401; another method: 405.
+        let keep = std::mem::take(&mut s.auth);
+        call(&s, "GET", "/v1/devices", "", b"")
+            .await
+            .assert_unauthorized();
+        s.auth = keep;
+        let r = call(&s, "PUT", "/v1/devices", "", b"").await;
+        assert_eq!((r.status, r.header("allow")), (405, Some("GET")));
+        let r = call(&s, "GET", "/v1/devices/signout-everywhere", "", b"").await;
+        assert_eq!((r.status, r.header("allow")), (405, Some("POST")));
+    });
+}
+
+/// The lead's ruling (2): the devices row is written only when its minute
+/// changes (`WHERE last_seen < minute`), while the session's `last_used`
+/// is written at every call. A test-only trigger counts the writes of the
+/// devices table.
+#[test]
+fn syn04_8_last_seen_is_written_once_a_minute() {
+    block_on(async {
+        let (mut s, d) = strict().await;
+        rusqlite::Connection::open(s.data.0.join("store.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE test_device_writes (n INTEGER) STRICT; \
+                 CREATE TRIGGER test_count_device_writes AFTER UPDATE ON devices \
+                 BEGIN INSERT INTO test_device_writes VALUES (1); END;",
+            )
+            .unwrap();
+        set_clock(&s, T0 + 5);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        for (at, want) in [
+            (T0 + 5, 1),
+            (T0 + 6, 1),
+            (T0 + 59, 1),
+            (T0 + 60, 2),
+            (T0 + 61, 2),
+        ] {
+            set_clock(&s, at);
+            assert_eq!(call(&s, "GET", "/v1/vaults", "", b"").await.status, 200);
+            assert_eq!(rows(&s, "test_device_writes"), want, "at {at}");
+            let used = count_of(&s, "SELECT max(last_used) FROM sessions");
+            assert_eq!(used, at as i64, "at {at}");
+            let seen = count_of(&s, "SELECT max(last_seen) FROM devices");
+            assert_eq!(seen, (at / 60 * 60) as i64, "at {at}");
+        }
+    });
+}
+
+/// SYN-04.8, SYN-04 T10 with the lead's rulings (2) and (10) (b): a pending
+/// device (sealed, not confirmed) is not listed, its id gets 404, and it
+/// does not count toward the 409: E alone with it cannot revoke itself.
+/// Its session reads the account's keys and confirms, and gets 403
+/// anywhere else. After N's confirm it is listed, and E may revoke itself
+/// (204); E's next call and its next sign-in then get 401.
+#[test]
+fn syn04_8_t10_a_pending_device_is_not_one_of_the_accounts() {
+    block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        let (a, n) = pending(&s, &d, &keys).await;
+        assert_eq!(rows(&s, "devices"), 2);
+        let list = read_device_list(&call(&s, "GET", "/v1/devices", "", b"").await.body).unwrap();
+        assert_eq!(list.len(), 1, "the pending device is not listed");
+        call(&s, "DELETE", &format!("/v1/devices/{}", n.id), "", b"")
+            .await
+            .assert_error(404, "not_found");
+        call(&s, "DELETE", &format!("/v1/devices/{}", d.id), "", b"")
+            .await
+            .assert_error(409, "conflict");
+        // N's pending session.
+        let p = bearer(&sign_in(&s, &n).await);
+        let mine = std::mem::replace(&mut s.auth, p.clone());
+        assert_eq!(
+            call(&s, "GET", "/v1/account/keys", "", b"").await.status,
+            200
+        );
+        for (method, path) in [
+            ("GET", "/v1/devices".to_owned()),
+            ("GET", "/v1/vaults".to_owned()),
+            ("DELETE", format!("/v1/devices/{}", d.id)),
+            ("POST", "/v1/devices/signout-everywhere".to_owned()),
+            ("POST", "/v1/signout".to_owned()),
+            ("DELETE", a.path("")),
+        ] {
+            call(&s, method, &path, "", b"")
+                .await
+                .assert_error(403, "forbidden");
+        }
+        // Another request's read with N's session: 403 too.
+        s.auth = mine;
+        let other = Approval::create(&s, &d, &keys).await;
+        s.auth = p;
+        call(&s, "GET", &other.path(""), "", b"")
+            .await
+            .assert_error(403, "forbidden");
+        // N confirms: the request is done and N is one of the account's.
+        let r = call(&s, "GET", &a.path(""), "", b"").await;
+        assert_eq!(r.status, 200, "{r:?}");
+        let gone = format!(
+            "SELECT count(*) FROM approvals WHERE id = x'{}'",
+            hex_of(a.id.as_bytes())
+        );
+        assert_eq!(count_of(&s, &gone), 0);
+        assert_eq!(call(&s, "GET", "/v1/vaults", "", b"").await.status, 200);
+        let list = read_device_list(&call(&s, "GET", "/v1/devices", "", b"").await.body).unwrap();
+        assert_eq!(list.len(), 2);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let r = call(&s, "DELETE", &format!("/v1/devices/{}", d.id), "", b"").await;
+        assert_eq!(r.status, 204, "a Mac may revoke itself: {r:?}");
+        call(&s, "GET", "/v1/vaults", "", b"")
+            .await
+            .assert_unauthorized();
+        let c = challenge(&s, &d.id).await;
+        post_sign_in(&s, &signed(&d, &origin(&s), &c.nonce))
+            .await
+            .assert_unauthorized();
+    });
+}
+
+/// SYN-04.9, the story's checks 2 and 4, SYN-04 T12 and the lead's rulings
+/// (3) and (7): E's account has N (signed in, with an open challenge), a
+/// pending device P and an open request; account O has its own two devices
+/// with sessions, a challenge, an open request and a pending device. E signs
+/// out everywhere: 204, and read at once no session row of E's account is
+/// left, only E's device, and no row of any table names N or P. E signs in
+/// again: its one new session is the account's only one. O's rows are the
+/// same, byte for byte, after both. N's next call and sign-in get 401.
+#[test]
+fn syn04_9_t12_sign_out_everywhere_leaves_this_mac_and_another_account() {
+    block_on(async {
+        let (mut s, e, keys) = with_keys().await;
+        let n = second_device(&s, &e, &keys).await;
+        let n_auth = bearer(&sign_in(&s, &n).await);
+        challenge(&s, &n.id).await;
+        let (_, p) = pending(&s, &e, &keys).await;
+        let open = Approval::create(&s, &e, &keys).await;
+        assert_eq!(open.claim(&s).await.status, 201);
+        // Account O.
+        let o = sign_up(&s).await;
+        let o_auth = bearer(&sign_in(&s, &o).await);
+        let mine = std::mem::replace(&mut s.auth, o_auth);
+        let (o_keys, record) = account_keys(&o.account);
+        assert_eq!(put_keys(&s, &record).await.status, 201);
+        let o2 = second_device(&s, &o, &o_keys).await;
+        sign_in(&s, &o2).await;
+        challenge(&s, &o2.id).await;
+        let (_, o_pending) = pending(&s, &o, &o_keys).await;
+        sign_in(&s, &o_pending).await;
+        let o_open = Approval::create(&s, &o, &o_keys).await;
+        assert_eq!(o_open.claim(&s).await.status, 201);
+        s.auth = mine;
+        let theirs = account_rows(&s, &o.account);
+        assert!(theirs.len() >= 9, "{theirs:?}");
+        assert!(sessions_of(&s, &e.account) >= 2);
+
+        let r = call(&s, "POST", "/v1/devices/signout-everywhere", "", b"").await;
+        assert_eq!(r.status, 204, "{r:?}");
+        assert!(r.body.is_empty());
+        // Check 4: read from the database right after the 204.
+        assert_eq!(sessions_of(&s, &e.account), 0);
+        let a = hex_of(e.account.as_bytes());
+        assert_eq!(
+            count_of(
+                &s,
+                &format!("SELECT count(*) FROM devices WHERE account = x'{a}'")
+            ),
+            1
+        );
+        assert_eq!(rows_naming(&s, &e.id), 1, "E's device, no session");
+        assert_eq!(rows_naming(&s, &n.id), 0, "no row of N");
+        assert_eq!(rows_naming(&s, &p.id), 0, "no row of the pending device");
+        assert_eq!(
+            count_of(
+                &s,
+                &format!("SELECT count(*) FROM approvals WHERE account = x'{a}'")
+            ),
+            0
+        );
+        assert_eq!(account_rows(&s, &o.account), theirs, "O's rows are whole");
+        call(&s, "GET", "/v1/vaults", "", b"")
+            .await
+            .assert_unauthorized();
+        // T12: after the sign-in, only this Mac's new session.
+        s.auth = bearer(&sign_in(&s, &e).await);
+        assert_eq!(sessions_of(&s, &e.account), 1);
+        assert_eq!(rows_naming(&s, &e.id), 2, "E's device and its one session");
+        assert_eq!(call(&s, "GET", "/v1/vaults", "", b"").await.status, 200);
+        let list = read_device_list(&call(&s, "GET", "/v1/devices", "", b"").await.body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].this_device);
+        assert_eq!(account_rows(&s, &o.account), theirs, "O's rows are whole");
+        // N: 401 on its next call and on its next sign-in.
+        exchange(&s, &request("GET", "/v1/vaults", &n_auth, b""))
+            .await
+            .assert_unauthorized();
+        let c = challenge(&s, &n.id).await;
+        post_sign_in(&s, &signed(&n, &origin(&s), &c.nonce))
+            .await
+            .assert_unauthorized();
+        assert_eq!(rows_naming(&s, &n.id), 0, "the sign-in took its challenge");
+    });
+}
+
+/// The lead's ruling (8): sign out everywhere while another Mac uploads. A
+/// PUT whose session check passed before the transaction commits whole
+/// (its row and its file both name the uploaded bytes); one
+/// checked after it gets 401 and stores nothing. Either way that Mac's next
+/// call gets 401. The barrier: the PUT's head and most of its body are sent,
+/// and the test waits until the server has marked the session used (the
+/// check passed) before E's sign out everywhere; the rest follows.
+#[test]
+fn syn04_9_a_put_across_sign_out_everywhere_is_whole_or_refused() {
+    use tokio::io::AsyncWriteExt;
+    block_on(async {
+        let (mut s, e, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &e).await);
+        // Before: B's check passes, then the transaction, then the body.
+        let b = second_device(&s, &e, &keys).await;
+        let session = sign_in(&s, &b).await;
+        let b_auth = bearer(&session);
+        let hash = sha(session.token.expose());
+        set_clock(&s, T0 + 10);
+        let body = vec![0x42u8; 300_000];
+        let head = format!(
+            "{b_auth}If-None-Match: *\r\n{}",
+            upload_header(&keys, &X, 1, &body)
+        );
+        let put = request("PUT", &path(&X), &head, &body);
+        let cut = put.len() - 1000;
+        let mut stream = common::tls(&s, &tokio_rustls::rustls::version::TLS13).await;
+        stream.write_all(&put[..cut]).await.unwrap();
+        stream.flush().await.unwrap();
+        let used = format!(
+            "SELECT count(*) FROM sessions WHERE hash = x'{}' AND last_used = {}",
+            hex_of(&hash),
+            T0 + 10
+        );
+        let started = std::time::Instant::now();
+        while count_of(&s, &used) == 0 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let r = call(&s, "POST", "/v1/devices/signout-everywhere", "", b"").await;
+        assert_eq!(r.status, 204, "{r:?}");
+        assert_eq!(rows_naming(&s, &b.id), 0);
+        stream.write_all(&put[cut..]).await.unwrap();
+        stream.flush().await.unwrap();
+        let reply = Reply::parse(&common::read_all(&mut stream).await);
+        assert_eq!(reply.status, 201, "{reply:?}");
+        let x = hex_of(X.as_bytes());
+        let whole = format!(
+            "SELECT count(*) FROM vaults WHERE id = x'{x}' AND version = 1 \
+             AND size = 300000 AND hash = x'{h}'",
+            h = hex_of(&sha(&body))
+        );
+        assert_eq!(count_of(&s, &whole), 1, "the row is the whole upload");
+        let name = hex_of(&sha(&body)).to_ascii_lowercase();
+        let file = s.data.0.join("blobs").join(&name[..2]).join(&name);
+        assert_eq!(std::fs::read(file).unwrap(), body);
+        exchange(&s, &request("GET", "/v1/vaults", &b_auth, b""))
+            .await
+            .assert_unauthorized();
+
+        // After: the transaction first, then C's PUT: 401, nothing stored.
+        s.auth = bearer(&sign_in(&s, &e).await);
+        let c = second_device(&s, &e, &keys).await;
+        let c_auth = bearer(&sign_in(&s, &c).await);
+        let mut stream = common::tls(&s, &tokio_rustls::rustls::version::TLS13).await;
+        let r = call(&s, "POST", "/v1/devices/signout-everywhere", "", b"").await;
+        assert_eq!(r.status, 204, "{r:?}");
+        let head = format!(
+            "{c_auth}If-None-Match: *\r\n{}",
+            upload_header(&keys, &Y, 1, &body)
+        );
+        stream
+            .write_all(&request("PUT", &path(&Y), &head, &body))
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        Reply::parse(&common::read_all(&mut stream).await).assert_unauthorized();
+        let y = hex_of(Y.as_bytes());
+        let ys = format!("SELECT count(*) FROM vaults WHERE id = x'{y}'");
+        assert_eq!(count_of(&s, &ys), 0);
+        assert_eq!(rows(&s, "vaults"), 1, "X only");
+        let tmp: Vec<_> = std::fs::read_dir(s.data.0.join("tmp")).unwrap().collect();
+        assert!(tmp.is_empty(), "{tmp:?}");
+        exchange(&s, &request("GET", "/v1/vaults", &c_auth, b""))
+            .await
+            .assert_unauthorized();
+    });
+}
+
+/// The lead's ruling (10) (f) (F-868): a request E sealed at T0 that N
+/// never confirmed ends with its pending device at T0 + 901 s, at the next
+/// call of each kind: a sign-in, each approval route (with E's session or
+/// N's code), the device list and a revoke. (devices, that request's rows)
+/// is then (1, 0). E's session is from T0 + 800, so no sign-in comes
+/// between.
+#[test]
+fn syn06_11_f_an_untaken_seal_ends_at_the_next_call_of_each_kind() {
+    block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        for kind in [
+            "signin",
+            "create",
+            "claim",
+            "commit",
+            "keys",
+            "reveal",
+            "seal",
+            "get_code",
+            "get_session",
+            "delete_code",
+            "delete_session",
+            "devices",
+            "revoke",
+        ] {
+            set_clock(&s, T0);
+            s.auth = bearer(&sign_in(&s, &d).await);
+            let (a, _) = pending(&s, &d, &keys).await;
+            assert_eq!(rows(&s, "devices"), 2, "{kind}");
+            set_clock(&s, T0 + 800);
+            s.auth = bearer(&sign_in(&s, &d).await);
+            assert_eq!(rows(&s, "devices"), 2, "{kind}: live at T0 + 800");
+            set_clock(&s, T0 + 901);
+            let mut made = None;
+            match kind {
+                "signin" => {
+                    let _ = sign_in(&s, &d).await;
+                }
+                "create" => made = Some(Approval::create(&s, &d, &keys).await),
+                "claim" => {
+                    let _ = a.claim(&s).await;
+                }
+                "commit" => {
+                    let _ = a.commit(&s).await;
+                }
+                "keys" => {
+                    let _ = a.keys(&s).await;
+                }
+                "reveal" => {
+                    let _ = a.reveal(&s).await;
+                }
+                "seal" => {
+                    let _ = a.seal(&s, &a.seal_body(&d, &keys)).await;
+                }
+                "get_code" => {
+                    let _ = a.as_n(&s, "GET", "", b"").await;
+                }
+                "get_session" => {
+                    let _ = call(&s, "GET", &a.path(""), "", b"").await;
+                }
+                "delete_code" => {
+                    let _ = a.as_n(&s, "DELETE", "", b"").await;
+                }
+                "delete_session" => {
+                    let _ = call(&s, "DELETE", &a.path(""), "", b"").await;
+                }
+                "devices" => {
+                    let _ = call(&s, "GET", "/v1/devices", "", b"").await;
+                }
+                _ => {
+                    let nobody = format!("/v1/devices/{}", DeviceId::from_bytes([0x5a; 16]));
+                    let _ = call(&s, "DELETE", &nobody, "", b"").await;
+                }
+            }
+            let mine = format!(
+                "SELECT count(*) FROM approvals WHERE id = x'{}'",
+                hex_of(a.id.as_bytes())
+            );
+            assert_eq!((rows(&s, "devices"), count_of(&s, &mine)), (1, 0), "{kind}");
+            if let Some(new) = made {
+                assert_eq!(call(&s, "DELETE", &new.path(""), "", b"").await.status, 204);
+            }
+            assert_eq!(rows(&s, "approvals"), 0, "{kind}");
+        }
+    });
+}
+
+/// The lead's ruling (10) (f) (F-868), the restart: a request sealed at a
+/// past time and never confirmed ends at the server's next start, with its
+/// pending device, before any request: (devices, approvals) is (1, 0).
+#[test]
+fn syn06_11_f_an_untaken_seal_ends_at_the_next_start() {
+    const PAST: u64 = 1_700_000_000;
+    let data = block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, PAST);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let _ = pending(&s, &d, &keys).await;
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (2, 1));
+        let Running { data, .. } = s;
+        data
+    });
+    block_on(async {
+        let server = larsal_server::Server::start(&data.0, 0, Config::default())
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(data.0.join("store.sqlite")).unwrap();
+        let n = |t: &str| -> i64 {
+            db.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((n("devices"), n("approvals")), (1, 0));
+        let _ = server;
+    });
+}
+
+/// E17-S3 round 2, the lead's rulings R4 (C1-02, Checker 1's plant) and R8
+/// (C1-07, C2-06), on the server's test clock: a pending device lives as
+/// long as its request, 15 minutes from step 1. (a) N's pending session
+/// reads the account's keys at T0 + 800 (200); at T0 + 901 the same read
+/// gets 401 and the request ends with N's device: (devices, approvals) is
+/// (1, 0), and N's confirm then gets 401. (b) A pending session signed in
+/// at T0 + 899 confirms at T0 + 901: 401 and (1, 0). (c) E's message (2)
+/// at T0 + 901 and E's seals after 15 minutes: 404, 404, 404 and (1, 0).
+/// (d) N's refusal with the code after the seal: 204 and (1, 0).
+#[test]
+fn syn06_11_b_r4_r8_a_pending_device_lives_as_long_as_its_request() {
+    block_on(async {
+        // (a) The keys read and the confirm with a session fresh at T0 + 800.
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let (a, n) = pending(&s, &d, &keys).await;
+        set_clock(&s, T0 + 800);
+        let p = bearer(&sign_in(&s, &n).await);
+        let mine = std::mem::replace(&mut s.auth, p);
+        let keys_800 = call(&s, "GET", "/v1/account/keys", "", b"").await.status;
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (2, 1));
+        set_clock(&s, T0 + 901);
+        let keys_901 = call(&s, "GET", "/v1/account/keys", "", b"").await.status;
+        let after_keys = (rows(&s, "devices"), rows(&s, "approvals"));
+        let confirm_901 = call(&s, "GET", &a.path(""), "", b"").await.status;
+        let after_confirm = (rows(&s, "devices"), rows(&s, "approvals"));
+        s.auth = mine;
+        assert_eq!(
+            (keys_800, keys_901),
+            (200, 401),
+            "R8: no read past the request"
+        );
+        assert_eq!(after_keys, (1, 0), "R8: the request ended with the device");
+        assert_eq!((confirm_901, after_confirm), (401, (1, 0)));
+
+        // (b) The confirm at T0 + 901 when the pending session's last use
+        // was at T0 + 899 (fresh), with nothing else between.
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let (a, n) = pending(&s, &d, &keys).await;
+        set_clock(&s, T0 + 899);
+        s.auth = bearer(&sign_in(&s, &n).await);
+        set_clock(&s, T0 + 901);
+        let confirm = call(&s, "GET", &a.path(""), "", b"").await.status;
+        assert_eq!(confirm, 401);
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (1, 0));
+
+        // (c) E's message (2) and E's seal at T0 + 901, E's session fresh.
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let a = Approval::create(&s, &d, &keys).await;
+        assert_eq!(a.claim(&s).await.status, 201);
+        assert_eq!(a.commit(&s).await.status, 204);
+        set_clock(&s, T0 + 850);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        set_clock(&s, T0 + 901);
+        let message_2 = a.keys(&s).await.status;
+        let b = Approval::create(&s, &d, &keys).await;
+        set_clock(&s, T0 + 901 + 900);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let seal = a.seal(&s, &a.seal_body(&d, &keys)).await.status;
+        let b_seal = b.seal(&s, &b.seal_body(&d, &keys)).await.status;
+        assert_eq!((message_2, seal, b_seal), (404, 404, 404));
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (1, 0));
+
+        // (d) N's refusal after the seal (DELETE with the code): (1, 0).
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let (a, _n) = pending(&s, &d, &keys).await;
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (2, 1));
+        let ended = a.as_n(&s, "DELETE", "", b"").await.status;
+        assert_eq!(
+            (ended, (rows(&s, "devices"), rows(&s, "approvals"))),
+            (204, (1, 0))
+        );
+    });
+}
+
+/// The length of the session's device list.
+async fn listed(s: &Running) -> usize {
+    read_device_list(&call(s, "GET", "/v1/devices", "", b"").await.body)
+        .unwrap()
+        .len()
+}
+
+/// E17-S3 round 2, the lead's ruling R3 (C1-01 = C2-03, Checker 1's plant
+/// and its widening): only N's own pending session hands a sealed request
+/// over. E's read of the request it sealed, and the read of a second
+/// registered device of the account, each answer 200 and leave the request
+/// open and N pending: (devices, approvals) stays (3, 1) and N is not
+/// listed. N's own read then confirms: (3, 0), N listed.
+#[test]
+fn syn06_11_b_r3_only_ns_own_session_hands_the_request_over() {
+    block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let second = second_device(&s, &d, &keys).await;
+        let second_auth = bearer(&sign_in(&s, &second).await);
+        let (a, n) = pending(&s, &d, &keys).await;
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (3, 1));
+        // E's read of the request it sealed (Checker 1's plant).
+        let read = call(&s, "GET", &a.path(""), "", b"").await.status;
+        assert_eq!(
+            (read, (rows(&s, "devices"), rows(&s, "approvals"))),
+            (200, (3, 1)),
+            "E's session hands nothing over"
+        );
+        assert_eq!(listed(&s).await, 2, "N is not listed");
+        // A second registered device's read.
+        let e_auth = std::mem::replace(&mut s.auth, second_auth);
+        let read = call(&s, "GET", &a.path(""), "", b"").await.status;
+        assert_eq!(
+            (read, (rows(&s, "devices"), rows(&s, "approvals"))),
+            (200, (3, 1)),
+            "another device's session hands nothing over"
+        );
+        assert_eq!(listed(&s).await, 2, "N is not listed");
+        // N's own pending session confirms.
+        s.auth = bearer(&sign_in(&s, &n).await);
+        assert_eq!(call(&s, "GET", &a.path(""), "", b"").await.status, 200);
+        assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (3, 0));
+        s.auth = e_auth;
+        assert_eq!(listed(&s).await, 3, "N is the account's third");
+    });
+}
+
+/// E17-S3 round 2, the lead's rulings R4 (S-SWGET) and C1-09
+/// (S-SW-BYCODE), ruling (10) (f): the sweep at the start of the confirm
+/// (`GET /v1/approvals/{approval_id}` with N's pending session) and of N's
+/// code routes ends every expired request, not only the one called. A
+/// request A sealed at T0 and never taken; at T0 + 500 another request B
+/// (sealed, its N2 signed in) or C (claimed by N3's code). At T0 + 901 the
+/// one call (N2's confirm of B, or N3's code read of C) ends A with its
+/// pending device; B or C goes on.
+#[test]
+fn syn06_11_f_r4_c1_09_a_confirm_or_a_code_read_ends_every_expired_request() {
+    block_on(async {
+        for kind in ["confirm", "code"] {
+            let (mut s, d, keys) = with_keys().await;
+            set_clock(&s, T0);
+            s.auth = bearer(&sign_in(&s, &d).await);
+            let (a, _) = pending(&s, &d, &keys).await;
+            set_clock(&s, T0 + 500);
+            s.auth = bearer(&sign_in(&s, &d).await);
+            let a_left = format!(
+                "SELECT count(*) FROM approvals WHERE id = x'{}'",
+                hex_of(a.id.as_bytes())
+            );
+            if kind == "confirm" {
+                let (b, n2) = pending(&s, &d, &keys).await;
+                s.auth = bearer(&sign_in(&s, &n2).await);
+                assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (3, 2));
+                set_clock(&s, T0 + 901);
+                assert_eq!(call(&s, "GET", &b.path(""), "", b"").await.status, 200);
+                assert_eq!(
+                    (
+                        rows(&s, "devices"),
+                        rows(&s, "approvals"),
+                        count_of(&s, &a_left)
+                    ),
+                    (2, 0, 0),
+                    "{kind}: A ended, B handed over"
+                );
+            } else {
+                let c = Approval::create(&s, &d, &keys).await;
+                assert_eq!(c.claim(&s).await.status, 201);
+                assert_eq!((rows(&s, "devices"), rows(&s, "approvals")), (2, 2));
+                set_clock(&s, T0 + 901);
+                assert_eq!(c.as_n(&s, "GET", "", b"").await.status, 200);
+                assert_eq!(
+                    (
+                        rows(&s, "devices"),
+                        rows(&s, "approvals"),
+                        count_of(&s, &a_left)
+                    ),
+                    (1, 1, 0),
+                    "{kind}: A ended, C open"
+                );
+            }
+        }
+    });
+}
+
+/// E17-S3 round 3, the lead's ruling R4 (C1R2-03 = C2R2-03), Checker 2's
+/// probe `c2r2_probe_pending_session_boundary_at_900`: R8's exact boundary.
+/// The request ends at T0 + 900 exactly, as the sweep ends it (`expires <=
+/// now`): the pending session's keys read at T0 + 899 is served with the
+/// rows (2, 1); at T0 + 900 it gets 401 and the rows are (1, 0). The
+/// server's test clock only. Mutants R8-BOUND and MR8c (`expires >= ?2` in
+/// `open_request`) make it red.
+#[test]
+fn syn06_11_b_r4_r8_a_pending_session_ends_at_exactly_900_seconds() {
+    block_on(async {
+        let (mut s, d, keys) = with_keys().await;
+        set_clock(&s, T0);
+        s.auth = bearer(&sign_in(&s, &d).await);
+        let (_a, n) = pending(&s, &d, &keys).await;
+        set_clock(&s, T0 + 899);
+        s.auth = bearer(&sign_in(&s, &n).await);
+        let at_899 = call(&s, "GET", "/v1/account/keys", "", b"").await.status;
+        let rows_899 = (rows(&s, "devices"), rows(&s, "approvals"));
+        set_clock(&s, T0 + 900);
+        let at_900 = call(&s, "GET", "/v1/account/keys", "", b"").await.status;
+        let rows_900 = (rows(&s, "devices"), rows(&s, "approvals"));
+        assert_eq!((at_899, rows_899), (200, (2, 1)), "T0 + 899");
+        assert_eq!((at_900, rows_900), (401, (1, 0)), "T0 + 900");
     });
 }

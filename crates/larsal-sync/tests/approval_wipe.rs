@@ -136,7 +136,7 @@ fn e17s2_approvals_leave_no_request_secret_in_memory() {
     let e_side = ready(approver.poll(&mut e, &*clock).unwrap());
     assert_eq!(e_side.code(), n_side.code());
     e_side.codes_match().seal(&mut e, &*clock).unwrap();
-    let sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
+    let mut sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
     let n_keep = Memory::default();
     sealed.finish(&mut n, &password(), &n_keep).unwrap();
     drop(sealed);

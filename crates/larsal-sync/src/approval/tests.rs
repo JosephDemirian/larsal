@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::account::{Kit, make_blob};
+use crate::client::Revoked;
 use crate::state::{Link, Measures};
 use crate::sync::{Local, Merge, Status, Unproven, first_upload, hash, run};
 use crate::test_server::{
@@ -333,7 +334,7 @@ fn syn05_t01_syn06_11_t09_one_code_on_both_screens_and_n_joins_and_syncs() {
     e_side.codes_match().seal(&mut e.c, &*clock).unwrap();
     let after = probe::counts();
     assert_eq!((after[1], after[2]), (before[1] + 1, before[2] + 1));
-    let sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
+    let mut sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
     let n_keep = Memory::default();
     sealed.finish(&mut n, &password(), &n_keep).unwrap();
     assert_eq!(probe::counts()[3], before[3] + 1, "pinned once, after both");
@@ -1054,6 +1055,7 @@ fn syn06_11_t12_a_seal_signed_by_another_key_is_refused() {
     assert_eq!(n.sign_in(), Err(Fail::Key), "no device taken");
     assert_eq!(n.account_id(), None);
     assert_eq!(probe::counts()[3], before[3], "nothing pinned");
+    one_and_none(&w, &mut e, None);
 }
 
 /// SYN-06.14, T19 (the approval half), ruling (6): N refuses a classical
@@ -1118,6 +1120,7 @@ fn syn06_14_t19_n_refuses_a_classical_record_other_info_and_an_ed25519_binding()
         let (got, n) = to_seal(&w, &mut e);
         assert_eq!(got.err(), Some(AccountFail::CodeFailed), "case {case}");
         assert_eq!(n.account_id(), None);
+        one_and_none(&w, &mut e, None);
     }
 
     // An Ed25519-only binding offered after the seal: refused, nothing kept.
@@ -1135,7 +1138,7 @@ fn syn06_14_t19_n_refuses_a_classical_record_other_info_and_an_ed25519_binding()
     record.kem_signature.truncate(64);
     *lie.lock().unwrap() = Some(record.to_json());
     let (got, mut n) = to_seal(&w, &mut e);
-    let sealed = ready(got.unwrap());
+    let mut sealed = ready(got.unwrap());
     let keep = Memory::default();
     assert_eq!(
         sealed.finish(&mut n, &password(), &keep).err(),
@@ -1143,15 +1146,17 @@ fn syn06_14_t19_n_refuses_a_classical_record_other_info_and_an_ed25519_binding()
     );
     assert!(keep.0.lock().unwrap().is_empty());
     assert_eq!(n.account_id(), None);
+    *lie.lock().unwrap() = None;
+    one_and_none(&w, &mut e, Some(&mut n));
 }
 
 /// SYN-06.11 step 6, ruling (6): the server sends keys whose blob opens
 /// with `S_acct` and the password but holds another identity seed (a
 /// record of other keys under the same secret, bound to this account):
-/// N refuses them (`MSG-ACCOUNT-KEYS-CHANGED`), keeps and pins nothing; the
-/// real keys then pass, and a wrong password first gives
-/// `MSG-ACCOUNT-RESTORE-FAILED` with N still registered (SYN-06.11's edge
-/// case).
+/// N refuses them (`MSG-ACCOUNT-KEYS-CHANGED`), keeps and pins nothing.
+/// E17-S3, the lead's ruling (10) (b): the refusal ends the request with
+/// the code, so its pending device goes: (1, 0). The wrong password's
+/// edge case is `syn06_11_b_a_wrong_password_then_the_right_one_confirms`.
 #[test]
 fn syn06_11_n_pins_only_the_identity_key_it_compared() {
     let lie: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
@@ -1182,7 +1187,7 @@ fn syn06_11_n_pins_only_the_identity_key_it_compared() {
     };
     *lie.lock().unwrap() = Some(swapped.to_json());
     let (got, mut n) = to_seal(&w, &mut e);
-    let sealed = ready(got.unwrap());
+    let mut sealed = ready(got.unwrap());
     let keep = Memory::default();
     let before = probe::counts();
     assert_eq!(
@@ -1193,13 +1198,200 @@ fn syn06_11_n_pins_only_the_identity_key_it_compared() {
     assert_eq!(n.account_id(), None);
     assert_eq!(probe::counts()[3], before[3]);
     *lie.lock().unwrap() = None;
+    one_and_none(&w, &mut e, Some(&mut n));
+    assert_eq!(
+        sealed.finish(&mut n, &password(), &keep).err(),
+        Some(AccountFail::KeysChanged),
+        "the request is over"
+    );
+    assert_eq!(n.account_id(), None);
+    let _ = account;
+}
+
+/// The path of the request E sealed last, `/v1/approvals/{id}`.
+fn sealed_path(w: &World) -> String {
+    w.seen()
+        .iter()
+        .rev()
+        .find(|(q, _)| q.method == "POST" && q.path.ends_with("/seal"))
+        .map(|(q, _)| q.path.trim_end_matches("/seal").to_owned())
+        .unwrap()
+}
+
+/// E17-S3, the lead's ruling (10) (b): (1, 0) after a refusal: E's one
+/// device listed (a pending device whose request went would be a device of
+/// the account and listed), E's look at the request gets 404 (it ended),
+/// and N's device, when N took it, signs in no more (a pending one would).
+fn one_and_none(w: &World, e: &mut Mac, n: Option<&mut Server<DeviceKey>>) {
+    let at = sealed_path(w);
+    w.later();
+    assert_eq!(e.c.devices().unwrap().len(), 1, "E's one device");
+    let r = e.c.call(Method::Get, &at, &[], MAX_JSON as u64).unwrap();
+    assert_eq!(r.status, 404, "the request ended");
+    if let Some(n) = n {
+        assert_eq!(n.sign_in(), Err(Fail::SignedOut), "N's pending device went");
+    }
+}
+
+/// E17-S3, the lead's ruling (10) (b) and its proposed edge-case words:
+/// N's account password is wrong after an approval
+/// (`MSG-ACCOUNT-RESTORE-FAILED`); N types it again while the request is
+/// open (15 minutes from step 1) and the right one confirms: N holds the
+/// account's keys and its device is the account's second, listed.
+#[test]
+fn syn06_11_b_a_wrong_password_then_the_right_one_confirms() {
+    let w = World::plain();
+    let mut e = w.e();
+    let account = e.made.account_id;
+    let (got, mut n) = to_seal(&w, &mut e);
+    let mut sealed = ready(got.unwrap());
+    let keep = Memory::default();
     let wrong = SecretString::new("demo-approval-pv".to_owned());
     assert_eq!(
         sealed.finish(&mut n, &wrong, &keep).err(),
         Some(AccountFail::RestoreFailed)
     );
+    assert!(keep.0.lock().unwrap().is_empty());
+    w.skip(600);
     sealed.finish(&mut n, &password(), &keep).unwrap();
     assert_eq!(n.account_id(), Some(account));
+    w.later();
+    let listed = e.c.devices().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|d| d.device_id == sealed.device_id()));
+}
+
+/// E17-S3, the lead's ruling (10) (b): the right password after the
+/// request's 15 minutes: the confirm gets 401, N keeps and pins nothing,
+/// and the sweep leaves (1, 0); N starts again with a new code.
+#[test]
+fn syn06_11_b_the_right_password_after_15_minutes_is_refused() {
+    let w = World::plain();
+    let mut e = w.e();
+    let (got, mut n) = to_seal(&w, &mut e);
+    let mut sealed = ready(got.unwrap());
+    let keep = Memory::default();
+    let wrong = SecretString::new("demo-approval-pv".to_owned());
+    assert_eq!(
+        sealed.finish(&mut n, &wrong, &keep).err(),
+        Some(AccountFail::RestoreFailed)
+    );
+    w.skip(901);
+    let before = probe::counts();
+    assert_eq!(
+        sealed.finish(&mut n, &password(), &keep).err(),
+        Some(AccountFail::CodeFailed)
+    );
+    let confirm = sealed_path(&w);
+    let (_, reply) = w
+        .seen()
+        .into_iter()
+        .rev()
+        .find(|(q, _)| q.method == "GET" && q.path == confirm && !is_n(q))
+        .unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 401"), "the confirm got 401");
+    assert!(keep.0.lock().unwrap().is_empty());
+    assert_eq!(n.account_id(), None);
+    assert_eq!(probe::counts()[3], before[3], "nothing pinned");
+    one_and_none(&w, &mut e, Some(&mut n));
+}
+
+/// E17-S3, the lead's ruling (10) (b): while N's device is pending it is
+/// not one of the account's: E's list shows E alone, E revoking itself
+/// gets 409 (the account's last device) and E revoking N's pending device
+/// gets 404. N then confirms and is listed.
+#[test]
+fn syn06_11_b_a_pending_device_is_not_counted_listed_or_revoked() {
+    let w = World::plain();
+    let mut e = w.e();
+    let (got, mut n) = to_seal(&w, &mut e);
+    let mut sealed = ready(got.unwrap());
+    w.later();
+    assert_eq!(e.c.devices().unwrap().len(), 1);
+    assert_eq!(e.c.revoke(&e.made.device_id), Ok(Revoked::Last));
+    assert_eq!(e.c.revoke(&sealed.device_id()), Ok(Revoked::NotFound));
+    assert!(!e.c.must_drop());
+    let keep = Memory::default();
+    sealed.finish(&mut n, &password(), &keep).unwrap();
+    w.later();
+    assert_eq!(e.c.devices().unwrap().len(), 2);
+}
+
+/// E17-S3 round 2, the lead's ruling R3 (C1-01 = C2-03): only N's own
+/// pending session hands a sealed request over. E reads the request it
+/// sealed with its session (200): N's device stays pending, so E's list
+/// still shows E alone; N's confirm then hands it over and N is listed.
+#[test]
+fn syn06_11_b_r3_e_s_read_of_the_sealed_request_hands_nothing_over() {
+    let w = World::plain();
+    let mut e = w.e();
+    let (got, mut n) = to_seal(&w, &mut e);
+    let mut sealed = ready(got.unwrap());
+    let at = sealed_path(&w);
+    w.later();
+    let r = e.c.call(Method::Get, &at, &[], MAX_JSON as u64).unwrap();
+    assert_eq!(r.status, 200, "E reads the request it sealed");
+    assert_eq!(e.c.devices().unwrap().len(), 1, "N's device is pending");
+    let keep = Memory::default();
+    sealed.finish(&mut n, &password(), &keep).unwrap();
+    w.later();
+    assert_eq!(e.c.devices().unwrap().len(), 2);
+}
+
+/// E17-S3, the lead's ruling (10) (c): E's session routes answer 404 for a
+/// request that ended or expired. N claims and commits within the 15
+/// minutes (E looks at 10 minutes, so its session is fresh); as E's
+/// message (2) (`POST …/keys`) passes the proxy, the
+/// server's clock moves to 15 minutes 1 s after step 1, so E's look at the
+/// request saw it open and its message (2) meets it expired: 404. E ends
+/// with `CodeFailed` and signs in no second time (its session is fresh).
+#[test]
+fn syn06_11_c_e_s_message_2_after_15_minutes_gets_404() {
+    let expire: Arc<Mutex<Option<u64>>> = Arc::default();
+    let at = expire.clone();
+    let w = World::new(move |app| {
+        let seams = app.seams.clone();
+        Scripted::proxy_with(app, move |q| {
+            if q.method == "POST"
+                && q.path.ends_with("/keys")
+                && let Some(t) = at.lock().unwrap().take()
+            {
+                seams.set_clock(t);
+            }
+            None
+        })
+    });
+    let mut e = w.e();
+    let clock = TestClock::at(0);
+    let approver = e.c.approval_start(&*clock).unwrap();
+    let started = w.server_now();
+    w.skip(600);
+    let approver = waiting(approver.poll(&mut e.c, &*clock).unwrap());
+    let mut n = w.client();
+    let claimant = n
+        .approval_claim(&approver.code(), DeviceKey::test_seam().unwrap(), &*clock)
+        .unwrap();
+    let signins = || {
+        w.seen()
+            .iter()
+            .filter(|(q, _)| q.path == "/v1/signin" && !is_n(q))
+            .count()
+    };
+    let before = signins();
+    *expire.lock().unwrap() = Some(started + 901);
+    assert_eq!(
+        approver.poll(&mut e.c, &*clock).err(),
+        Some(AccountFail::CodeFailed)
+    );
+    let (_, reply) = w
+        .seen()
+        .into_iter()
+        .rev()
+        .find(|(q, _)| q.method == "POST" && q.path.ends_with("/keys"))
+        .unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 404"), "message (2) got 404");
+    assert_eq!(signins(), before, "E signed in no second time");
+    assert!(claimant.poll(&mut n, &*clock).is_err());
 }
 
 /// SYN-06.12 at the approval's side, ruling (1): N joins by approval, and
@@ -1271,7 +1463,7 @@ fn syn02_t14_syn06_11_no_secret_in_any_stored_byte_after_three_approvals() {
         .map(|(q, _)| ApprovalSeal::read(&q.body).unwrap())
         .unwrap();
     shared.push(pq::kem_shared_secret(seeds.last().unwrap(), &seal.seal.enc).unwrap());
-    let sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
+    let mut sealed = ready(n_side.codes_match().poll(&mut n, &*clock).unwrap());
     let n_keep = Memory::default();
     sealed.finish(&mut n, &password(), &n_keep).unwrap();
     let open = OpenVault::new(b"");
@@ -1478,3 +1670,72 @@ fn syn06_11_debug_names_no_secret() {
     let (r, _) = Responder::answer(b"ctx".to_vec(), vec![0x33; KEYS_R], &[1; 32]).unwrap();
     assert_eq!(format!("{r:?}"), "[hidden]");
 }
+
+/// A device store that refuses every write (`AccountFail::Store`).
+struct RefusingKeep;
+
+impl Keep for RefusingKeep {
+    fn put(&self, _: &str, _: &SecretBytes) -> Result<(), AccountFail> {
+        Err(AccountFail::Store)
+    }
+
+    fn get(&self, _: &str) -> Option<SecretBytes> {
+        None
+    }
+
+    fn remove(&self, _: &str) -> Result<(), AccountFail> {
+        Ok(())
+    }
+}
+
+/// E17-S3 round 3, the lead's ruling R6 (C1-09, the Y-CONF half): the
+/// confirm's `404` reaches its arm. N's first confirm hands the request over
+/// (its device stops being pending) but N's device store refuses the
+/// account's keys (`Store`); N tries again: the request is gone, so the
+/// confirm `GET` with N's session (valid: the device is the account's now)
+/// gets 404. N adopts no keys and the call ends `CodeFailed`. Checker 1's
+/// mutant Y-CONF (N keeps the keys whatever the confirm answers) makes it
+/// red. 403 does not reach the arm: only a pending session gets it, and a
+/// pending device's own request is always sealed (SYN-06.11's seal makes
+/// both at once); 401 is `SignedOut`, mapped to `CodeFailed` before it.
+#[test]
+fn syn06_11_b_r6_c1_09_a_confirm_answered_404_adopts_no_keys() {
+    let w = World::plain();
+    let mut e = w.e();
+    let (got, mut n) = to_seal(&w, &mut e);
+    let mut sealed = ready(got.unwrap());
+    assert_eq!(
+        sealed.finish(&mut n, &password(), &RefusingKeep).err(),
+        Some(AccountFail::Store)
+    );
+    assert_eq!(n.account_id(), None);
+    let keep = Memory::default();
+    let before = probe::counts();
+    assert_eq!(
+        sealed.finish(&mut n, &password(), &keep).err(),
+        Some(AccountFail::CodeFailed)
+    );
+    let confirm = sealed_path(&w);
+    // The last two session reads of the request are N's two confirms (E's
+    // reads of it come before the seal).
+    let replies: Vec<Vec<u8>> = w
+        .seen()
+        .into_iter()
+        .filter(|(q, _)| q.method == "GET" && q.path == confirm && !is_n(q))
+        .map(|(_, reply)| reply)
+        .collect();
+    let [.., first, second] = replies.as_slice() else {
+        panic!("two confirms: {}", replies.len());
+    };
+    assert!(
+        first.starts_with(b"HTTP/1.1 200"),
+        "the first hands it over"
+    );
+    assert!(second.starts_with(b"HTTP/1.1 404"), "the second finds none");
+    assert!(keep.0.lock().unwrap().is_empty(), "no keys kept");
+    assert_eq!(n.account_id(), None, "no keys adopted");
+    assert_eq!(probe::counts()[3], before[3], "nothing pinned");
+}
+
+/// E17-S3, the lead's ruling (10) (a): Checker 1's tests of E17-S2.
+mod c1;

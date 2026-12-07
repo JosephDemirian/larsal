@@ -2,7 +2,8 @@
 //! SYN-01.6). E16-S3 serves the health route, E16-S4 the vault routes,
 //! E16-S5 the account, sign-in, sign-out and revoke routes (SYN-04), E17-S1
 //! the account keys, key-file part and recovery routes (SYN-06.6, SYN-06.9,
-//! SYN-06.12), E17-S2 the approval routes (SYN-06.11, SYN-05); each later
+//! SYN-06.12), E17-S2 the approval routes (SYN-06.11, SYN-05), E17-S3 the
+//! device list and sign out everywhere (SYN-04.8, SYN-04.9); each later
 //! story adds its routes to [`find`].
 //!
 //! The ETag rules of SYN-01.6 (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2): an
@@ -39,6 +40,10 @@ pub const KEYPART: &str = "/keypart";
 pub const APPROVALS: &str = "/v1/approvals";
 /// The claim of an approval code (SYN-06.11 step 2).
 pub const APPROVAL_CLAIM: &str = "/v1/approvals/claim";
+/// The account's devices (SYN-04.8); a device's revoke is under it.
+pub const DEVICES: &str = "/v1/devices";
+/// Sign out everywhere (SYN-04.9).
+pub const SIGNOUT_EVERYWHERE: &str = "/v1/devices/signout-everywhere";
 
 /// A route the server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +66,11 @@ pub enum Route {
     SignOut,
     /// `DELETE /v1/devices/{device_id}`: revokes a device of this account.
     DeviceDelete(DeviceId),
+    /// `GET /v1/devices`: the account's devices (SYN-04.8).
+    Devices,
+    /// `POST /v1/devices/signout-everywhere`: every session of the account
+    /// and every other device go (SYN-04.9).
+    SignOutEverywhere,
     /// `PUT /v1/account/keys`: the account's keys, once.
     KeysPut,
     /// `GET /v1/account/keys`: the account's keys.
@@ -111,6 +121,8 @@ impl Route {
             Route::SignIn => "signin",
             Route::SignOut => "signout",
             Route::DeviceDelete(_) => "device_delete",
+            Route::Devices => "devices",
+            Route::SignOutEverywhere => "signout_everywhere",
             Route::KeysPut => "keys_put",
             Route::KeysGet => "keys_get",
             Route::KeyPartPut(_) => "keypart_put",
@@ -194,6 +206,9 @@ pub fn find(method: &str, path: &str) -> Match {
         RECOVERY_SIGNIN => post(method, Route::RecoverySignIn),
         APPROVALS => post(method, Route::Approvals),
         APPROVAL_CLAIM => post(method, Route::ApprovalClaim),
+        DEVICES if method == "GET" => Match::Route(Route::Devices),
+        DEVICES => Match::MethodNotAllowed("GET"),
+        SIGNOUT_EVERYWHERE => post(method, Route::SignOutEverywhere),
         ACCOUNT_KEYS => match method {
             "GET" => Match::Route(Route::KeysGet),
             "PUT" => Match::Route(Route::KeysPut),
@@ -513,8 +528,22 @@ mod tests {
         for method in ["GET", "POST", "delete"] {
             assert_eq!(find(method, &path), Match::MethodNotAllowed("DELETE"));
         }
+        assert_eq!(find("GET", "/v1/devices"), Match::Route(Route::Devices));
+        for method in ["POST", "PUT", "DELETE", "get"] {
+            assert_eq!(find(method, "/v1/devices"), Match::MethodNotAllowed("GET"));
+        }
+        let everywhere = "/v1/devices/signout-everywhere";
+        assert_eq!(
+            find("POST", everywhere),
+            Match::Route(Route::SignOutEverywhere)
+        );
+        for method in ["GET", "PUT", "DELETE", "post"] {
+            assert_eq!(find(method, everywhere), Match::MethodNotAllowed("POST"));
+        }
         for bad in [
             "/v1/devices/",
+            "/v1/devices/signout-everywhere/",
+            "/v1/devices/Signout-everywhere",
             "/v1/devices/0123456789ABCDEF0123456789ABCDEF",
             "/v1/devices/0123456789abcdef0123456789abcdef/",
             "/v1/signin/",
@@ -537,6 +566,8 @@ mod tests {
             (Route::SignIn, false, true, "signin"),
             (Route::SignOut, true, false, "signout"),
             (Route::DeviceDelete(id), true, false, "device_delete"),
+            (Route::Devices, true, false, "devices"),
+            (Route::SignOutEverywhere, true, false, "signout_everywhere"),
             (Route::Vaults, true, false, "vaults"),
             (Route::VaultGet(id), true, false, "vault_get"),
             (Route::VaultPut(id), true, false, "vault_put"),

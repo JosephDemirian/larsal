@@ -267,6 +267,14 @@ test = false
 doc = false
 bench = false
 
+# larsal-proto account and approval readers, Authorization: Approval, base32 and the device list (SYN-04, SYN-06.11, SYN-04.8; E17-S3).
+[[bin]]
+name = "proto_approval"
+path = "fuzz_targets/proto_approval.rs"
+test = false
+doc = false
+bench = false
+
 # The browser bridge: the frame reader, the JSON reader with its limits and the request decoder (INT-01.48, T65; E7-S1).
 [[bin]]
 name = "browser_message"

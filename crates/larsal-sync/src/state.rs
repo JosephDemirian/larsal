@@ -12,6 +12,9 @@
 //! (SYN-03.1 step 2), which survives a failed upload and the end of a link
 //! because the file still needs the part to open. Per vault, by its root group
 //! id: the keys this Mac retired (MOD-11.31, LD-267 (2)), as salted digests.
+//! E17-S3: while a drop of a server's account data (SYN-04.9) has not
+//! finished, the device store labels it still removes and the device key's
+//! label and public key; nothing of it once it has.
 //!
 //! Guarantees: the file holds ids, versions, times, public KDF settings,
 //! hashes, salted digests, a public key and key labels: never a password, a
@@ -135,6 +138,22 @@ pub struct State {
     pub parts: Vec<Part>,
     /// The keys this Mac retired, by vault root (MOD-11.31, LD-267 (2)).
     pub retired: BTreeMap<Uuid, Vec<Record>>,
+    /// E17-S3 (SYN-04.9): the drops of a server's account data that have
+    /// not finished; written before the device store items go, cleared
+    /// after (`drop.rs`).
+    pub dropping: Vec<Dropping>,
+}
+
+/// E17-S3 (SYN-04.9, the lead's ruling (4)): what one drop still has to
+/// remove from the device store, by exact label: never a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropping {
+    /// The server's address.
+    pub server: String,
+    /// The device store items: the account's secrets and its stop.
+    pub labels: Vec<String>,
+    /// The device key: its label and the public key the state held.
+    pub key: Option<(String, [u8; 65])>,
 }
 
 /// Why a state file was not taken.
@@ -225,6 +244,10 @@ impl State {
             retired.insert(hex(&root.0), Value::Array(records));
         }
         m.insert("retired".into(), Value::Object(retired));
+        if !self.dropping.is_empty() {
+            let dropping = self.dropping.iter().map(dropping_json).collect();
+            m.insert("dropping".into(), Value::Array(dropping));
+        }
         Value::Object(m)
     }
 
@@ -233,7 +256,7 @@ impl State {
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let v = json::from_slice_unique(bytes).ok()?;
-        let m = only(&v, &["servers", "links", "parts", "retired"])?;
+        let m = only(&v, &["servers", "links", "parts", "retired", "dropping"])?;
         let servers = m
             .get("servers")?
             .as_array()?
@@ -262,11 +285,20 @@ impl State {
                 retired.insert(Uuid(unhex(&root.clone().into())?), records);
             }
         }
+        let dropping = match m.get("dropping") {
+            None => Vec::new(),
+            Some(d) => d
+                .as_array()?
+                .iter()
+                .map(dropping_of)
+                .collect::<Option<_>>()?,
+        };
         Some(Self {
             servers,
             links,
             parts,
             retired,
+            dropping,
         })
     }
 }
@@ -433,6 +465,41 @@ fn part_json(p: &Part) -> Value {
     Value::Object(m)
 }
 
+fn dropping_json(d: &Dropping) -> Value {
+    let mut m = Map::new();
+    m.insert("server".into(), d.server.clone().into());
+    let labels = d.labels.iter().map(|l| l.clone().into()).collect();
+    m.insert("labels".into(), Value::Array(labels));
+    if let Some((label, public)) = &d.key {
+        m.insert("key_label".into(), label.clone().into());
+        m.insert("public_key".into(), hex(public).into());
+    }
+    Value::Object(m)
+}
+
+fn dropping_of(v: &Value) -> Option<Dropping> {
+    let m = only(v, &["server", "labels", "key_label", "public_key"])?;
+    let labels = m
+        .get("labels")?
+        .as_array()?
+        .iter()
+        .map(|l| l.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let key = match (m.get("key_label"), m.get("public_key")) {
+        (None, None) => None,
+        (Some(label), Some(public)) => {
+            unhex::<16>(label)?;
+            Some((label.as_str()?.to_owned(), unhex(public)?))
+        }
+        _ => return None,
+    };
+    Some(Dropping {
+        server: m.get("server")?.as_str()?.to_owned(),
+        labels,
+        key,
+    })
+}
+
 fn part_of(v: &Value) -> Option<Part> {
     let m = only(v, &["file", "root", "label"])?;
     Some(Part {
@@ -507,6 +574,7 @@ mod tests {
                     v4: true,
                 }],
             )]),
+            dropping: Vec::new(),
         }
     }
 

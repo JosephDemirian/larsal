@@ -16,7 +16,11 @@
 //! the recovery sign-in (`keys.rs`; SYN-06.6, SYN-06.9, SYN-06.12) and the
 //! upload signature of every vault version (`vaults.rs`, SYN-01.7). E17-S2
 //! adds a new Mac by approval (`approvals.rs`; SYN-06.11, SYN-05), which
-//! replaces SYN-04.11's test helper. The sharing routes come with E18.
+//! replaces SYN-04.11's test helper. E17-S3 adds the device list and sign
+//! out everywhere (`accounts.rs`; SYN-04.8, SYN-04.9), the pending device
+//! an approval's seal registers until N confirms, and the sweep of the
+//! requests past their 15 minutes at the start. The sharing routes come
+//! with E18.
 //!
 //! Guarantees: the server listens on 127.0.0.1 only (architecture "Rules for
 //! this part" 5); every request is untrusted, and no reply holds text from
@@ -116,12 +120,16 @@ impl Server {
             .local_addr()
             .map_err(|e| Error::new(format!("cannot read the bound address: {e}")))?;
         let origin = larsal_proto::signin::origin(&bound.ip().to_string(), bound.port());
+        let auth = Arc::new(auth::Auth::new(origin)?);
+        // E17-S3 (ruling (10) (f)): every approval request past its 15
+        // minutes ends at the start, with the pending device it registered.
+        blobs.store(|db| store::sweep(db, auth.now()))?;
         Ok(Self {
             listener,
             certificate,
             config: Arc::new(config),
             blobs,
-            auth: Arc::new(auth::Auth::new(origin)?),
+            auth,
         })
     }
 
@@ -172,6 +180,7 @@ impl Server {
 /// only by approval (SYN-06.11) or by Recovery Kit (SYN-06.12), as on a
 /// release server (E17-S2's ruling (7)).
 #[cfg(any(test, feature = "test-seams"))]
+#[derive(Clone)]
 pub struct TestSeams {
     blobs: Arc<blobs::Blobs>,
     auth: Arc<auth::Auth>,

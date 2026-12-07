@@ -30,6 +30,14 @@
 //!   for an upload is [`Session::sync_read`]'s. It also needs the part and no
 //!   field 12 (F-321, F-322).
 //! - Every text here is Larsal's own (SYN-01.9).
+//! - E17-S3 (SYN-04.9): when a client must drop after a run, the server's
+//!   vault list, a put or a download (a 401 and at once a refused fresh
+//!   sign-in, or two refused sign-ins in a row, or its own device revoked),
+//!   the cached client, the account entry and every link of that server go
+//!   in one step, then the device store's items by exact label
+//!   (`larsal_sync::drop`); the run shows `SignedOut`. The vault files,
+//!   key-file parts and pointers stay. Every start and every request to a
+//!   server finishes a drop that a quit cut short first.
 
 use crate::session::{LarsalError, Session};
 use crate::wizard::{self, Answer, Outcome};
@@ -296,6 +304,11 @@ struct Open {
     /// SYN-03.9 (C1-A7b): after Merge anyway, the vault's measures from before
     /// it, so the copy's times reach no link record at the upload that follows.
     answered: Option<Measures>,
+    /// E17-S3 (SYN-04.9): the server whose account data this Mac dropped at a
+    /// run of this vault; with no link, the vault still shows that run's
+    /// Signed out (`MSG-SYNC-SIGNED-OUT`) for that server, until it gets a
+    /// new link or its syncing stops (round 3, R2).
+    dropped: Option<String>,
 }
 
 /// A local transfer owns its file/root or server vault until commit or cancellation.
@@ -462,13 +475,14 @@ impl Syncs {
         let prior = i.vaults.remove(&id);
         // SYN-03 T63: a report belongs to its root, not to the slot; so does
         // its run's number (C1-03).
-        let (mut schedule, report, (run, alert)) = prior
+        let (mut schedule, report, (run, alert), dropped) = prior
             .map(|o| {
                 let same = o.root == root;
                 (
                     o.schedule,
                     o.report.filter(|_| same),
                     if same { (o.run, o.alert) } else { (0, false) },
+                    o.dropped.filter(|_| same),
                 )
             })
             .unwrap_or_default();
@@ -488,6 +502,7 @@ impl Syncs {
                 alert,
                 opened,
                 answered: None,
+                dropped,
             },
         );
     }
@@ -511,10 +526,13 @@ impl Syncs {
         o.left = o.schedule.running();
         let old = old.to_string_lossy();
         if let Some(part) = i.state.parts.iter().find(|p| p.file == old).cloned() {
+            let before = i.state.clone();
             let file = path.to_string_lossy().into_owned();
             i.state.parts.retain(|p| p.file != file);
             i.state.parts.push(Part { file, ..part });
-            i.save();
+            // F-325 (R5): Save As has no sync error to give; a pointer that
+            // did not reach the disk is not kept in memory either.
+            let _ = i.saved_or(before);
         }
     }
 
@@ -558,11 +576,38 @@ impl Inner {
         self.file = Some(file);
     }
 
-    fn save(&self) {
-        if let (false, Some(Some(path))) = (self.unread, &self.file) {
-            // ponytail: a failed write keeps the state in memory for this
-            // run; the next change writes it again.
-            let _ = self.state.save(path);
+    /// F-325 (E17-S3 round 2, the lead's ruling R5): writes the state;
+    /// `Err` when it did not reach the disk ([`Inner::write`]: the write
+    /// failed, or the file did not read and is never written over), with
+    /// the words `keep_part` already gives. The caller passes it on as its
+    /// call's error, or puts the state in memory back as it was
+    /// ([`Inner::saved_or`]), so memory holds only what the disk holds.
+    fn save(&self) -> Result<(), LarsalError> {
+        if self.write() {
+            Ok(())
+        } else {
+            Err(refused(UNWRITTEN))
+        }
+    }
+
+    /// F-325 (R5): [`Inner::save`] for a change made since `before` (a copy
+    /// of the state taken first, under the same lock): a write that fails
+    /// puts `before` back, so the change is not kept in memory either.
+    fn saved_or(&mut self, before: State) -> Result<(), LarsalError> {
+        let saved = self.save();
+        if saved.is_err() {
+            self.state = before;
+        }
+        saved
+    }
+
+    /// E17-S3: [`Inner::save`], told whether the state is on disk (a state
+    /// in memory only is; a file that did not read is never written over).
+    fn write(&self) -> bool {
+        match (&self.file, self.unread) {
+            (Some(Some(path)), false) => self.state.save(path).is_ok(),
+            (Some(None), _) => true,
+            _ => false,
         }
     }
 
@@ -580,9 +625,7 @@ impl Inner {
         };
         if !saved {
             self.state.parts = before;
-            return Err(refused(
-                "Larsal could not write its sync state. Nothing was changed or uploaded.",
-            ));
+            return Err(refused(UNWRITTEN));
         }
         Ok(before
             .into_iter()
@@ -618,10 +661,45 @@ impl Inner {
             // recorded their bytes in the state; the run's copy did not.
             link.saved_sha = current.saved_sha;
             if *current != link {
+                let before = self.state.clone();
                 self.state.links[at] = link;
-                self.save();
+                // F-325 (R5): a run's report has no state error; a link
+                // that did not reach the disk is not kept in memory either
+                // (the next run does its work again).
+                let _ = self.saved_or(before);
             }
         }
+    }
+
+    /// E17-S3 round 2 (R10, C2-05): the open vault `id`, whose server's
+    /// account data this Mac dropped at `address`, reports Signed out
+    /// (`MSG-SYNC-SIGNED-OUT`) as a run of its own: it keeps showing it with
+    /// no link, and its box shows once per failure, or when `asked` (Sync
+    /// now). Round 4 (R4-1, C2R3-01): a drop never removes a message already
+    /// in the vault's report; its own (a guard warning, a one-time alert)
+    /// stay ahead of `MSG-SYNC-SIGNED-OUT`, so a box a run of this tick
+    /// raised still shows them.
+    fn signed_out(&mut self, id: u64, address: &str, asked: bool) {
+        let run = self.runs_done.saturating_add(1);
+        let Some(o) = self.vaults.get_mut(&id) else {
+            return;
+        };
+        let mut messages = o
+            .report
+            .as_ref()
+            .map(|r| r.messages.clone())
+            .unwrap_or_default();
+        messages.retain(|m| *m != Message::SignedOut);
+        messages.push(Message::SignedOut);
+        let report = Report {
+            status: Some(Status::SignedOut),
+            messages,
+        };
+        o.dropped = Some(address.to_owned());
+        o.alert = alerts(o.report.as_ref(), &report, asked);
+        o.run = run;
+        o.report = Some(report);
+        self.runs_done = run;
     }
 
     fn link_of(&self, open: &Open) -> Option<usize> {
@@ -664,9 +742,13 @@ impl Inner {
                         })
                 })
         });
+        // F-325 (R5): a run's adoption has no state error to give; what did
+        // not reach the disk is not kept in memory (the link stays to adopt
+        // or drop at the next run, and this run finds none).
+        let before = self.state.clone();
         let Some((_, seen)) = taken else {
             self.state.links.remove(n);
-            self.save();
+            let _ = self.saved_or(before);
             return None;
         };
         let link = &mut self.state.links[n];
@@ -678,10 +760,18 @@ impl Inner {
             }
         }
         self.state.keep_retired(root, records);
-        self.save();
+        self.saved_or(before).ok()?;
+        // Round 3 (R2, C1R2-01): a new link ends an earlier drop's mark.
+        if let Some(o) = self.vaults.get_mut(&id) {
+            o.dropped = None;
+        }
         Some(n)
     }
 }
+
+/// The words of a sync state that did not reach the disk (SYN-03.1 step 2's
+/// `keep_part`; F-325's callers since E17-S3 round 2).
+const UNWRITTEN: &str = "Larsal could not write its sync state. Nothing was changed or uploaded.";
 
 fn refused(text: impl Into<String>) -> LarsalError {
     LarsalError::Refused(text.into())
@@ -762,6 +852,66 @@ fn open_key(label: &str, public: &[u8; 65]) -> Result<DeviceKey, KeyError> {
 #[cfg(test)]
 fn open_key(_label: &str, _public: &[u8; 65]) -> Result<DeviceKey, KeyError> {
     Err(KeyError::Missing)
+}
+
+/// E17-S3 (SYN-04.9, the lead's ruling (6)): deletes this Mac's device key
+/// named exactly `label` whose public key is `public`, the one the state
+/// held; none there is done. A test launch (C1-14): the key a closed session
+/// kept, never a keychain.
+#[cfg(not(test))]
+fn remove_key(label: &str, public: &[u8; 65]) -> bool {
+    #[cfg(feature = "test-seams")]
+    if seam::on() {
+        let _ = seam::take_key(label, public);
+        return true;
+    }
+    DeviceKey::remove(
+        larsal_platform::device_key::Store::LoginKeychain,
+        label,
+        public,
+    )
+    .is_ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the device keys a drop asked to delete, by label and public key.
+    pub(crate) static REMOVED_KEYS: std::cell::RefCell<Vec<(String, [u8; 65])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn remove_key(label: &str, public: &[u8; 65]) -> bool {
+    REMOVED_KEYS.with(|r| r.borrow_mut().push((label.to_owned(), *public)));
+    true
+}
+
+/// E17-S3: the device store as a drop removes from it, the store of the
+/// key-file parts (the account's items are kept there too, SYN-06.8).
+struct DropStore<'a>(&'a Session);
+
+impl larsal_sync::account::Keep for DropStore<'_> {
+    fn put(
+        &self,
+        label: &str,
+        secret: &SecretBytes,
+    ) -> Result<(), larsal_sync::account::AccountFail> {
+        self.0
+            .part_put(label, secret)
+            .map_err(|_| larsal_sync::account::AccountFail::Store)
+    }
+
+    fn get(&self, label: &str) -> Option<SecretBytes> {
+        self.0.part_get(label)
+    }
+
+    fn remove(&self, label: &str) -> Result<(), larsal_sync::account::AccountFail> {
+        if self.0.store_remove(label) {
+            Ok(())
+        } else {
+            Err(larsal_sync::account::AccountFail::Store)
+        }
+    }
 }
 
 /// The key of a key-file part: FMT-18's 32 bytes, used as they are.
@@ -883,13 +1033,16 @@ impl Session {
             return;
         }
         self.sync_with(|i| {
+            let before = i.state.clone();
             i.state.links.retain(|l| {
                 l.root != UNKNOWN_ROOT
                     || !stale
                         .iter()
                         .any(|(f, s)| *f == l.file && larsal_crypto::secret::ct_eq(s, &l.local_sha))
             });
-            i.save();
+            // F-325 (R5): no caller to tell; links that still name the file
+            // on disk stay in memory too, and the next look drops them.
+            let _ = i.saved_or(before);
         });
     }
 
@@ -975,6 +1128,36 @@ impl Session {
         self.sync_with(|i| i.device_store.remove(label));
     }
 
+    /// E17-S3: removes the item under exactly `label` from the device store;
+    /// false when the store refused (none there is done). Round 2 (R1,
+    /// C2-01): the delete's own status decides, never the find's.
+    fn store_remove(&self, label: &str) -> bool {
+        self.store_delete(label).is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn store_delete(&self, label: &str) -> Result<(), KeyError> {
+        #[cfg(feature = "test-seams")]
+        if seam::on() {
+            seam::remove(label);
+            return Ok(());
+        }
+        larsal_platform::device_key::part_remove(label)
+    }
+
+    /// Tests: `store_refuses` is a keychain that finds the item and refuses
+    /// its delete (`errSecAuthFailed`): the item stays.
+    #[cfg(test)]
+    fn store_delete(&self, label: &str) -> Result<(), KeyError> {
+        self.sync_with(|i| {
+            if i.store_refuses {
+                return Err(KeyError::Os(-25293));
+            }
+            i.device_store.remove(label);
+            Ok(())
+        })
+    }
+
     /// SYN-03.2: the key-file part of the file at `path`, when the state has a
     /// pointer for that file and the device store the part.
     pub(crate) fn sync_part(&self, path: &Path) -> Option<(KeyFileKey, String)> {
@@ -1033,8 +1216,11 @@ impl Session {
     }
 
     /// C1-15: the SHA-256 of the bytes the unlocked vault open at `file` last
-    /// opened or wrote (its saver's); `None` while no vault is unlocked there.
-    fn sync_unlock_proven(&self, file: &str) -> Option<[u8; 32]> {
+    /// opened or wrote (its saver's), with that vault's root group id as it
+    /// is now; `None` while no vault is unlocked there. E17-S3, the lead's
+    /// ruling (11)(e) (C2R4-F3, F-998): the caller counts the hash only for
+    /// the link's own root.
+    fn sync_unlock_proven(&self, file: &str) -> Option<([u8; 32], Uuid)> {
         let ids: Vec<u64> = self.sync_with(|i| {
             i.vaults
                 .iter()
@@ -1043,9 +1229,11 @@ impl Session {
                 .collect()
         });
         ids.into_iter().find_map(|id| {
-            let saver = self.with_edit_view(id, |_, s| s.saver.clone()).ok()??;
+            let (root, saver) = self
+                .with_edit_view(id, |v, s| s.saver.clone().map(|s| (v.root.uuid, s)))
+                .ok()??;
             let proven = saver.lock().unwrap_or_else(PoisonError::into_inner).proven;
-            Some(proven)
+            Some((proven, root))
         })
     }
 
@@ -1152,8 +1340,12 @@ impl Session {
         self.sync_with(|i| {
             let ours = i.state.links.iter().any(|l| l.root == root)
                 || i.state.parts.iter().any(|p| p.root == root);
+            let before = i.state.clone();
             if ours && i.state.keep_retired(root, std::slice::from_ref(record)) {
-                i.save();
+                // F-325 (R5): the key change has its own record in the
+                // vault-state (LD-267 (2)) and no sync error to give; a
+                // record that did not reach this file is not kept in memory.
+                let _ = i.saved_or(before);
             }
         });
     }
@@ -1287,24 +1479,144 @@ impl Session {
     /// a new place) matches no link and records nothing. The save lock is
     /// held; the sync lock is a leaf (LD-267 (2)), as `build`'s
     /// `sync_links_file` takes it.
+    ///
+    /// E17-S3, the lead's ruling (11)(d) (C1R4-F1, F-997): a downloaded
+    /// link before its first run has no root yet (`UNKNOWN_ROOT`); a write
+    /// of the vault whose unlock opened that link's downloaded bytes (the
+    /// one `adopt` gives the link to, by the same compare) is its write too.
     pub(crate) fn sync_wrote(&self, file: &Path, root: Uuid, sha: [u8; 32]) {
         let file = file.to_string_lossy();
         self.sync_with(|i| {
+            let downloaded = |l: &Link| {
+                l.root == UNKNOWN_ROOT
+                    && root != UNKNOWN_ROOT
+                    && i.vaults.values().any(|o| {
+                        o.path.to_string_lossy() == file
+                            && o.root == root
+                            && o.opened.is_some_and(|(s, _)| {
+                                larsal_crypto::secret::ct_eq(&s, &l.local_sha)
+                            })
+                    })
+            };
             let at = i
                 .state
                 .links
                 .iter()
-                .position(|l| l.file == file && l.root == root);
+                .position(|l| l.file == file && (l.root == root || downloaded(l)));
             if let Some(n) = at {
+                let before = i.state.clone();
                 i.state.links[n].saved_sha = Some(sha);
-                i.save();
+                // F-325 (R5): the save is done and has no sync error to
+                // give; a hash that did not reach the disk is not kept in
+                // memory (Choose File then asks for this file's proof).
+                let _ = i.saved_or(before);
             }
         });
     }
 
+    /// E17-S3 (SYN-04.9 with SYN-06.8 and SYN-03.3; the lead's rulings (4)
+    /// and (9)): this Mac drops its cached account data for `address`, whose
+    /// client said so (`must_drop`) and has forgotten its keys. In one step
+    /// under the sync lock the cached client goes from `servers` and
+    /// `larsal_sync::drop::begin` takes the account entry and every link of
+    /// that server out of the state (so no open vault finds its link and no
+    /// later save writes them back); [`Session::sync_finish_drops`] then
+    /// writes the state, removes the items and writes it again. The vault
+    /// files, key-file parts and part pointers stay. `run` is the vault
+    /// whose run dropped, if a run did.
+    fn sync_drop_account(&self, address: &str, run: Option<u64>) {
+        self.sync_with(|i| {
+            // Round 2 (R10, C2-05): every other open vault linked there shows
+            // Signed out from now on, whichever call dropped. A run of one
+            // going now reads and merges nothing more and its own report is
+            // not kept (T51's `left`); its Sync now still shows the box.
+            // Round 3 (R1, C2R2-01): the run that dropped is not marked: it
+            // keeps its own report, the merge's warnings beside Signed out,
+            // as round 1 did. Round 4 (R4-2, C2R3-02): unless an unlock
+            // has left that run (T61): it then stores no report, so it is
+            // marked here like the others.
+            let linked: Vec<(u64, bool, bool)> = i
+                .vaults
+                .iter()
+                .filter(|(id, o)| {
+                    (Some(**id) != run || o.left)
+                        && i.link_of(o)
+                            .is_some_and(|n| i.state.links[n].server == address)
+                })
+                .map(|(id, o)| (*id, o.schedule.running(), o.asked))
+                .collect();
+            for (id, running, asked) in linked {
+                i.signed_out(id, address, running && asked);
+                if let Some(o) = i.vaults.get_mut(&id) {
+                    o.left |= running;
+                }
+            }
+            i.servers.remove(address);
+            larsal_sync::drop::begin(&mut i.state, address);
+        });
+        self.sync_finish_drops();
+    }
+
+    /// E17-S3 (the lead's ruling (4)): after a call of the list, a put or a
+    /// download, a client the call left dropping (`must_drop`) forgets its
+    /// keys and this Mac drops its account data for `address`, as a run
+    /// does. The client lock is released before the sync lock is taken.
+    fn sync_drop_if_told(&self, address: &str, client: &Mutex<Client>) {
+        let mut c = client.lock().unwrap_or_else(PoisonError::into_inner);
+        if !c.must_drop() {
+            return;
+        }
+        c.forget();
+        drop(c);
+        self.sync_drop_account(address, None);
+    }
+
+    /// E17-S3: finishes every drop the state records (`larsal_sync::drop`):
+    /// at every start and before any request to a server. Each write of the
+    /// state is checked; a write or removal that fails keeps the record, and
+    /// the next call starts again. True when nothing is left to drop.
+    fn sync_finish_drops(&self) -> bool {
+        let mut state = self.sync_with(|i| State {
+            dropping: i.state.dropping.clone(),
+            ..State::default()
+        });
+        if state.dropping.is_empty() {
+            return true;
+        }
+        let taken = state.dropping.clone();
+        // Only the records change here (the sync lock is a leaf, so the
+        // store is called with it released). Round 2 (R9, C1-08, C2-04):
+        // each write removes from the session's live list, by identity
+        // (server, labels and key), only the records this finish took and
+        // has done; a record a drop began meanwhile stays. A write that
+        // fails puts them back, so memory holds what the disk holds.
+        larsal_sync::drop::finish(
+            &mut state,
+            &mut |s| {
+                #[cfg(test)]
+                tests::drop_saving(self);
+                self.sync_with(|i| {
+                    let before = i.state.dropping.clone();
+                    i.state
+                        .dropping
+                        .retain(|d| s.dropping.contains(d) || !taken.contains(d));
+                    let written = i.write();
+                    if !written {
+                        i.state.dropping = before;
+                    }
+                    written
+                })
+            },
+            &DropStore(self),
+            &remove_key,
+        )
+    }
+
     /// The client of `address`, signed up: made from the stored entry and
-    /// the device key when this session has none yet.
+    /// the device key when this session has none yet. A recorded drop is
+    /// finished first (E17-S3).
     fn sync_client(&self, address: &str) -> Result<Arc<Mutex<Client>>, LarsalError> {
+        self.sync_finish_drops();
         let entry = self.sync_with(|i| {
             if let Some(c) = i.servers.get(address) {
                 return Ok(Err(c.clone()));
@@ -1355,9 +1667,17 @@ impl Session {
         let Some(mut link) = link else {
             wipe();
             self.sync_with(|i| {
-                if let Some(o) = i.vaults.get_mut(&id) {
+                let again = i.vaults.get_mut(&id).and_then(|o| {
                     o.schedule.finished();
                     o.left = false;
+                    // Round 2 (R10): Sync now on a vault whose server's
+                    // account data was dropped answers Signed out again.
+                    let server = o.dropped.clone().filter(|_| o.asked)?;
+                    o.asked = false;
+                    Some(server)
+                });
+                if let Some(server) = again {
+                    i.signed_out(id, &server, true);
                 }
             });
             return;
@@ -1375,6 +1695,8 @@ impl Session {
                 i.need_bookmarks && !i.reached.contains(&link.file),
             )
         });
+        // E17-S3: the run's client must drop this Mac's account data there.
+        let mut dropped = false;
         let report = if unreached {
             // SYN-03.3, LD-355: no bookmark resolved for this file in this
             // launch, so no run reads or writes it by its path alone.
@@ -1396,7 +1718,12 @@ impl Session {
                         session: self,
                         vault: id,
                     };
-                    larsal_sync::sync::run(&mut c, &mut link, &local, &*clock)
+                    let report = larsal_sync::sync::run(&mut c, &mut link, &local, &*clock);
+                    if c.must_drop() {
+                        c.forget();
+                        dropped = true;
+                    }
+                    report
                 }
                 Err(_) => Report {
                     status: Some(Status::SignedOut),
@@ -1405,12 +1732,20 @@ impl Session {
             }
         };
         wipe();
+        if dropped {
+            // The link goes with the account data, so `write_back` finds none.
+            self.sync_drop_account(&link.server, Some(id));
+        }
         self.sync_with(|i| {
             if report.messages.contains(&Message::CertChanged) {
                 i.stopped.insert(link.server.clone());
             }
+            let server = link.server.clone();
             i.write_back(link);
             if let Some(o) = i.vaults.get_mut(&id) {
+                if dropped {
+                    o.dropped = Some(server);
+                }
                 o.schedule.finished();
                 let asked = std::mem::take(&mut o.asked);
                 if std::mem::take(&mut o.left) {
@@ -1522,6 +1857,7 @@ impl Session {
             return Err(refused(Message::NotServer.text("", &base)));
         }
         self.sync_with(|i| {
+            let before = i.state.clone();
             match i.state.server_mut(&base) {
                 Some(s) => s.pin = pin,
                 None => i.state.servers.push(larsal_sync::state::Server {
@@ -1530,11 +1866,12 @@ impl Session {
                     account: None,
                 }),
             }
+            // F-325 (R5): a state that did not reach the disk adds nothing.
+            i.saved_or(before)?;
             i.stopped.remove(&base);
             i.servers.remove(&base);
-            i.save();
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// E16-S9 round 2 (C1-11), SYN-01.2, SYN-04.2: Add a server's Cancel
@@ -1557,10 +1894,13 @@ impl Session {
             {
                 return Err(refused("This Mac has an account on this server."));
             }
+            let before = i.state.clone();
             i.state.servers.remove(n);
+            // F-325 (R5): the server stays when its removal did not reach
+            // the disk.
+            i.saved_or(before)?;
             i.servers.remove(&base);
             i.stopped.remove(&base);
-            i.save();
             Ok(())
         })
     }
@@ -1581,6 +1921,8 @@ impl Session {
         if entry.account.is_some() {
             return Err(refused("This Mac already has an account on this server."));
         }
+        // E17-S3: a recorded drop ends before a request to the server.
+        self.sync_finish_drops();
         let label = random_hex()?;
         let key = make_key(&label)
             .map_err(|_| refused("macOS could not make this Mac's sign-in key."))?;
@@ -1596,13 +1938,16 @@ impl Session {
             public_key,
         };
         self.sync_with(|i| {
+            let before = i.state.clone();
             if let Some(s) = i.state.server_mut(&base) {
                 s.account = Some(account);
             }
+            // F-325 (R5): an account entry that did not reach the disk is
+            // not kept, nor its client.
+            i.saved_or(before)?;
             i.servers.insert(base.clone(), Arc::new(Mutex::new(c)));
-            i.save();
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// SYN-03.1: gives the saved vault `vault` its key-file part (P7) and takes
@@ -1654,8 +1999,10 @@ impl Session {
         let (bytes, seen) = unproven(self.sync_read(vault))?;
         let mut c = client.lock().unwrap_or_else(PoisonError::into_inner);
         let version = larsal_sync::sync::first_upload(&mut c, &vault_id, &bytes)
-            .map_err(|r| report_error(&r, &base))?;
+            .map_err(|r| report_error(&r, &base));
         drop(c);
+        self.sync_drop_if_told(&base, &client);
+        let version = version?;
         let sha = larsal_sync::sync::hash(&bytes);
         let records = self.retired_records(root);
         let link = Link {
@@ -1686,12 +2033,14 @@ impl Session {
                 ));
             }
             transfer.release(i);
+            let before = i.state.clone();
             i.state.keep_retired(root, &records);
             // LD-355: the user's own choice in this launch; the app keeps its
             // bookmark next (`sync_keep_bookmark`).
             i.reached.insert(link.file.clone());
             i.state.links.push(link);
-            i.save();
+            // F-325 (R5): a link that did not reach the disk is not made.
+            i.saved_or(before)?;
             let now = i.clock.now_ms();
             // C1-03: the first upload is a run of its own number.
             i.runs_done = i.runs_done.saturating_add(1);
@@ -1703,6 +2052,8 @@ impl Session {
                 });
                 o.synced_at = Some(now);
                 o.run = run;
+                // Round 3 (R2, C1R2-01): a new link ends an earlier drop's mark.
+                o.dropped = None;
             });
             Ok(SyncState {
                 vault,
@@ -1731,7 +2082,9 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .list()
-            .map_err(|f| failure(f, &base))?;
+            .map_err(|f| failure(f, &base));
+        self.sync_drop_if_told(&base, &client);
+        let listed = listed?;
         self.sync_drop_stale();
         Ok(self.sync_with(|i| {
             let links: Vec<Link> = i
@@ -1822,7 +2175,9 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&id, 0)
-            .map_err(|f| failure(f, &base))?;
+            .map_err(|f| failure(f, &base));
+        self.sync_drop_if_told(&base, &client);
+        let r = r?;
         let (200, Some(version)) = (r.status, r.version) else {
             let m = if r.status == 404 {
                 Message::Gone
@@ -1892,6 +2247,7 @@ impl Session {
                 ));
             }
             transfer.release(i);
+            let before = i.state.clone();
             i.state.links.retain(|l| !transfer.claim.replaces(l));
             i.state.parts.retain(|p| p.file != file);
             i.state.parts.push(Part {
@@ -1904,8 +2260,9 @@ impl Session {
                 i.reached.insert(link.file.clone());
                 i.state.links.push(link);
             }
-            i.save();
-            Ok(())
+            // F-325 (R5), F-566: a commit whose state did not reach the
+            // disk links nothing and says so.
+            i.saved_or(before)
         });
         #[cfg(test)]
         if result.is_ok() {
@@ -1970,6 +2327,7 @@ impl Session {
                 .link_of(open)
                 .ok_or_else(|| refused("This vault is not on a server."))?;
             // The copy's own measures are not recorded: they may be planted.
+            let kept = i.state.clone();
             let link = &mut i.state.links[n];
             if version >= link.highest {
                 link.highest = version;
@@ -1977,7 +2335,8 @@ impl Session {
             }
             // The server does not hold this Mac's content: the next run uploads.
             link.local_sha = [0; 32];
-            i.save();
+            // F-325 (R5): the answer's record is not kept unless written.
+            i.saved_or(kept)?;
             if let Some(o) = i.vaults.get_mut(&vault) {
                 o.schedule.sync_now();
                 o.report = Some(Report {
@@ -2043,6 +2402,8 @@ impl Session {
     /// it once at launch, before the first unlock; the first
     /// [`Session::sync_tick`] does it too. Before it, a linked vault does not open.
     pub fn sync_start(&self) {
+        // E17-S3: a drop a quit or a kill cut short ends first.
+        self.sync_finish_drops();
         #[cfg(all(not(test), feature = "test-seams"))]
         if seam::on() {
             let _ = PART_READ.set(seam::read);
@@ -2102,8 +2463,12 @@ impl Session {
             ids.into_iter()
                 .filter_map(|id| {
                     let open = i.vaults.get(&id)?;
-                    let n = i.link_of(open)?;
-                    let address = i.state.links[n].server.clone();
+                    // E17-S3: a vault whose server's account data was dropped
+                    // still shows that run's Signed out.
+                    let address = match i.link_of(open) {
+                        Some(n) => i.state.links[n].server.clone(),
+                        None => open.dropped.clone()?,
+                    };
                     let view = self.sync_view(id, open, Some(&address))?;
                     // SYN-03.8: the sheet is asked for once.
                     i.vaults.get_mut(&id)?.ask_key = false;
@@ -2119,7 +2484,10 @@ impl Session {
     pub fn sync_state(&self, vault: u64) -> Option<SyncState> {
         self.sync_with(|i| {
             let open = i.vaults.get(&vault)?;
-            let address = i.link_of(open).map(|n| i.state.links[n].server.clone());
+            let address = i
+                .link_of(open)
+                .map(|n| i.state.links[n].server.clone())
+                .or_else(|| open.dropped.clone());
             self.sync_view(vault, open, address.as_deref())
         })
     }
@@ -2220,6 +2588,9 @@ impl Session {
                 // bytes the link last synced, or the bytes Larsal last saved
                 // to it; each compare in constant time, every one made.
                 let link = &i.state.links[n];
+                // (11)(e): the unlock's bytes count only while the vault
+                // open there is the link's own (its root, as it is now).
+                let proven = proven.and_then(|(p, root)| (root == link.root).then_some(p));
                 let ours = [proven, Some(link.local_sha), link.saved_sha]
                     .into_iter()
                     .flatten()
@@ -2233,6 +2604,7 @@ impl Session {
                     ));
                 }
             }
+            let before = i.state.clone();
             if let Some(link) = i.state.links.get_mut(n) {
                 link.file.clone_from(&now);
                 link.bookmark = bookmark;
@@ -2242,10 +2614,14 @@ impl Session {
                 for p in i.state.parts.iter_mut().filter(|p| p.file == file) {
                     p.file.clone_from(&now);
                 }
+            }
+            // F-325 (R5): a bookmark or place that did not reach the disk is
+            // not kept.
+            i.saved_or(before)?;
+            if now != file {
                 i.reached.remove(&file);
             }
             i.reached.insert(now);
-            i.save();
             Ok(())
         })
     }
@@ -2268,6 +2644,7 @@ impl Session {
             self.with_open(vault, |v, path, _| Ok((path.to_path_buf(), v.root.uuid)))?;
         let file = path.to_string_lossy().into_owned();
         self.sync_with(|i| {
+            let kept = i.state.clone();
             let before = i.state.links.len();
             i.state
                 .links
@@ -2275,12 +2652,16 @@ impl Session {
             if i.state.links.len() == before {
                 return Err(refused("This vault is not synced."));
             }
+            // F-325 (R5): the link stays when its removal did not reach the
+            // disk.
+            i.saved_or(kept)?;
             i.reached.remove(&file);
-            i.save();
             if let Some(o) = i.vaults.get_mut(&vault) {
                 o.report = None;
                 o.synced_at = None;
                 o.ask_key = false;
+                // Round 3 (R2, C1R2-01): nor does it show an earlier drop.
+                o.dropped = None;
             }
             Ok(())
         })

@@ -16,18 +16,27 @@
 //!   identity key and registers N's device (204), or answers 403.
 //! - `GET` and `DELETE /v1/approvals/{approval_id}` (E's session or the
 //!   code): what is stored so far; the request's end.
+//! - `GET /v1/approvals/{approval_id}` with the session of the device the
+//!   seal registered: N's confirm after its last check (E17-S3, ruling
+//!   (10) (b)); the request is done and the device stops being pending.
 //!
 //! Guarantees: each stage is accepted once and only after the one before
 //! (SYN-05.2): a second claim, commitment, message (2) or (3) or seal, or
 //! one out of order, gets 409 and ends the request. A request lives 15
 //! minutes from its creation on the server's clock: after that the code
 //! routes (the claim, the commitment, the reveal, and `GET` or `DELETE`
-//! with the code) and `…/keys` get 401, the seal and `GET` or `DELETE`
-//! with E's session 404 (SYN-06's edge case), and the request ends. When a
-//! request ends, whichever way, its row goes with its nonces, commitment
-//! and key lists, and a device its seal registered goes too unless N has
-//! read the seal ("the first side's match has no effect", SYN-05). No
-//! device is registered before the seal, which E sends only after its
+//! with the code) get 401, E's session routes (`…/keys`, the seal, `GET`
+//! and `DELETE`) 404 (SYN-06's edge case; E17-S3 ruling (10) (c)), and the
+//! request ends. Every request past its 15 minutes ends at the next
+//! approval route, sign-in, device route or server start (ruling (10) (f)).
+//! When a request ends, whichever way, its row goes with its nonces,
+//! commitment and key lists, and a device its seal registered goes too
+//! unless N has confirmed ("the first side's match has no effect",
+//! SYN-05). Until its confirm that device is pending: it may sign in, and
+//! its session reaches only `GET /v1/account/keys` and this confirm (403
+//! elsewhere); it is not listed and does not count as one of the account's
+//! devices.
+//! No device is registered before the seal, which E sends only after its
 //! user's Codes match. The code is hashed at once and never kept, logged
 //! or put in a reply; a code that names no live request gets 401 with one
 //! body for every reason.
@@ -101,8 +110,10 @@ fn code_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
 }
 
 /// The live request of the code with SHA-256 `hash`; one past its 15
-/// minutes ends here and is `None`, as an unknown code is (401).
+/// minutes ends here and is `None`, as an unknown code is (401). Every
+/// request past its 15 minutes ends first (E17-S3's sweep, ruling (10) (f)).
 fn by_code(db: &mut Connection, hash: &[u8; 32], now: u64) -> Result<Option<Approval>, Error> {
+    store::sweep(db, now)?;
     let Some(row) = store::approval_by_code(db, hash)? else {
         return Ok(None);
     };
@@ -128,22 +139,23 @@ fn code_route(
     })
 }
 
-/// E's request `id`: 404 when it is not this account's; one past its 15
-/// minutes ends here with `expired` (401 for keys, 404 for the seal and
-/// the reads).
+/// E's request `id`: 404 when it is not this account's, has ended or is
+/// past its 15 minutes (E17-S3, ruling (10) (c): `…/keys` too, so E's
+/// client never takes it for a lost session). Every request past its 15
+/// minutes ends first (ruling (10) (f)). A pending device's session (N
+/// before its confirm) reaches only its own request's read: 403 elsewhere.
 fn session_route(
     db: &mut Connection,
     caller: &Caller,
     id: &Id,
     now: u64,
-    expired: Done,
 ) -> Result<Result<Approval, Done>, Error> {
+    store::sweep(db, now)?;
     let Some(row) = store::approval_of(db, id, &caller.account)? else {
         return Ok(Err(Done::NotFound));
     };
-    if now >= row.state.expires {
-        store::end_approval(db, id)?;
-        return Ok(Err(expired));
+    if caller.pending {
+        return Ok(Err(Done::Forbidden));
     }
     Ok(Ok(row))
 }
@@ -303,7 +315,7 @@ pub(crate) async fn keys(
     answer(
         blocking(move || {
             b.store(|db| {
-                let row = match session_route(db, &caller, &id, now, Done::Refused)? {
+                let row = match session_route(db, &caller, &id, now)? {
                     Ok(row) => row,
                     Err(done) => return Ok(done),
                 };
@@ -384,7 +396,7 @@ pub(crate) async fn seal(
         blocking(move || {
             let device = new_id()?;
             b.store(|db| {
-                let row = match session_route(db, &caller, &id, now, Done::NotFound)? {
+                let row = match session_route(db, &caller, &id, now)? {
                     Ok(row) => row,
                     Err(done) => return Ok(done),
                 };
@@ -431,9 +443,22 @@ pub(crate) async fn seal(
     )
 }
 
-/// `GET /v1/approvals/{approval_id}` with E's session or the code: what is
-/// stored so far (`ApprovalState`). N's read of a sealed request takes the
-/// seal: the request is done and its row goes (SYN-06.11 step 6).
+/// The sweep before a session is looked up, so a pending device whose
+/// request has passed its 15 minutes has no session any more (401).
+async fn swept(blobs: &Arc<Blobs>, now: u64) -> Option<Response<Body>> {
+    let b = blobs.clone();
+    blocking(move || b.store(|db| store::sweep(db, now)))
+        .await
+        .err()
+        .map(|e| failed(&e))
+}
+
+/// `GET /v1/approvals/{approval_id}` with E's session, the code, or the
+/// pending device's session: what is stored so far (`ApprovalState`). N's
+/// read by the code returns the seal and hands nothing over (E17-S3, ruling
+/// (10) (b)). N's confirm after its last check is this read with the session
+/// of the device the seal registered: the request is done, its row goes and
+/// the device is no longer pending (SYN-06.11 step 6).
 pub(crate) async fn get(
     headers: &HeaderMap,
     id: Id,
@@ -446,18 +471,17 @@ pub(crate) async fn get(
         return answer(
             blocking(move || {
                 b.store(|db| {
-                    let row = match code_route(db, &hash, &id, now)? {
-                        Ok(row) => row,
-                        Err(done) => return Ok(done),
-                    };
-                    if row.stage == Stage::Sealed {
-                        store::hand_over(db, &id)?;
-                    }
-                    Ok(Done::Reply(StatusCode::OK, row.state.to_json()))
+                    Ok(match code_route(db, &hash, &id, now)? {
+                        Ok(row) => Done::Reply(StatusCode::OK, row.state.to_json()),
+                        Err(done) => done,
+                    })
                 })
             })
             .await,
         );
+    }
+    if let Some(r) = swept(blobs, now).await {
+        return r;
     }
     let caller = match auth::caller(headers, blobs, auth).await {
         Ok(caller) => caller,
@@ -467,12 +491,18 @@ pub(crate) async fn get(
     answer(
         blocking(move || {
             b.store(|db| {
-                Ok(
-                    match session_route(db, &caller, &id, now, Done::NotFound)? {
-                        Ok(row) => Done::Reply(StatusCode::OK, row.state.to_json()),
-                        Err(done) => done,
-                    },
-                )
+                let Some(row) = store::approval_of(db, &id, &caller.account)? else {
+                    return Ok(Done::NotFound);
+                };
+                let own = row.state.seal.as_ref().map(|(_, d)| *d) == Some(caller.device);
+                if own && row.stage == Stage::Sealed {
+                    store::hand_over(db, &id)?;
+                    return Ok(Done::Reply(StatusCode::OK, row.state.to_json()));
+                }
+                Ok(match session_route(db, &caller, &id, now)? {
+                    Ok(row) => Done::Reply(StatusCode::OK, row.state.to_json()),
+                    Err(done) => done,
+                })
             })
         })
         .await,
@@ -481,7 +511,8 @@ pub(crate) async fn get(
 
 /// `DELETE /v1/approvals/{approval_id}` with E's session or the code: the
 /// request ends (Codes differ, a failed check, 15 minutes), its row and any
-/// device its seal registered with it; 204.
+/// device its seal registered with it (N's pending device, which has not
+/// confirmed); 204.
 pub(crate) async fn delete(
     headers: &HeaderMap,
     id: Id,
@@ -505,6 +536,9 @@ pub(crate) async fn delete(
             .await,
         );
     }
+    if let Some(r) = swept(blobs, now).await {
+        return r;
+    }
     let caller = match auth::caller(headers, blobs, auth).await {
         Ok(caller) => caller,
         Err(refused) => return *refused,
@@ -513,7 +547,7 @@ pub(crate) async fn delete(
     answer(
         blocking(move || {
             b.store(|db| {
-                if let Err(done) = session_route(db, &caller, &id, now, Done::NotFound)? {
+                if let Err(done) = session_route(db, &caller, &id, now)? {
                     return Ok(done);
                 }
                 store::end_approval(db, &id)?;

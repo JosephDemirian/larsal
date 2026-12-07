@@ -351,7 +351,7 @@ fn second(app: &LarsalServer, address: &str, pin: [u8; 32], a: &Mac, tag: &str) 
         i.state.servers[0].account = Some(entry);
         i.servers
             .insert(address.to_owned(), Arc::new(Mutex::new(c)));
-        i.save();
+        i.save().unwrap();
     });
     parts_through_server(a, &b, address);
     let listed = b.s.sync_server_vaults(address.to_owned()).unwrap();
@@ -1011,6 +1011,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static PUT_KEYED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// E17-S3 round 2 (R2, R9): run at each write of a drop's finish,
+    /// before it takes the sync lock; it may set itself again.
+    static DROP_SAVING: std::cell::RefCell<Option<DropHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// E17-S3 round 2: what [`drop_saving`] runs.
+type DropHook = Box<dyn FnMut(&Session)>;
+
+/// E17-S3 round 2: a drop's finish is about to write the state.
+pub(crate) fn drop_saving(s: &Session) {
+    let hook = DROP_SAVING.with(|m| m.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f(s);
+        DROP_SAVING.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_none() {
+                *m = Some(f);
+            }
+        });
+    }
 }
 
 /// A server copy opened with the given password, before its retired test.
@@ -1491,7 +1512,7 @@ fn c1_scripted_mac(tag: &str, body: Vec<u8>) -> (Mac, Scripted) {
             status: Some(Status::Synced(0)),
             messages: Vec::new(),
         });
-        i.save();
+        i.save().unwrap();
     });
     (a, server)
 }
@@ -1604,7 +1625,7 @@ fn add_client(a: &Mac, address: &str, pin: [u8; 32]) {
         });
         i.servers
             .insert(address.to_owned(), Arc::new(Mutex::new(c)));
-        i.save();
+        i.save().unwrap();
     });
 }
 
@@ -1629,7 +1650,7 @@ fn link_to(a: &Mac, address: &str, local_sha: [u8; 32]) -> Link {
     };
     a.s.sync_with(|i| {
         i.state.links.push(link.clone());
-        i.save();
+        i.save().unwrap();
     });
     link
 }
@@ -2102,7 +2123,7 @@ fn f284_downloaded_alias_cannot_link_an_existing_root_across_servers() {
     a.s.sync_with(|i| {
         i.state.server_mut(&two.address()).unwrap().account = Some(entry);
         i.servers.insert(two.address(), Arc::new(Mutex::new(c)));
-        i.save();
+        i.save().unwrap();
     });
     parts_through_server(&b, &a, &two.address());
     let listed = a.s.sync_server_vaults(two.address()).unwrap();
@@ -6857,7 +6878,7 @@ fn second_without_the_part(
         i.state.servers[0].account = Some(entry);
         i.servers
             .insert(address.to_owned(), Arc::new(Mutex::new(c)));
-        i.save();
+        i.save().unwrap();
     });
     let listed = b.s.sync_server_vaults(address.to_owned()).unwrap();
     let path = b.dir.join("Personal.larsalvault");
@@ -7429,7 +7450,7 @@ fn syn03_12_c1r4_01_the_way_back_after_the_cost_question() {
     std::fs::write(l.path(), &synced).unwrap();
     a.s.sync_with(|i| {
         i.state.links[0].local_sha = larsal_sync::sync::hash(&synced);
-        i.save();
+        i.save().unwrap();
         i.device_store.clear();
     });
     let typed = || Some(saved.display().to_string());
@@ -7936,7 +7957,7 @@ fn syn03_12_c1r5_01_the_answer_checks_the_key_file_when_the_store_reads_again() 
     std::fs::write(l.path(), &synced).unwrap();
     a.s.sync_with(|i| {
         i.state.links[0].local_sha = larsal_sync::sync::hash(&synced);
-        i.save();
+        i.save().unwrap();
         i.device_store.clear();
     });
     let asked =
@@ -8475,7 +8496,7 @@ fn c1_08_a_link_moved_onto_another_links_file_is_refused_and_its_part_stays() {
         part.file.clone_from(&other);
         part.label = "c108-other-part".into();
         i.state.parts.push(part);
-        i.save();
+        i.save().unwrap();
     });
     let before = a.s.sync_with(|i| i.state.clone());
     assert_eq!(settings_state(a), before);
@@ -9072,4 +9093,1456 @@ fn syn03_3_c1r3_f3_the_write_back_keeps_a_save_made_during_the_run() {
         "the run's write back kept the save's hash"
     );
     assert_eq!(settings_state(&a).links[0].saved_sha, Some(saved));
+}
+
+/// E17-S3 (SYN-04.9 with SYN-06.8 and SYN-03.3; the lead's rulings (4), (5)
+/// and (9)): A revokes Mac B. B's next run gets 401 for its vault request
+/// and 401 for its fresh sign-in: the run shows Signed out
+/// (`MSG-SYNC-SIGNED-OUT`) and B drops its account data for that server in
+/// one step: the cached client, the account entry and the link go from
+/// memory and from the state file; the device store loses the account's
+/// two items by exact label and the product delete is asked for B's device
+/// key by the state's label and public key; the vault file stays byte for
+/// byte, its key-file part and pointer stay, and so do the server's address
+/// and pin. Later saves and runs write none of it back.
+#[test]
+fn e17s3_a_revoked_mac_drops_its_account_data_and_keeps_its_vault() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "e17s3-drop-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "e17s3-drop-b");
+    b.tick(0);
+    assert_eq!(b.status(), Some(SyncStatus::Synced));
+    let entry =
+        b.s.sync_with(|i| i.state.servers[0].account.clone().unwrap());
+    let items = [
+        format!("{address} account {}", entry.account),
+        format!("{address} account {} stopped", entry.account),
+    ];
+    let other = format!("{address}1 account {}", entry.account);
+    b.s.sync_with(|i| {
+        for label in items.iter().chain([&other]) {
+            i.device_store
+                .insert(label.clone(), SecretBytes::new(vec![0xd5; 128]));
+        }
+    });
+    let parts = b.s.sync_with(|i| i.state.parts.clone());
+    assert_eq!(parts.len(), 1);
+    let file = std::path::PathBuf::from(&b.s.sync_with(|i| i.state.links[0].file.clone()));
+    let bytes = std::fs::read(&file).unwrap();
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    assert_eq!(states[0].status, SyncStatus::SignedOut, "{states:?}");
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-SIGNED-OUT"]);
+    assert_eq!(states[0].server, address, "the dropped server is named");
+    assert!(states[0].alert, "the box shows");
+    let state_file = b.dir.join("settings/sync-state_debug.json");
+    let check = |when: &str| {
+        b.s.sync_with(|i| {
+            assert!(!i.servers.contains_key(&address), "{when}: the client");
+            assert_eq!(i.state.servers.len(), 1, "{when}");
+            assert_eq!(i.state.servers[0].address, address);
+            assert_eq!(i.state.servers[0].pin, app.pin);
+            assert_eq!(i.state.servers[0].account, None, "{when}: device is None");
+            assert!(i.state.links.is_empty(), "{when}: the link");
+            assert_eq!(i.state.parts, parts, "{when}: the pointer");
+            assert!(i.state.dropping.is_empty(), "{when}");
+            for label in &items {
+                assert!(!i.device_store.contains_key(label), "{when}: {label}");
+            }
+            assert!(i.device_store.contains_key(&other), "{when}: not by prefix");
+            assert!(
+                i.device_store.contains_key(&parts[0].label),
+                "{when}: the part"
+            );
+        });
+        let saved = State::load(&state_file).unwrap();
+        assert_eq!(saved.servers[0].account, None, "{when}: the file");
+        assert!(saved.links.is_empty(), "{when}: the file's link");
+        assert_eq!(saved.parts, parts, "{when}: the file's pointer");
+        let text = std::fs::read_to_string(&state_file).unwrap();
+        assert!(!text.contains(&entry.label), "{when}: the key's label");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "{when}: the vault file"
+        );
+    };
+    check("after the drop");
+    let removed = REMOVED_KEYS.with(|r| r.borrow().clone());
+    assert_eq!(removed, [(entry.label.clone(), entry.public_key)]);
+
+    // A later save, a 60-second tick and Sync now write none of it back.
+    b.s.sync_with(|i| i.save()).unwrap();
+    b.tick(61_000);
+    let _ = b.s.sync_now(b.v);
+    let later = b.tick(0);
+    assert_eq!(later[0].status, SyncStatus::SignedOut, "still shown");
+    check("after later saves and runs");
+    assert_eq!(REMOVED_KEYS.with(|r| r.borrow().len()), 1);
+    b.s.lock(b.v).unwrap();
+    assert!(b.unlocks(PASSWORD), "the vault opens with its part");
+    assert_eq!(b.status(), Some(SyncStatus::SignedOut), "after the unlock");
+}
+
+/// E17-S3, the lead's ruling (4): a drop a quit cut short (the state file
+/// records it, the account entry already gone) ends at the next start, before
+/// anything else: its two items go from the device store by exact label,
+/// the device key's delete is asked for with the recorded label and public
+/// key, and the record leaves the state file. The ffi's drop path calls
+/// that finish first at every start, before every request to a server
+/// (`sync_client`, `sync_sign_up`), and right after `begin`.
+#[test]
+fn e17s3_a_recorded_drop_ends_at_the_next_start() {
+    let m = Mac::new("e17s3-pending", false);
+    let address = "https://127.0.0.1:4443".to_owned();
+    let labels = vec![
+        format!("{address} account 11111111111111111111111111111111"),
+        format!("{address} account 11111111111111111111111111111111 stopped"),
+    ];
+    let kept = format!("{address}1 account 11111111111111111111111111111111");
+    m.s.sync_with(|i| {
+        i.state.servers.push(larsal_sync::state::Server {
+            address: address.clone(),
+            pin: [1; 32],
+            account: None,
+        });
+        i.state.dropping.push(larsal_sync::state::Dropping {
+            server: address.clone(),
+            labels: labels.clone(),
+            key: Some(("0a".repeat(16), [4; 65])),
+        });
+        for label in labels.iter().chain([&kept]) {
+            i.device_store
+                .insert(label.clone(), SecretBytes::new(vec![0xd6; 128]));
+        }
+        assert!(i.write());
+    });
+    let state_file = m.dir.join("settings/sync-state_debug.json");
+    assert_eq!(State::load(&state_file).unwrap().dropping.len(), 1);
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+    m.s.sync_start();
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow().clone()),
+        [("0a".repeat(16), [4; 65])]
+    );
+    m.s.sync_with(|i| {
+        assert!(i.state.dropping.is_empty());
+        for label in &labels {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+        assert!(i.device_store.contains_key(&kept));
+    });
+    assert!(State::load(&state_file).unwrap().dropping.is_empty());
+
+    // A store that refuses keeps the record, in the file too; the next
+    // start ends it.
+    m.s.sync_with(|i| {
+        i.state.dropping.push(larsal_sync::state::Dropping {
+            server: address.clone(),
+            labels: labels.clone(),
+            key: None,
+        });
+        i.store_refuses = true;
+        assert!(i.write());
+    });
+    m.s.sync_start();
+    assert_eq!(State::load(&state_file).unwrap().dropping.len(), 1);
+    m.s.sync_with(|i| i.store_refuses = false);
+    m.s.sync_start();
+    assert!(State::load(&state_file).unwrap().dropping.is_empty());
+
+    let src = include_str!("../sync.rs");
+    let body = |name: &str| {
+        let start = src.find(name).unwrap();
+        src[start..start + src[start..].find("\n    }\n").unwrap()].to_owned()
+    };
+    for f in [
+        "fn sync_client(",
+        "pub fn sync_start(",
+        "pub fn sync_sign_up(",
+        "fn sync_drop_account(",
+    ] {
+        assert!(body(f).contains("self.sync_finish_drops();"), "{f}");
+    }
+    assert!(
+        body("fn sync_client(")
+            .split_whitespace()
+            .collect::<String>()
+            .contains("{self.sync_finish_drops();letentry"),
+        "first in sync_client"
+    );
+}
+
+/// E17-S3, the lead's rulings (6) and (7): the product delete of the device
+/// key is larsal-platform's `DeviceKey::remove` in the login keychain with
+/// the label and public key the drop recorded from the state (the store of
+/// `open_key`), and the drop's store removes by exact label through
+/// `part_remove`; both are checked, never ignored.
+#[test]
+fn e17s3_the_product_delete_is_the_device_keys_by_its_label() {
+    let src = include_str!("../sync.rs");
+    let product = |name: &str| {
+        let at = src.find(&format!("#[cfg(not(test))]\nfn {name}(")).unwrap();
+        let end = at + src[at..].find("\n}\n").unwrap();
+        src[at..end].split_whitespace().collect::<String>()
+    };
+    assert!(
+        product("remove_key").ends_with(
+            "DeviceKey::remove(larsal_platform::device_key::Store::LoginKeychain,label,public,).is_ok()"
+        ),
+        "{}",
+        product("remove_key")
+    );
+    assert!(product("open_key").contains("Store::LoginKeychain"));
+    let method = |head: &str| -> String {
+        let at = &src[src.find(head).unwrap()..];
+        at[..at.find("\n    }\n").unwrap()]
+            .split_whitespace()
+            .collect()
+    };
+    // Round 2 (R1, C2-01): the delete's status, as `part_remove` reads it.
+    assert!(
+        method("    #[cfg(not(test))]\n    fn store_delete(")
+            .ends_with("larsal_platform::device_key::part_remove(label)")
+    );
+    assert!(
+        method("    fn store_remove(").ends_with("{self.store_delete(label).is_ok()"),
+        "{}",
+        method("    fn store_remove(")
+    );
+    let finish: String = {
+        let at = src.find("fn sync_finish_drops(").unwrap();
+        src[at..at + src[at..].find("\n    }\n").unwrap()]
+            .split_whitespace()
+            .collect()
+    };
+    assert!(finish.contains("&DropStore(self),&remove_key,"));
+}
+
+/// E17-S3, the lead's ruling (11)(b) (C2R4-F4, F-995), SYN-03.10: alerts()'s
+/// Synced clause. A run that ended Synced with a warning (`MSG-SYNC-WENT-BACK`,
+/// `MSG-SYNC-WEAKER`) counts as different, so a later run with the same
+/// messages raises its box again: each is a new event of a run that ended
+/// well. A failure that repeats (not Synced) raises nothing from the timer.
+/// Checker 2's mutant M5 (the Synced clause removed) makes the first
+/// assertion red.
+#[test]
+fn syn03_10_c2r4_f4_after_a_synced_run_with_a_warning_the_same_warning_shows_again() {
+    let report = |status: Status, messages: Vec<Message>| Report {
+        status: Some(status),
+        messages,
+    };
+    for m in [Message::WentBack, Message::Weaker(vec!["kdf"])] {
+        let synced = report(Status::Synced(5), vec![m.clone()]);
+        assert!(
+            alerts(Some(&synced), &synced, false),
+            "{m:?}: after a Synced run, the same warning again"
+        );
+        let failed = report(Status::Error, vec![m.clone()]);
+        assert!(
+            !alerts(Some(&failed), &failed, false),
+            "{m:?}: a failure that repeats raises nothing"
+        );
+    }
+}
+
+/// E17-S3, the lead's ruling (11)(c) (C2R4-F2, F-996), SYN-03.3: Checker 2's
+/// probe 1 as a test. A save of another vault at the linked path (SYN-03
+/// T33's road: the disk check loaded a vault with another root under this
+/// vault's password) is not a write of this link's vault, so the link's saved
+/// hash stays; locked, a copy of that file at a new place is refused.
+/// Checker 2's mutant M1 (sync_wrote without the root check) makes it red.
+#[test]
+fn syn03_3_c2r4_f2_another_vault_saved_at_the_linked_path_records_nothing() {
+    let l = Linked::new("c2r4-f2-root");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    let before = a.s.sync_with(|i| i.state.links[0].saved_sha);
+    std::fs::write(
+        l.path(),
+        a.resaved(PASSWORD, |v| v.root.uuid = Uuid([0x65; 16])),
+    )
+    .unwrap();
+    assert_eq!(a.s.check_disk(a.v).unwrap(), DiskEvent::Reloaded);
+    a.rename(&a.titles()[0], "Saved in the other vault");
+    let other = std::fs::read(l.path()).unwrap();
+    assert_ne!(before, Some(larsal_sync::sync::hash(&other)));
+    assert_eq!(
+        a.s.sync_with(|i| i.state.links[0].saved_sha),
+        before,
+        "another vault's write is not recorded on this link"
+    );
+    let copy = a.dir.join("Other.larsalvault");
+    std::fs::write(&copy, &other).unwrap();
+    a.s.lock(a.v).unwrap();
+    let refused =
+        a.s.sync_keep_bookmark(file, copy.display().to_string(), b"chosen".to_vec())
+            .unwrap_err();
+    assert!(
+        matches!(&refused, LarsalError::Refused(t) if t.starts_with("That file is not this vault")),
+        "{refused:?}"
+    );
+}
+
+/// E17-S3, the lead's ruling (11)(c) (C1R4-F3, F-996), SYN-03.3: Merge
+/// anyway's save (`answer_old_key`) is a write of the linked file, so the
+/// link's saved hash becomes its bytes. Red when that writer's record alone
+/// is dropped (the hash stays the password change's save). The run's merge
+/// save has its own: syn03_3_c1r3_f1_the_merge_save_records_its_bytes_and_the_moved_file_is_kept.
+#[test]
+fn syn03_3_c1r4_f3_merge_anyways_save_records_its_bytes() {
+    let k = KeyChange::new("c1r4-f3-merge");
+    k.changes();
+    k.to_old_key();
+    let a = &k.a;
+    let path = PathBuf::from(a.s.sync_with(|i| i.state.links[0].file.clone()));
+    let before = std::fs::read(&path).unwrap();
+    a.s.sync_old_key(a.v, true).unwrap();
+    let disk = std::fs::read(&path).unwrap();
+    assert_ne!(disk, before, "Merge anyway saved");
+    assert_eq!(
+        a.s.sync_with(|i| i.state.links[0].saved_sha),
+        Some(larsal_sync::sync::hash(&disk))
+    );
+}
+
+/// E17-S3, the lead's ruling (11)(d) (C1R4-F1, F-997), SYN-03.3: Checker 1's
+/// steps. B downloads A's vault; before B's first run (the link's root still
+/// unknown) B saves an edit: the link records those bytes. The run's upload
+/// is refused; B locks and the file moves: Choose File keeps it, as it does
+/// after a relaunch (the launch's follow).
+#[test]
+fn syn03_3_c1r4_f1_a_save_before_the_first_run_of_a_download_is_recorded() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "c1r4-f1-a");
+    put(&a, &address);
+    a.tick(0);
+    let b = second(&app, &address, app.pin, &a, "c1r4-f1-b");
+    let path = PathBuf::from(b.s.sync_with(|i| i.state.links[0].file.clone()));
+    let file = path.display().to_string();
+    assert_eq!(b.s.sync_with(|i| i.state.links[0].root), UNKNOWN_ROOT);
+    let t = b.titles()[0].clone();
+    b.rename(&t, "Saved on B before its first run");
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(
+        b.s.sync_with(|i| i.state.links[0].saved_sha),
+        Some(larsal_sync::sync::hash(&saved)),
+        "the save before the first run is recorded"
+    );
+    app.seams.refuse_uploads(3);
+    b.s.sync_now(b.v).unwrap();
+    b.tick(0);
+    b.s.lock(b.v).unwrap();
+    let moved = b.dir.join("Moved.larsalvault");
+    std::fs::rename(&path, &moved).unwrap();
+    let kept =
+        b.s.sync_keep_bookmark(file.clone(), moved.display().to_string(), b"moved".to_vec());
+    assert!(kept.is_ok(), "locked: {kept:?}");
+    // A relaunch over the same settings folder: the link is at the new
+    // place; back at the old one, the launch's follow keeps it too.
+    std::fs::rename(&moved, &path).unwrap();
+    let s = Session::new();
+    s.settings()
+        .use_folder(b.dir.join("settings").display().to_string());
+    let moved_file = moved.display().to_string();
+    let back = s.sync_keep_bookmark(moved_file, file, b"followed".to_vec());
+    assert!(back.is_ok(), "after a relaunch: {back:?}");
+}
+
+/// E17-S3, the lead's ruling (11)(e) (C2R4-F3, F-998), C1-15: Checker 2's
+/// unlocked probe as a test. While unlocked, Choose File keeps only the open
+/// vault's own file: another vault's file (another root, loaded at the
+/// linked path by the disk check and saved there) copied to a new place is
+/// refused, though the unlock's last write is those very bytes; and nothing
+/// goes up at Sync now or a 60-second run.
+#[test]
+fn c1_15_syn03_3_c2r4_f3_unlocked_another_vaults_file_is_refused() {
+    let l = Linked::new("c2r4-f3-proven");
+    let a = &l.a;
+    let file = l.path().display().to_string();
+    std::fs::write(
+        l.path(),
+        a.resaved(PASSWORD, |v| v.root.uuid = Uuid([0x65; 16])),
+    )
+    .unwrap();
+    assert_eq!(a.s.check_disk(a.v).unwrap(), DiskEvent::Reloaded);
+    a.rename(&a.titles()[0], "Saved in the other vault");
+    let other = std::fs::read(l.path()).unwrap();
+    let copy = a.dir.join("Other.larsalvault");
+    std::fs::write(&copy, &other).unwrap();
+    let kept =
+        a.s.sync_keep_bookmark(file.clone(), copy.display().to_string(), b"chosen".to_vec());
+    assert!(
+        matches!(&kept, Err(LarsalError::Refused(t)) if t.starts_with("That file is not this vault")),
+        "{kept:?}"
+    );
+    assert_eq!(a.s.sync_with(|i| i.state.links[0].file.clone()), file);
+    let puts = l.proxy.count("PUT");
+    let _ = a.s.sync_now(a.v);
+    a.tick(0);
+    a.tick(61_000);
+    assert_eq!(l.proxy.count("PUT"), puts, "no PUT");
+}
+
+/// E17-S3 (SYN-04.9, the lead's rulings (4) and (9)): the drop is not only
+/// a run's. A revoked Mac B whose next contact is the server's vault list
+/// gets 401 for it and for its fresh sign-in: the list is refused and B
+/// drops its account data for that server there and then (the cached
+/// client, the account entry, the link, the account's items by exact
+/// label, the device key's delete), keeping its vault file and pointer.
+/// The same call path guards the put and the download (`sync_drop_if_told`).
+#[test]
+fn e17s3_a_revoked_mac_drops_at_its_next_list() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "e17s3-list-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "e17s3-list-b");
+    b.tick(0);
+    let entry =
+        b.s.sync_with(|i| i.state.servers[0].account.clone().unwrap());
+    let label = format!("{address} account {}", entry.account);
+    b.s.sync_with(|i| {
+        i.device_store
+            .insert(label.clone(), SecretBytes::new(vec![0xd7; 128]))
+    });
+    let parts = b.s.sync_with(|i| i.state.parts.clone());
+    let file = std::path::PathBuf::from(&b.s.sync_with(|i| i.state.links[0].file.clone()));
+    let bytes = std::fs::read(&file).unwrap();
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+
+    assert!(b.s.sync_server_vaults(address.clone()).is_err());
+    b.s.sync_with(|i| {
+        assert!(!i.servers.contains_key(&address), "the client");
+        assert_eq!(i.state.servers[0].account, None);
+        assert!(i.state.links.is_empty(), "the link");
+        assert_eq!(i.state.parts, parts, "the pointer");
+        assert!(i.state.dropping.is_empty());
+        assert!(!i.device_store.contains_key(&label));
+    });
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow().clone()),
+        [(entry.label.clone(), entry.public_key)]
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "the vault file");
+}
+
+/// E17-S3 checks 2 and 3, SYN-04 T12 end to end (SYN-04.9, the lead's
+/// rulings (3), (4) and (9)): Mac B has the vault linked; Mac A signs out
+/// everywhere (204, then A signs in again). B's next run gets 401 and 401 at
+/// its fresh sign-in: Signed out, and B drops its account data and link; the
+/// vault file on B is byte-identical and still opens with its password and
+/// part; A is the account's only device.
+#[test]
+fn syn04_9_t12_after_sign_out_everywhere_the_other_mac_drops_and_keeps_its_vault() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "t12-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "t12-b");
+    b.tick(0);
+    assert_eq!(b.status(), Some(SyncStatus::Synced));
+    let file = std::path::PathBuf::from(&b.s.sync_with(|i| i.state.links[0].file.clone()));
+    let bytes = std::fs::read(&file).unwrap();
+    let parts = b.s.sync_with(|i| i.state.parts.clone());
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    a_client.lock().unwrap().sign_out_everywhere().unwrap();
+    let list = a_client.lock().unwrap().devices().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].this_device);
+
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    assert_eq!(states[0].status, SyncStatus::SignedOut, "{states:?}");
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-SIGNED-OUT"]);
+    b.s.sync_with(|i| {
+        assert!(!i.servers.contains_key(&address));
+        assert_eq!(i.state.servers[0].account, None);
+        assert!(i.state.links.is_empty());
+        assert_eq!(i.state.parts, parts);
+    });
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "D's file on B");
+    b.s.lock(b.v).unwrap();
+    assert!(b.unlocks(PASSWORD), "D opens with its password and part");
+}
+
+/// E17-S3 round 2: a Mac with an account entry on the server at `address`
+/// and its two account items in the device store, written to its state
+/// file; no server is reached. The items' labels and the entry come back.
+fn with_entry(tag: &str, address: &str, byte: u8) -> (Mac, Vec<String>, Account) {
+    let m = Mac::new(tag, false);
+    let account = Account {
+        account: larsal_sync::state::AccountId::from_bytes([byte; 16]),
+        device: larsal_sync::state::DeviceId::from_bytes([0x22; 16]),
+        label: format!("{byte:02x}").repeat(16),
+        public_key: [4; 65],
+    };
+    let labels = entry_labels(&m, address, account.clone());
+    (m, labels, account)
+}
+
+/// Adds the account entry `account` on `address` to `m`'s state with its
+/// two items, written; gives the items' labels.
+fn entry_labels(m: &Mac, address: &str, account: Account) -> Vec<String> {
+    let labels = vec![
+        format!("{address} account {}", account.account),
+        format!("{address} account {} stopped", account.account),
+    ];
+    m.s.sync_with(|i| {
+        i.state.servers.push(larsal_sync::state::Server {
+            address: address.to_owned(),
+            pin: [1; 32],
+            account: Some(account),
+        });
+        for label in &labels {
+            i.device_store
+                .insert(label.clone(), SecretBytes::new(vec![0xd7; 128]));
+        }
+        assert!(i.write());
+    });
+    labels
+}
+
+/// The settings folder of `m` (where its sync state file is) made
+/// unwritable (`false`) or writable again: a write of the state there fails
+/// and leaves the file as it was.
+fn state_writable(m: &Mac, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if yes { 0o700 } else { 0o500 };
+    std::fs::set_permissions(
+        m.dir.join("settings"),
+        std::fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
+}
+
+fn state_file(m: &Mac) -> PathBuf {
+    m.dir.join("settings/sync-state_debug.json")
+}
+
+/// E17-S3 round 2, the lead's ruling R1 (b) (C2-01): a device store that
+/// finds the account's item and refuses its delete (macOS's
+/// `errSecAuthFailed`, the item kept) is no removal. The drop's record stays
+/// in the state on disk and in memory, the device key's delete is not
+/// asked for, nothing reports the drop done, and the next start finishes it
+/// once the store accepts. Mutant: `store_remove` true on that failure.
+#[test]
+fn e17s3_r1_c2_01_b_a_refused_delete_keeps_the_drop_for_the_next_start() {
+    let address = "https://127.0.0.1:4443";
+    let (m, labels, account) = with_entry("e17s3-r1b", address, 0x11);
+    m.s.sync_with(|i| i.store_refuses = true);
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+    m.s.sync_drop_account(address, None);
+    let on_disk = State::load(&state_file(&m)).unwrap();
+    assert_eq!(on_disk.servers[0].account, None, "the first write");
+    assert_eq!(on_disk.dropping.len(), 1, "the record on disk");
+    m.s.sync_with(|i| {
+        assert_eq!(i.state.dropping.len(), 1, "the record in memory");
+        for label in &labels {
+            assert!(i.device_store.contains_key(label), "{label} stays");
+        }
+    });
+    assert!(
+        REMOVED_KEYS.with(|r| r.borrow().is_empty()),
+        "no key delete"
+    );
+    assert!(!m.s.sync_finish_drops(), "not done while the store refuses");
+    assert_eq!(State::load(&state_file(&m)).unwrap().dropping.len(), 1);
+
+    m.s.sync_with(|i| i.store_refuses = false);
+    m.s.sync_start();
+    assert!(State::load(&state_file(&m)).unwrap().dropping.is_empty());
+    m.s.sync_with(|i| {
+        assert!(i.state.dropping.is_empty());
+        for label in &labels {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+    });
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow().clone()),
+        [(account.label, account.public_key)]
+    );
+}
+
+/// E17-S3 round 2, the lead's ruling R2 (C2-02, C1-05): the drop's FIRST
+/// write (the state without the account entry, with the record) fails, the
+/// state file's folder unwritable: nothing leaves the device store, no
+/// device key delete is asked for, the file on disk is byte for byte as it
+/// was (the account entry there), and the drop is not done: its record is
+/// kept in memory and every later contact tries again. Once the folder
+/// takes writes, the next start finishes it. Mutants MD1f (`let _ =
+/// save(state);` in drop.rs), MF1 (`i.save(); true` for the write) and
+/// F-WRITELIES (`Inner::write` true for a failed write).
+#[test]
+fn e17s3_r2_a_failed_first_drop_write_removes_nothing() {
+    let address = "https://127.0.0.1:4443";
+    let (m, labels, account) = with_entry("e17s3-r2-first", address, 0x12);
+    let bytes = std::fs::read(state_file(&m)).unwrap();
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+    state_writable(&m, false);
+    m.s.sync_drop_account(address, None);
+    let again = m.s.sync_finish_drops();
+    state_writable(&m, true);
+    assert!(!again, "the drop is not done");
+    assert_eq!(std::fs::read(state_file(&m)).unwrap(), bytes, "the file");
+    assert_eq!(
+        State::load(&state_file(&m)).unwrap().servers[0].account,
+        Some(account.clone()),
+        "the account entry on disk"
+    );
+    m.s.sync_with(|i| {
+        assert_eq!(i.state.dropping.len(), 1, "kept for the next contact");
+        for label in &labels {
+            assert!(i.device_store.contains_key(label), "{label} stays");
+        }
+    });
+    assert!(
+        REMOVED_KEYS.with(|r| r.borrow().is_empty()),
+        "no key delete"
+    );
+
+    m.s.sync_start();
+    let on_disk = State::load(&state_file(&m)).unwrap();
+    assert_eq!(on_disk.servers[0].account, None);
+    assert!(on_disk.dropping.is_empty());
+    m.s.sync_with(|i| {
+        assert!(i.state.dropping.is_empty());
+        for label in &labels {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+    });
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow().clone()),
+        [(account.label, account.public_key)]
+    );
+}
+
+/// E17-S3 round 2, the lead's ruling R2: the drop's LAST write (the
+/// record's removal) fails, the folder made unwritable right before it.
+/// The items and the device key are gone, the record stays on disk and in
+/// memory (the failed write puts it back), and the next start finishes it.
+/// Mutants F-WRITELIES and the put-back removed.
+#[test]
+fn e17s3_r2_a_failed_last_drop_write_keeps_the_record() {
+    let address = "https://127.0.0.1:4443";
+    let (m, labels, account) = with_entry("e17s3-r2-last", address, 0x13);
+    let settings = m.dir.join("settings");
+    let mut writes = 0;
+    DROP_SAVING.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_: &Session| {
+            writes += 1;
+            if writes == 2 {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+            }
+        }));
+    });
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+    m.s.sync_drop_account(address, None);
+    DROP_SAVING.with(|h| h.borrow_mut().take());
+    state_writable(&m, true);
+    let on_disk = State::load(&state_file(&m)).unwrap();
+    assert_eq!(on_disk.servers[0].account, None, "the first write");
+    assert_eq!(on_disk.dropping.len(), 1, "the record on disk");
+    m.s.sync_with(|i| {
+        assert_eq!(i.state.dropping.len(), 1, "the record in memory");
+        for label in &labels {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+    });
+    assert_eq!(REMOVED_KEYS.with(|r| r.borrow().len()), 1);
+
+    m.s.sync_start();
+    assert!(State::load(&state_file(&m)).unwrap().dropping.is_empty());
+    m.s.sync_with(|i| assert!(i.state.dropping.is_empty()));
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow().clone()),
+        [
+            (account.label.clone(), account.public_key),
+            (account.label, account.public_key)
+        ],
+        "a delete of a key that is gone is done"
+    );
+}
+
+/// E17-S3 round 2, the lead's ruling R9 (C1-08, C2-04): a finish writes
+/// the live list of records less the ones it took and finished, never its
+/// own copy. A drop for a second server begun after the finish took its
+/// copy, before its first write, stays: in memory and on disk after that
+/// finish, and the next finish removes its items. Mutant: `clone_from` put
+/// back.
+#[test]
+fn e17s3_r9_a_drop_begun_during_a_finish_stays() {
+    let first = "https://127.0.0.1:4443";
+    let second = "https://127.0.0.1:4444";
+    let (m, labels, _) = with_entry("e17s3-r9", first, 0x14);
+    let account = Account {
+        account: larsal_sync::state::AccountId::from_bytes([0x15; 16]),
+        device: larsal_sync::state::DeviceId::from_bytes([0x23; 16]),
+        label: "15".repeat(16),
+        public_key: [5; 65],
+    };
+    let others = entry_labels(&m, second, account.clone());
+    let mut begun = false;
+    DROP_SAVING.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |s: &Session| {
+            if !begun {
+                begun = true;
+                s.sync_with(|i| larsal_sync::drop::begin(&mut i.state, second));
+            }
+        }));
+    });
+    REMOVED_KEYS.with(|r| r.borrow_mut().clear());
+    m.s.sync_drop_account(first, None);
+    DROP_SAVING.with(|h| h.borrow_mut().take());
+    let on_disk = State::load(&state_file(&m)).unwrap();
+    assert_eq!(on_disk.dropping.len(), 1, "{:?}", on_disk.dropping);
+    assert_eq!(on_disk.dropping[0].server, second);
+    m.s.sync_with(|i| {
+        assert_eq!(i.state.dropping.len(), 1);
+        assert_eq!(i.state.dropping[0].server, second);
+        for label in &labels {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+        for label in &others {
+            assert!(i.device_store.contains_key(label), "{label}");
+        }
+    });
+
+    assert!(m.s.sync_finish_drops());
+    assert!(State::load(&state_file(&m)).unwrap().dropping.is_empty());
+    m.s.sync_with(|i| {
+        assert!(i.state.dropping.is_empty());
+        for label in &others {
+            assert!(!i.device_store.contains_key(label), "{label}");
+        }
+    });
+    assert_eq!(REMOVED_KEYS.with(|r| r.borrow().len()), 2);
+    assert_eq!(
+        REMOVED_KEYS.with(|r| r.borrow()[1].clone()),
+        (account.label, account.public_key)
+    );
+}
+
+/// E17-S3 round 2, the lead's ruling R5 (F-325, C1-04, C2-09): a call that
+/// reports its errors gives a state that did not reach the disk as its
+/// error ("Larsal could not write its sync state. Nothing was changed or
+/// uploaded.", `keep_part`'s words), and changes nothing in memory or on
+/// disk. Mutant: `Inner::save` back to `let _ =` (Ok for every write).
+#[test]
+fn e17s3_r5_f325_a_reporting_call_gives_the_failed_write() {
+    let address = "https://127.0.0.1:4443";
+    let m = Mac::new("e17s3-r5-report", false);
+    m.s.sync_with(|i| {
+        i.state.servers.push(larsal_sync::state::Server {
+            address: address.to_owned(),
+            pin: [1; 32],
+            account: None,
+        });
+        assert!(i.write());
+    });
+    let bytes = std::fs::read(state_file(&m)).unwrap();
+    state_writable(&m, false);
+    let got = m.s.sync_remove_server(address.to_owned());
+    state_writable(&m, true);
+    let text = got.unwrap_err().to_string();
+    assert!(text.contains("could not write its sync state"), "{text}");
+    assert_eq!(m.s.sync_servers(), [address], "memory");
+    assert_eq!(std::fs::read(state_file(&m)).unwrap(), bytes, "disk");
+
+    m.s.sync_remove_server(address.to_owned()).unwrap();
+    assert!(m.s.sync_servers().is_empty());
+    assert!(State::load(&state_file(&m)).unwrap().servers.is_empty());
+}
+
+/// E17-S3 round 2, R5: a call with no error to give (here `sync_wrote`,
+/// a completed save's hash) keeps memory as it was when its state did not
+/// reach the disk, so memory never holds what the disk does not. The same
+/// rule holds for Save As's pointer, the run's link and adoption, the
+/// stale links' removal and a retired key. Mutant: `Inner::save` back to
+/// `let _ =`.
+#[test]
+fn e17s3_r5_f325_a_silent_call_keeps_memory_as_the_disk() {
+    let m = Mac::new("e17s3-r5-silent", true);
+    let (root, seen) =
+        m.s.with_vault(m.v, |v| Ok((v.root.uuid, measures(v))))
+            .unwrap();
+    let file = m.dir.join("Personal.larsalvault");
+    m.s.sync_with(|i| {
+        i.state.links.push(Link {
+            bookmark: Vec::new(),
+            server: "https://127.0.0.1:4443".to_owned(),
+            vault_id: larsal_sync::state::VaultId::from_bytes([3; 16]),
+            file: file.display().to_string(),
+            root,
+            highest: 5,
+            server_sha: [5; 32],
+            local_sha: [6; 32],
+            saved_sha: None,
+            seen,
+        });
+        assert!(i.write());
+    });
+    let saved = |m: &Mac| m.s.sync_with(|i| i.state.links[0].saved_sha);
+    state_writable(&m, false);
+    m.s.sync_wrote(&file, root, [7; 32]);
+    state_writable(&m, true);
+    assert_eq!(saved(&m), None, "memory");
+    assert_eq!(
+        State::load(&state_file(&m)).unwrap().links[0].saved_sha,
+        None
+    );
+
+    m.s.sync_wrote(&file, root, [7; 32]);
+    assert_eq!(saved(&m), Some([7; 32]));
+    assert_eq!(
+        State::load(&state_file(&m)).unwrap().links[0].saved_sha,
+        Some([7; 32])
+    );
+}
+
+/// E17-S3 round 2, the lead's ruling R10 (C2-05), Checker 2's probe
+/// `c2r_probe_a_second_open_vault_of_the_dropped_server`: Mac B has two
+/// open vaults linked to one server (the downloaded one and the WORK vault
+/// it put there). A revokes B; B's run of the first vault drops. The
+/// second open vault of that server shows Signed out too, in the tick and
+/// in `sync_state`, naming the server, and its Sync now shows the box again.
+#[test]
+fn e17s3_r10_a_second_open_vault_of_the_dropped_server_shows_signed_out() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "e17s3-r10-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "e17s3-r10-b");
+    b.tick(0);
+    let v1 = b.v;
+    let work = b.dir.join("Work.larsalvault");
+    std::fs::copy(WORK, &work).unwrap();
+    let v2 = b.s.open(work.display().to_string()).unwrap();
+    let r = b.s.unlock(v2, Some("demo-pass-8".into()), None).unwrap();
+    assert_eq!(r, crate::session::UnlockResult::Unlocked);
+    b.s.sync_put_vault(v2, address.clone()).unwrap();
+    b.tick(61_000);
+    let status = |v: u64| b.s.sync_state(v).map(|s| s.status);
+    assert_eq!(status(v2), Some(SyncStatus::Synced));
+    assert_eq!(b.s.sync_with(|i| i.state.links.len()), 2);
+    let entry =
+        b.s.sync_with(|i| i.state.servers[0].account.clone().unwrap());
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+
+    b.s.sync_now(v1).unwrap();
+    let states = b.tick(0);
+    assert_eq!(b.s.sync_with(|i| i.state.links.len()), 0, "the drop");
+    let of = |states: &[SyncState], v: u64| {
+        states
+            .iter()
+            .find(|s| s.vault == v)
+            .cloned()
+            .unwrap_or_else(|| panic!("vault {v} not in the tick: {states:?}"))
+    };
+    for v in [v1, v2] {
+        let s = of(&states, v);
+        assert_eq!(s.status, SyncStatus::SignedOut, "{s:?}");
+        assert_eq!(ids(&s), ["MSG-SYNC-SIGNED-OUT"]);
+        assert_eq!(s.server, address);
+    }
+    assert!(of(&states, v1).alert, "v1's Sync now");
+    assert_eq!(status(v1), Some(SyncStatus::SignedOut));
+    assert_eq!(status(v2), Some(SyncStatus::SignedOut));
+
+    let run = of(&states, v2).run;
+    b.s.sync_now(v2).unwrap();
+    let states = b.tick(0);
+    let s = of(&states, v2);
+    assert_eq!(s.status, SyncStatus::SignedOut, "Sync now of v2");
+    assert_eq!(ids(&s), ["MSG-SYNC-SIGNED-OUT"]);
+    assert!(s.alert && s.run > run, "the box again: {s:?}");
+    let later = b.tick(61_000);
+    assert_eq!(of(&later, v2).status, SyncStatus::SignedOut);
+    assert!(!of(&later, v2).alert || of(&later, v2).run == s.run);
+    assert_eq!(status(v2), Some(SyncStatus::SignedOut));
+}
+
+/// E17-S3 round 2, R10: a drop the server's vault list caused (no run of
+/// the vault) also leaves the open linked vault showing Signed out, in the
+/// tick and in `sync_state`, and its Sync now shows the box.
+#[test]
+fn e17s3_r10_a_drop_at_the_list_shows_the_open_vault_signed_out() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "e17s3-r10-list-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "e17s3-r10-list-b");
+    b.tick(0);
+    assert_eq!(b.status(), Some(SyncStatus::Synced));
+    let entry =
+        b.s.sync_with(|i| i.state.servers[0].account.clone().unwrap());
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+    assert!(b.s.sync_server_vaults(address.clone()).is_err());
+    assert!(b.s.sync_with(|i| i.state.links.is_empty()), "the drop");
+    assert_eq!(b.status(), Some(SyncStatus::SignedOut));
+    let states = b.tick(0);
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0].status, SyncStatus::SignedOut);
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-SIGNED-OUT"]);
+    assert_eq!(states[0].server, address);
+    let run = states[0].run;
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    assert_eq!(states[0].status, SyncStatus::SignedOut);
+    assert!(states[0].alert && states[0].run > run, "{states:?}");
+}
+
+/// A scripted server that serves `copy` (version 6) and answers the first
+/// upload, and every sign-in after it, 401: the run that merged `copy`
+/// meets ruling (4)'s drop (the call 401, the fresh sign-in 401).
+fn refusing_after_the_put(copy: Vec<u8>) -> Scripted {
+    use larsal_sync::test_server::Response;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let put = AtomicBool::new(false);
+    let refused = || Response::new(401, br#"{"error":"unauthorized"}"#);
+    Scripted::new(move |r| match r.path.as_str() {
+        "/v1/signin/challenge" => Response::new(
+            200,
+            format!(
+                "{{\"nonce\":\"{}\",\"expires\":4000000000}}",
+                larsal_crypto::base64::encode(larsal_crypto::base64::Form::Url, &[1; 32])
+            )
+            .as_bytes(),
+        ),
+        "/v1/signin" if put.load(Ordering::SeqCst) => refused(),
+        "/v1/signin" => Response::new(
+            200,
+            format!(
+                "{{\"token\":\"{}\",\"idle_seconds\":900,\"expires\":4000000000}}",
+                larsal_crypto::base64::encode(larsal_crypto::base64::Form::Url, &[2; 32])
+            )
+            .as_bytes(),
+        ),
+        _ if r.method == "GET" => Response::new(200, &copy).with("ETag", "\"6\""),
+        _ => {
+            put.store(true, Ordering::SeqCst);
+            refused()
+        }
+    })
+}
+
+/// E17-S3 round 3, the lead's ruling R1 (C2R2-01): the open vault `a`
+/// (linked by hand to `server`, which serves an older or weaker copy) runs
+/// at Sync now; its merge saves and its upload meets the drop. The run
+/// that dropped keeps its own report: the tick and `sync_state` show
+/// Signed out with `want` kept beside `MSG-SYNC-SIGNED-OUT`, and the box.
+fn a_dropping_run_keeps(a: &Mac, server: &Scripted, want: &str) {
+    add_scripted(a, server);
+    link_to(a, &server.address(), [0; 32]);
+    a.s.sync_now(a.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(server.count("PUT"), 1, "the merged result went up once");
+    assert!(
+        a.s.sync_with(|i| i.state.links.is_empty()),
+        "the run dropped"
+    );
+    let st = a.s.sync_state(a.v).unwrap();
+    assert_eq!(states.len(), 1, "{states:?}");
+    for s in [&states[0], &st] {
+        assert_eq!(s.status, SyncStatus::SignedOut, "{s:?}");
+        assert_eq!(ids(s), [want, "MSG-SYNC-SIGNED-OUT"], "{s:?}");
+        assert!(s.alert, "{s:?}");
+        assert_eq!(s.server, server.address());
+    }
+}
+
+/// E17-S3 round 3, R1 (C2R2-01), Checker 2's probe
+/// `c2r2_probe_a_dropping_run_keeps_its_went_back_warning`: a local rename
+/// makes the vault newer than the server's copy, GET answers an older copy
+/// (`MSG-SYNC-WENT-BACK`), the merge saves, the PUT gets 401 and the fresh
+/// sign-in 401. The warning stays beside Signed out. Round 2's mark of the
+/// dropping run's own vault (`left`, so its report was not kept) makes it
+/// red.
+#[test]
+fn e17s3_r3_r1_c2r2_01_a_dropping_run_keeps_its_went_back_warning() {
+    let a = Mac::new("r3-r1-wentback", true);
+    let old = resaved_keyed(PASSWORD, |_| {});
+    let t = a.titles();
+    a.rename(&t[0], "Newer than the old file");
+    let server = refusing_after_the_put(old);
+    a_dropping_run_keeps(&a, &server, "MSG-SYNC-WENT-BACK");
+    assert!(a.titles().contains(&"Newer than the old file".to_owned()));
+}
+
+/// E17-S3 round 3, R1 (C2R2-01) with `MSG-SYNC-WEAKER` (the same messages
+/// vector): the server's copy has Argon2id 16 MiB, this Mac's file and
+/// sync state 64 MiB with newer settings (SYN-03 T12's "older" run, so the
+/// merge keeps 64 MiB and uploads); the PUT and the fresh sign-in get 401.
+#[test]
+fn e17s3_r3_r1_c2r2_01_a_dropping_run_keeps_its_weaker_warning() {
+    use larsal_model::{Argon2Kind, Kdf, Time};
+    let argon = |memory_kib| Kdf::Argon2 {
+        kind: Argon2Kind::Id,
+        iterations: 2,
+        memory_kib,
+        lanes: 2,
+    };
+    let settings = Time::from_unix(1_000_000_000).unwrap();
+    let mut a = Mac::new("r3-r1-weaker", false);
+    let path = a.dir.join("Personal.larsalvault");
+    let own = resaved(PASSWORD, |v| {
+        v.encryption.kdf = argon(65_536);
+        v.meta.settings_changed = settings;
+    });
+    std::fs::write(&path, own).unwrap();
+    a.open(&path);
+    let copy = resaved_keyed(PASSWORD, |v| {
+        v.encryption.kdf = argon(16_384);
+        v.meta.settings_changed = Time(settings.0 - 100);
+    });
+    let server = refusing_after_the_put(copy);
+    a_dropping_run_keeps(&a, &server, "MSG-SYNC-WEAKER");
+}
+
+/// E17-S3 round 3, R1: a 60-second run (not Sync now) that drops shows its
+/// box, measured against the vault's own last report (Synced), as round 1
+/// did. Red if the dropping run's vault is first marked Signed out by the
+/// drop and the run then compares its report with that mark (Checker 2's
+/// FIX1 shape, `&& !dropped`, gives alert false here).
+#[test]
+fn e17s3_r3_r1_a_timer_run_that_drops_shows_its_box() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, "r3-r1-timer-a");
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, "r3-r1-timer-b");
+    b.tick(0);
+    assert_eq!(b.status(), Some(SyncStatus::Synced));
+    let entry =
+        b.s.sync_with(|i| i.state.servers[0].account.clone().unwrap());
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+    let states = b.tick(61_000);
+    assert!(b.s.sync_with(|i| i.state.links.is_empty()), "the drop");
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0].status, SyncStatus::SignedOut);
+    assert_eq!(ids(&states[0]), ["MSG-SYNC-SIGNED-OUT"]);
+    assert!(states[0].alert, "the timer run's drop shows its box");
+    assert!(b.s.sync_state(b.v).unwrap().alert);
+}
+
+/// E17-S3 round 3, R2 and R3: Mac B with two servers. Server 1 holds A's
+/// account, B a second device of it (D, downloaded and linked, `b.v`);
+/// server 2 B's own account and its Work vault (`v2`). A revokes B and B's
+/// Sync now of D drops server 1's data. The Macs, the second server, its
+/// address and `v2`.
+fn dropped_beside_a_second_server(
+    tag: &str,
+) -> (LarsalServer, Mac, LarsalServer, [String; 2], u64) {
+    let app = larsal_server();
+    let address = app.address();
+    let a = first(&address, app.pin, &format!("{tag}-a"));
+    put(&a, &address);
+    let b = second(&app, &address, app.pin, &a, &format!("{tag}-b"));
+    let app2 = larsal_server();
+    let address2 = app2.address();
+    let shown = b.s.sync_fingerprint(address2.clone()).unwrap();
+    b.s.sync_add_server(address2.clone(), shown).unwrap();
+    b.s.sync_sign_up(address2.clone()).unwrap();
+    with_account_keys(&b, &address2);
+    let work = b.dir.join("Work.larsalvault");
+    std::fs::copy(WORK, &work).unwrap();
+    let v2 = b.s.open(work.display().to_string()).unwrap();
+    let r = b.s.unlock(v2, Some("demo-pass-8".into()), None).unwrap();
+    assert_eq!(r, crate::session::UnlockResult::Unlocked);
+    b.s.sync_put_vault(v2, address2.clone()).unwrap();
+    let states = b.tick(0);
+    assert!(
+        states.iter().all(|s| s.status == SyncStatus::Synced) && states.len() == 2,
+        "{states:?}"
+    );
+    let entry =
+        b.s.sync_with(|i| i.state.server(&address).unwrap().account.clone().unwrap());
+    let a_client = a.s.sync_with(|i| i.servers[&address].clone());
+    assert_eq!(
+        a_client.lock().unwrap().revoke(&entry.device),
+        Ok(client::Revoked::Done)
+    );
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    let d = states.iter().find(|s| s.vault == b.v).unwrap();
+    assert_eq!(
+        (d.status, d.server.as_str()),
+        (SyncStatus::SignedOut, address.as_str())
+    );
+    (app, b, app2, [address, address2], v2)
+}
+
+/// E17-S3 round 3, the lead's ruling R3 (C1R2-02), Checker 1's P1 R10 part:
+/// after server 1's drop, server 2's vault stays Synced in the tick and in
+/// `sync_state`, B's client of server 2 stays and server 1's goes. Then
+/// R2 (C1R2-01), P1's stale case: D, dropped from server 1, is put on
+/// server 2 and synced, its syncing stops, it is locked and unlocked: no
+/// Signed out for server 1, no `MSG-SYNC-SIGNED-OUT`, no box. Mutants
+/// R10-ALLSERVERS (the drop marks every linked open vault, any server) and
+/// R2-CLEARS (no clear of the mark) make it red.
+#[test]
+fn e17s3_r3_r2_r3_c1r2_01_02_the_drop_marks_only_its_server_and_a_new_link_clears_it() {
+    let (_app, b, _app2, [address, address2], v2) = dropped_beside_a_second_server("r3-r2r3");
+    let states = b.s.sync_tick();
+    let two = states.iter().find(|s| s.vault == v2).unwrap();
+    assert_eq!(two.status, SyncStatus::Synced, "{states:?}");
+    assert_eq!(two.server, address2);
+    assert_eq!(
+        b.s.sync_state(v2).map(|s| s.status),
+        Some(SyncStatus::Synced)
+    );
+    b.s.sync_with(|i| {
+        assert!(!i.servers.contains_key(&address), "B's client of server 1");
+        assert!(i.servers.contains_key(&address2), "B's client of server 2");
+        assert!(i.state.server(&address2).unwrap().account.is_some());
+        assert!(i.state.links.iter().all(|l| l.server == address2));
+    });
+
+    let put2 = b.s.sync_put_vault(b.v, address2.clone()).unwrap();
+    assert_eq!(put2.status, SyncStatus::Synced);
+    b.tick(0);
+    b.s.sync_stop(b.v).unwrap();
+    b.s.lock(b.v).unwrap();
+    assert!(b.unlocks(PASSWORD));
+    let states = b.tick(0);
+    assert!(
+        states.iter().all(|s| s.vault != b.v),
+        "a vault linked nowhere shows server 1's drop: {states:?}"
+    );
+    assert!(b.s.sync_state(b.v).is_none());
+}
+
+/// E17-S3 round 3, R2 (C1R2-01): the put's clear alone. D, dropped from
+/// server 1 and put on server 2, is saved as a new file (Save As: the new
+/// file has no link); its Sync now shows nothing of server 1's drop. Red
+/// when the put does not clear the mark (the stop's clear is never reached).
+#[test]
+fn e17s3_r3_r2_c1r2_01_a_put_clears_the_drop_mark() {
+    let (_app, b, _app2, [_, address2], _v2) = dropped_beside_a_second_server("r3-r2-put");
+    b.s.sync_put_vault(b.v, address2).unwrap();
+    b.tick(0);
+    let moved = b.dir.join("Moved.larsalvault");
+    b.s.save_as(b.v, moved.display().to_string()).unwrap();
+    b.s.sync_now(b.v).unwrap();
+    let states = b.tick(0);
+    assert!(
+        states.iter().all(|s| s.vault != b.v),
+        "the new file shows server 1's drop: {states:?}"
+    );
+    assert!(b.s.sync_state(b.v).is_none());
+}
+
+/// E17-S3 round 3, R3 (Checker 1's R10-ASKALL): a vault that is not running
+/// gets no box when another call drops its server. The vault's first run
+/// meets one refused sign-in (no drop: Signed out, its box); Sync now is
+/// pressed; before the run, the server's vault list meets the second
+/// refused sign-in and drops. The vault shows Signed out with no new box
+/// (its report repeats); its own run (the Sync now) shows the box. Red when
+/// the drop gives the box to every vault whose Sync now waits.
+#[test]
+fn e17s3_r3_r3_a_vault_not_running_gets_no_box_at_anothers_drop() {
+    use larsal_sync::test_server::Response;
+    let a = Mac::new("r3-r3-askall", true);
+    let server = Scripted::new(|r| match r.path.as_str() {
+        "/v1/signin/challenge" => Response::new(
+            200,
+            format!(
+                "{{\"nonce\":\"{}\",\"expires\":4000000000}}",
+                larsal_crypto::base64::encode(larsal_crypto::base64::Form::Url, &[1; 32])
+            )
+            .as_bytes(),
+        ),
+        _ => Response::new(401, br#"{"error":"unauthorized"}"#),
+    });
+    add_scripted(&a, &server);
+    link_to(&a, &server.address(), [0; 32]);
+    a.s.sync_now(a.v).unwrap();
+    let first = a.tick(0);
+    assert_eq!(first[0].status, SyncStatus::SignedOut, "{first:?}");
+    assert!(first[0].alert);
+    assert_eq!(
+        a.s.sync_with(|i| i.state.links.len()),
+        1,
+        "one refusal drops nothing"
+    );
+    a.s.sync_now(a.v).unwrap();
+    assert!(a.s.sync_server_vaults(server.address()).is_err());
+    assert!(
+        a.s.sync_with(|i| i.state.links.is_empty()),
+        "the second refusal drops"
+    );
+    let st = a.s.sync_state(a.v).unwrap();
+    assert_eq!(st.status, SyncStatus::SignedOut);
+    assert_eq!(ids(&st), ["MSG-SYNC-SIGNED-OUT"]);
+    assert!(!st.alert, "not running: no box at the list's drop: {st:?}");
+    let later = a.tick(0);
+    assert!(
+        later[0].alert && later[0].run > st.run,
+        "its Sync now: {later:?}"
+    );
+}
+
+/// A scripted server's sign-in challenge (a fixed nonce).
+fn challenge() -> larsal_sync::test_server::Response {
+    larsal_sync::test_server::Response::new(
+        200,
+        format!(
+            "{{\"nonce\":\"{}\",\"expires\":4000000000}}",
+            larsal_crypto::base64::encode(larsal_crypto::base64::Form::Url, &[1; 32])
+        )
+        .as_bytes(),
+    )
+}
+
+/// A scripted server's passed sign-in (a fixed token).
+fn signed_in() -> larsal_sync::test_server::Response {
+    larsal_sync::test_server::Response::new(
+        200,
+        format!(
+            "{{\"token\":\"{}\",\"idle_seconds\":900,\"expires\":4000000000}}",
+            larsal_crypto::base64::encode(larsal_crypto::base64::Form::Url, &[2; 32])
+        )
+        .as_bytes(),
+    )
+}
+
+/// E17-S3 round 4, the lead's ruling R4-1 (C2R3-01), Checker 2's probe
+/// `c2r3_probe_a_second_vaults_drop_in_the_same_tick_keeps_a_went_back`:
+/// two open vaults linked to one server run in one tick (Sync now on each,
+/// in id order, as after a wake). A (newer here) is served an older copy:
+/// it merges, saves, uploads (200) and reports `MSG-SYNC-WENT-BACK` with
+/// its box. B's GET then gets 401 and its fresh sign-in 401: B's run drops,
+/// and the drop marks A Signed out. A's warning and its box reach the
+/// tick's states beside `MSG-SYNC-SIGNED-OUT`. Red when `signed_out`
+/// replaces the vault's report again.
+#[test]
+fn e17s3_r4_1_c2r3_01_a_second_vaults_drop_in_the_same_tick_keeps_a_went_back() {
+    use larsal_sync::test_server::Response;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let a = Mac::new("r4-1-tick-a", true);
+    let old = resaved_keyed(PASSWORD, |_| {});
+    let t = a.titles();
+    a.rename(&t[0], "Newer than the old file");
+    let mut b = Mac {
+        dir: TempDir::new("sync-r4-1-tick-b"),
+        s: a.s.clone(),
+        v: 0,
+        clock: a.clock.clone(),
+    };
+    let path = b.dir.join("Personal.larsalvault");
+    std::fs::copy(DEMO, &path).unwrap();
+    b.open(&path);
+    assert!(a.v < b.v, "A runs first");
+    let gets = AtomicUsize::new(0);
+    let refusing = Arc::new(AtomicBool::new(false));
+    let no = refusing.clone();
+    let server = Scripted::new(move |r| match (r.method.as_str(), r.path.as_str()) {
+        (_, "/v1/signin/challenge") => challenge(),
+        (_, "/v1/signin") if no.load(Ordering::SeqCst) => {
+            Response::new(401, br#"{"error":"unauthorized"}"#)
+        }
+        (_, "/v1/signin") => signed_in(),
+        ("GET", _) if gets.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Response::new(200, &old).with("ETag", "\"6\"")
+        }
+        ("GET", _) => {
+            no.store(true, Ordering::SeqCst);
+            Response::new(401, br#"{"error":"unauthorized"}"#)
+        }
+        _ => Response::new(200, b"{}").with("ETag", "\"7\""),
+    });
+    add_scripted(&a, &server);
+    link_to(&a, &server.address(), [0; 32]);
+    link_to(&b, &server.address(), [0; 32]);
+    a.s.sync_now(a.v).unwrap();
+    a.s.sync_now(b.v).unwrap();
+    let states = a.tick(0);
+    assert_eq!(server.count("PUT"), 1, "A merged and uploaded");
+    assert!(refusing.load(Ordering::SeqCst));
+    assert!(
+        a.s.sync_with(|i| i.state.links.is_empty()),
+        "B's run dropped"
+    );
+    let of = |v: u64| {
+        states
+            .iter()
+            .find(|s| s.vault == v)
+            .unwrap_or_else(|| panic!("vault {v} not in the tick: {states:?}"))
+    };
+    let st = a.s.sync_state(a.v).unwrap();
+    for s in [of(a.v), &st] {
+        assert_eq!(s.status, SyncStatus::SignedOut, "{s:?}");
+        assert_eq!(
+            ids(s),
+            ["MSG-SYNC-WENT-BACK", "MSG-SYNC-SIGNED-OUT"],
+            "{s:?}"
+        );
+        assert!(s.alert, "A's box: {s:?}");
+        assert_eq!(s.server, server.address());
+    }
+    let sb = of(b.v);
+    assert_eq!(sb.status, SyncStatus::SignedOut, "{sb:?}");
+    assert_eq!(ids(sb), ["MSG-SYNC-SIGNED-OUT"], "{sb:?}");
+    let later = a.tick(61_000);
+    assert!(
+        later.iter().all(|s| s.vault != a.v || s.run == st.run),
+        "a later tick raises nothing new: {later:?}"
+    );
+    assert!(a.titles().contains(&"Newer than the old file".to_owned()));
+}
+
+/// E17-S3 round 4, R4-2 (C2R3-02), Checker 2's probe
+/// `c2r3_probe_a_dropping_run_left_by_an_unlock_shows_signed_out`: the
+/// vault's first run is Synced. Its second run (Sync now) has its GET
+/// answered 401 and, while that GET is answered, the vault is locked and
+/// unlocked (SYN-03 T61: the run is left); the fresh sign-in is answered
+/// 401, so the run drops. The vault shows Signed out for that server with
+/// its box, in the tick and in `sync_state`, and still after the run the
+/// unlock asked for. Red when the left run's vault is not marked (round
+/// 3's filter, `Some(id) != run` alone).
+#[test]
+fn e17s3_r4_2_c2r3_02_a_dropping_run_left_by_an_unlock_shows_signed_out() {
+    use larsal_sync::test_server::Response;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let a = Mac::new("r4-2-left-drop", true);
+    let gets = Arc::new(AtomicUsize::new(0));
+    let g = gets.clone();
+    let hook = Mutex::new(Some((a.s.clone(), a.v)));
+    let server = Scripted::new(move |r| match (r.method.as_str(), r.path.as_str()) {
+        (_, "/v1/signin/challenge") => challenge(),
+        (_, "/v1/signin") if g.load(Ordering::SeqCst) >= 2 => {
+            Response::new(401, br#"{"error":"unauthorized"}"#)
+        }
+        (_, "/v1/signin") => signed_in(),
+        ("GET", _) if g.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Response::new(304, b"").with("ETag", "\"5\"")
+        }
+        ("GET", _) => {
+            if let Some((s, v)) = hook.lock().unwrap().take() {
+                s.lock(v).unwrap();
+                let u = s.unlock(v, Some(PASSWORD.into()), None).unwrap();
+                assert_eq!(u, crate::session::UnlockResult::Unlocked);
+            }
+            Response::new(401, br#"{"error":"unauthorized"}"#)
+        }
+        _ => Response::new(200, b"{}").with("ETag", "\"6\""),
+    });
+    add_scripted(&a, &server);
+    link_to(&a, &server.address(), [0; 32]);
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert_eq!(a.status(), Some(SyncStatus::Synced), "the first run");
+    a.s.sync_now(a.v).unwrap();
+    let second = a.tick(0);
+    assert!(
+        gets.load(Ordering::SeqCst) >= 2,
+        "the unlock ran in the GET"
+    );
+    assert!(
+        a.s.sync_with(|i| i.state.links.is_empty()),
+        "the second run dropped"
+    );
+    let st = a.s.sync_state(a.v).unwrap();
+    let s = second
+        .iter()
+        .find(|s| s.vault == a.v)
+        .unwrap_or_else(|| panic!("{second:?}"));
+    for s in [s, &st] {
+        assert_eq!(s.status, SyncStatus::SignedOut, "{s:?}");
+        assert_eq!(ids(s), ["MSG-SYNC-SIGNED-OUT"], "{s:?}");
+        assert!(s.alert, "{s:?}");
+        assert_eq!(s.server, server.address());
+    }
+    a.tick(0);
+    let after = a.s.sync_state(a.v).unwrap();
+    assert_eq!(after.status, SyncStatus::SignedOut, "{after:?}");
+    assert_eq!(after.server, server.address());
+}
+
+/// E17-S3 round 4, R4-3 (C1R3-01), Checker 1's plant
+/// `c1_plant_r3_an_adoption_clears_the_drop_mark`: the vault whose own run
+/// dropped server 1 (two refused sign-ins in a row) is then adopted by a
+/// download link of its own bytes on server 2 (planted in the state as a
+/// download leaves it: no root yet, its file, the bytes the unlock opened).
+/// The adoption ends server 1's mark; after Save As (the new file has no
+/// link) Sync now shows nothing of server 1. Red when `Inner::adopt` does
+/// not clear `Open.dropped` (R2-ADOPT).
+#[test]
+fn e17s3_r4_3_c1r3_01_an_adoption_clears_the_drop_mark() {
+    use larsal_sync::test_server::Response;
+    let a = Mac::new("r4-3-adopt", true);
+    let refusing = Scripted::new(|r| match r.path.as_str() {
+        "/v1/signin/challenge" => challenge(),
+        _ => Response::new(401, br#"{"error":"unauthorized"}"#),
+    });
+    add_scripted(&a, &refusing);
+    link_to(&a, &refusing.address(), [0; 32]);
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert_eq!(a.s.sync_with(|i| i.state.links.len()), 1, "one refusal");
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert!(a.s.sync_with(|i| i.state.links.is_empty()), "dropped");
+    assert_eq!(
+        a.s.sync_with(|i| i.vaults[&a.v].dropped.clone()),
+        Some(refusing.address())
+    );
+
+    let other = Scripted::new(|_| Response::new(503, b"{}"));
+    add_scripted(&a, &other);
+    let (sha, root) = a.s.sync_with(|i| {
+        let o = &i.vaults[&a.v];
+        (o.opened.as_ref().map(|(s, _)| *s).unwrap(), o.root)
+    });
+    link_to(&a, &other.address(), sha);
+    a.s.sync_with(|i| {
+        i.state.links[0].root = UNKNOWN_ROOT;
+        i.save().unwrap();
+    });
+    a.s.sync_now(a.v).unwrap();
+    a.tick(0);
+    assert!(
+        a.s.sync_with(|i| i.state.links.len() == 1 && i.state.links[0].root == root),
+        "adopted"
+    );
+    assert_eq!(
+        a.s.sync_with(|i| i.vaults[&a.v].dropped.clone()),
+        None,
+        "the adoption ends server 1's mark"
+    );
+    let moved = a.dir.join("Moved.larsalvault");
+    a.s.save_as(a.v, moved.display().to_string()).unwrap();
+    a.s.sync_now(a.v).unwrap();
+    let after = a.tick(0);
+    assert!(after.iter().all(|s| s.vault != a.v), "{after:?}");
+    assert!(a.s.sync_state(a.v).is_none());
 }

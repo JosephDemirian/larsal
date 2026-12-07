@@ -1,6 +1,7 @@
-//! The account and sign-in routes (SYN-04.2 to SYN-04.5, SYN-04.7, and
-//! SYN-04.8's revoke): `POST /v1/accounts`, `POST /v1/signin/challenge`,
-//! `POST /v1/signin`, `POST /v1/signout` and `DELETE /v1/devices/{id}`.
+//! The account and sign-in routes (SYN-04.2 to SYN-04.5, SYN-04.7 to
+//! SYN-04.9): `POST /v1/accounts`, `POST /v1/signin/challenge`,
+//! `POST /v1/signin`, `POST /v1/signout`, `GET /v1/devices`,
+//! `DELETE /v1/devices/{id}` and `POST /v1/devices/signout-everywhere`.
 //!
 //! No password reaches the server in any form: a Mac signs a one-time nonce
 //! with its device key and the server checks the signature with the public
@@ -23,7 +24,7 @@ use larsal_proto::limits::{
 };
 use larsal_proto::messages::{
     AccountCreate, AccountCreated, AccountId, Challenge, ChallengeRequest, DeviceId, ErrorCode,
-    Session, SignIn,
+    Session, SignIn, device_list,
 };
 use larsal_proto::signin;
 use std::sync::Arc;
@@ -156,6 +157,9 @@ pub(crate) async fn sign_in(
     let (b, now, origin) = (blobs.clone(), auth.now(), auth.origin.clone());
     let token = blocking(move || {
         b.store(|db| {
+            // E17-S3 (ruling (10) (f)): a request past its 15 minutes ends
+            // first, so its pending device cannot sign in.
+            store::sweep(db, now)?;
             let Some((bound, expires)) = store::take_challenge(db, &record.nonce)? else {
                 return Ok(None);
             };
@@ -201,16 +205,73 @@ pub(crate) async fn sign_out(caller: Caller, blobs: &Arc<Blobs>) -> Response<Bod
     }
 }
 
+/// `GET /v1/devices` (SYN-04.8): this account's devices, 200
+/// `{"devices":[{"device_id","name","added","last_seen","this_device"}]}`;
+/// `this_device` is true for the caller's device only. A pending device
+/// (E17-S3, ruling (10) (b)) is not listed. The requests past their 15
+/// minutes end first (ruling (10) (f)).
+pub(crate) async fn devices(caller: Caller, blobs: &Arc<Blobs>, auth: &Auth) -> Response<Body> {
+    let (b, now) = (blobs.clone(), auth.now());
+    let listed = blocking(move || {
+        b.store(|db| {
+            store::sweep(db, now)?;
+            store::devices(db, &caller.account, &caller.device)
+        })
+    })
+    .await;
+    match listed {
+        Ok(list) => reply(StatusCode::OK, device_list(&list)),
+        Err(e) => failed(&e),
+    }
+}
+
 /// `DELETE /v1/devices/{device_id}` (SYN-04.8): revokes a device of this
 /// account, this Mac included, with its sessions and open challenges; 204.
-/// The account's last device gets 409; another account's id or an unknown
-/// one gets 404.
-pub(crate) async fn revoke(caller: Caller, device: DeviceId, blobs: &Arc<Blobs>) -> Response<Body> {
-    let b = blobs.clone();
-    match blocking(move || b.store(|db| store::revoke(db, &caller.account, &device))).await {
+/// The account's last device gets 409; another account's id, an unknown one
+/// or a pending device's gets 404 (a pending device does not count toward
+/// the 409). The requests past their 15 minutes end first.
+pub(crate) async fn revoke(
+    caller: Caller,
+    device: DeviceId,
+    blobs: &Arc<Blobs>,
+    auth: &Auth,
+) -> Response<Body> {
+    let (b, now) = (blobs.clone(), auth.now());
+    let done = blocking(move || {
+        b.store(|db| {
+            store::sweep(db, now)?;
+            store::revoke(db, &caller.account, &device)
+        })
+    })
+    .await;
+    match done {
         Ok(Revoke::Done) => reply(StatusCode::NO_CONTENT, Vec::new()),
         Ok(Revoke::NotFound) => error(StatusCode::NOT_FOUND, ErrorCode::NotFound),
         Ok(Revoke::Last) => error(StatusCode::CONFLICT, ErrorCode::Conflict),
+        Err(e) => failed(&e),
+    }
+}
+
+/// `POST /v1/devices/signout-everywhere` (SYN-04.9): in one transaction,
+/// every session of the account goes (this one too), every other device
+/// with its open challenges, and every open approval request with the
+/// pending device its seal registered (SYN-06.11); 204. The caller signs in
+/// again with its own device key. Another account's rows are not touched.
+pub(crate) async fn sign_out_everywhere(
+    caller: Caller,
+    blobs: &Arc<Blobs>,
+    auth: &Auth,
+) -> Response<Body> {
+    let (b, now) = (blobs.clone(), auth.now());
+    let done = blocking(move || {
+        b.store(|db| {
+            store::sweep(db, now)?;
+            store::sign_out_everywhere(db, &caller.account, &caller.device)
+        })
+    })
+    .await;
+    match done {
+        Ok(()) => reply(StatusCode::NO_CONTENT, Vec::new()),
         Err(e) => failed(&e),
     }
 }

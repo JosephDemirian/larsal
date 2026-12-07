@@ -12,6 +12,8 @@
 //! server and a restore by kit. [`approval`] (E17-S2, SYN-05, SYN-06.11)
 //! is a new Mac by approval: the code compare with its commitment first,
 //! E's seal of the account secret and N's checks before it pins anything.
+//! [`drop`] (E17-S3, SYN-04.9) is this Mac's drop of its account data for
+//! a server that revoked it or signed it out everywhere.
 //!
 //! Guarantees: nothing runs by itself (no thread, no timer); the session
 //! token lives only in memory, in a `SecretString`; no reply text from the
@@ -35,6 +37,7 @@
 pub mod account;
 pub mod approval;
 pub mod client;
+pub mod drop;
 pub mod state;
 pub mod sync;
 

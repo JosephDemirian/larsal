@@ -413,8 +413,10 @@ pub async fn second_device(
 }
 
 /// [`second_device`], calling `after` with each step's name ("create",
-/// "claim", "commit", "keys", "reveal", "seal", "taken") once its reply
-/// is in, so a test can read the store between the steps.
+/// "claim", "commit", "keys", "reveal", "seal", "read", "taken") once its
+/// reply is in, so a test can read the store between the steps. "read" is
+/// N's read of the seal by the code; "taken" N's confirm with its own
+/// session (E17-S3, ruling (10) (b)).
 pub async fn second_device_with(
     s: &Running,
     approver: &Device,
@@ -540,13 +542,25 @@ pub async fn second_device_with(
         opened.expose(),
         keys.account_secret().expose()
     ));
-    after("taken");
-    sign_out(s, &e).await;
-    Device {
+    // E17-S3 (ruling (10) (b)): the read by code hands nothing over; N's
+    // device is pending until N, signed in with it, confirms.
+    after("read");
+    let n = Device {
         key,
         id: device_id,
         account,
-    }
+    };
+    let pending = bearer(&sign_in(s, &n).await);
+    let r = exchange(
+        s,
+        &request("GET", &format!("/v1/approvals/{id}"), &pending, b""),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    after("taken");
+    sign_out(s, &pending).await;
+    sign_out(s, &e).await;
+    n
 }
 
 /// E17-S1: a new account's keys, drawn with larsal-crypto, and the record

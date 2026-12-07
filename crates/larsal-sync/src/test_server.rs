@@ -327,6 +327,11 @@ impl Keep for Memory {
         map.get(label)
             .map(|s| SecretBytes::new(s.expose().to_vec()))
     }
+
+    fn remove(&self, label: &str) -> Result<(), AccountFail> {
+        self.0.lock().unwrap().remove(label);
+        Ok(())
+    }
 }
 
 /// One request as the server read it.
@@ -874,7 +879,7 @@ pub fn approve<K1: Signer, K2: Signer>(
     password: &SecretString,
     keep: &dyn Keep,
 ) -> Result<DeviceId, AccountFail> {
-    let sealed = approve_to_seal(e, n, key, clock)?;
+    let mut sealed = approve_to_seal(e, n, key, clock)?;
     sealed.finish(n, password, keep)?;
     Ok(sealed.device_id())
 }

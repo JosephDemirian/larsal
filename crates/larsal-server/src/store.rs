@@ -16,7 +16,9 @@
 //! the store holds lengths and hashes, never vault bytes (P16); it holds
 //! the SHA-256 of each session token, never a token (SYN-02.3, SYN-04.5).
 //! Revoking a device deletes its sessions (`ON DELETE CASCADE`) and its
-//! open challenges with it (SYN-04.8). A challenge row's device has no
+//! open challenges with it (SYN-04.8). E17-S3 changes no table: a device
+//! an approval row names is pending (`NOT_PENDING`), and `last_seen` is
+//! written only when its minute changes. A challenge row's device has no
 //! foreign key: SYN-04.3 stores a challenge for any device id, and
 //! SYN-02.3 puts an account id there for a recovery challenge.
 
@@ -24,7 +26,7 @@ use crate::Error;
 use larsal_proto::account::AccountKeys;
 use larsal_proto::approval::{ApprovalState, DEVICE_KEY};
 use larsal_proto::limits::{SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS};
-use larsal_proto::messages::{AccountId, DeviceId, Id, VaultId, VaultVersion};
+use larsal_proto::messages::{AccountId, DeviceId, DeviceItem, Id, VaultId, VaultVersion};
 use larsal_proto::routes::Precondition;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, OpenOptions};
@@ -425,7 +427,20 @@ pub(crate) struct Caller {
     pub(crate) device: DeviceId,
     /// The SHA-256 of the session's token: the session's key.
     pub(crate) session: [u8; 32],
+    /// E17-S3 (the lead's ruling (10) (b)): the device is pending: an
+    /// approval's seal registered it and N has not confirmed it yet. Its
+    /// session reaches only the account keys' read (`GET /v1/account/keys`)
+    /// and its own confirm (`GET /v1/approvals/{approval_id}`); every other
+    /// session route, its sign-out included, answers 403 (http.rs), and the
+    /// session lives no longer than its request (`use_session`).
+    pub(crate) pending: bool,
 }
+
+/// E17-S3: a device is pending while an approval row names it (SYN-06.11
+/// step 5's seal, before N's confirm): it is not listed, not counted as one
+/// of the account's devices and cannot be revoked by id.
+const NOT_PENDING: &str =
+    "NOT EXISTS (SELECT 1 FROM approvals WHERE approvals.device = devices.id)";
 
 /// The second of `now` as the store writes it.
 fn at(now: u64) -> Result<i64, Error> {
@@ -761,8 +776,10 @@ pub(crate) fn open_session(
 /// SYN-04.5, SYN-01.5: the session stored under `hash`, if it is live: used
 /// less than [`SESSION_IDLE_SECONDS`] ago and made less than
 /// [`SESSION_MAX_SECONDS`] ago, on the server's clock `now`. A session past
-/// either end is deleted. A live one is marked used now, and its device
-/// seen now (to the minute).
+/// either end is deleted. A live one is marked used now. Its device's
+/// `last_seen` is written only when its minute changes (SYN-04.8, E17-S3's
+/// ruling (2)): `WHERE last_seen < ?`, so a second call in the same minute
+/// writes the session's `last_used` and leaves the device row alone.
 // ponytail: one write per request; batch the marks if load ever matters.
 pub(crate) fn use_session(
     db: &mut Connection,
@@ -774,9 +791,11 @@ pub(crate) fn use_session(
         .map_err(failed)?;
     let row = tx
         .query_row(
-            "SELECT sessions.created, sessions.last_used, devices.id, devices.account \
-             FROM sessions JOIN devices ON devices.id = sessions.device \
-             WHERE sessions.hash = ?1",
+            &format!(
+                "SELECT sessions.created, sessions.last_used, devices.id, devices.account, \
+                 {NOT_PENDING} FROM sessions JOIN devices ON devices.id = sessions.device \
+                 WHERE sessions.hash = ?1"
+            ),
             [hash],
             |r| {
                 Ok((
@@ -784,14 +803,24 @@ pub(crate) fn use_session(
                     r.get::<_, i64>(1)?,
                     r.get::<_, [u8; 16]>(2)?,
                     r.get::<_, [u8; 16]>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(failed)?;
-    let Some((created, last_used, device, account)) = row else {
+    let Some((created, last_used, device, account, active)) = row else {
         return Ok(None);
     };
+    // E17-S3 round 2 (R8, C1-07, C2-06): a pending device lives as long as
+    // its request (15 minutes from step 1). Past that, its session is
+    // refused and the request ends with the device (the sweep), so no read
+    // keeps a pending session alive past its request.
+    if !active && !open_request(&tx, &device, now)? {
+        sweep_in(&tx, now)?;
+        tx.commit().map_err(failed)?;
+        return Ok(None);
+    }
     let idle_end = number(last_used)?.saturating_add(SESSION_IDLE_SECONDS);
     let end = number(created)?.saturating_add(SESSION_MAX_SECONDS);
     if now >= idle_end || now >= end {
@@ -806,7 +835,7 @@ pub(crate) fn use_session(
     )
     .map_err(failed)?;
     tx.execute(
-        "UPDATE devices SET last_seen = ?2 WHERE id = ?1",
+        "UPDATE devices SET last_seen = ?2 WHERE id = ?1 AND last_seen < ?2",
         params![&device, at(minute(now))?],
     )
     .map_err(failed)?;
@@ -815,7 +844,133 @@ pub(crate) fn use_session(
         account: AccountId::from_bytes(account),
         device: DeviceId::from_bytes(device),
         session: *hash,
+        pending: !active,
     }))
+}
+
+/// SYN-04.8: the account's devices, pending ones left out, by the time
+/// they were added; `this_device` is true for `this` only.
+pub(crate) fn devices(
+    db: &Connection,
+    account: &AccountId,
+    this: &DeviceId,
+) -> Result<Vec<DeviceItem>, Error> {
+    let mut query = db
+        .prepare(&format!(
+            "SELECT id, name, added, last_seen FROM devices WHERE account = ?1 AND \
+             {NOT_PENDING} ORDER BY added, id"
+        ))
+        .map_err(failed)?;
+    let rows = query
+        .query_map([account.as_bytes()], |r| {
+            Ok((
+                r.get::<_, [u8; 16]>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(failed)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, added, last_seen) = row.map_err(failed)?;
+        let device_id = DeviceId::from_bytes(id);
+        out.push(DeviceItem {
+            device_id,
+            name,
+            added: number(added)?,
+            last_seen: number(last_seen)?,
+            this_device: device_id == *this,
+        });
+    }
+    Ok(out)
+}
+
+/// SYN-04.9 in one transaction (SYN-02's transaction rule): every open
+/// approval request of `account` ends (with any pending device its seal
+/// registered, SYN-06.11), every session of the account goes, this one
+/// included, and every device but `this` goes with its open challenges.
+/// Another account's rows are not touched.
+pub(crate) fn sign_out_everywhere(
+    db: &mut Connection,
+    account: &AccountId,
+    this: &DeviceId,
+) -> Result<(), Error> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    let open: Vec<[u8; 16]> = {
+        let mut q = tx
+            .prepare("SELECT id FROM approvals WHERE account = ?1")
+            .map_err(failed)?;
+        q.query_map([account.as_bytes()], |r| r.get(0))
+            .map_err(failed)?
+            .collect::<Result<_, _>>()
+            .map_err(failed)?
+    };
+    for id in open {
+        end(&tx, &Id::from_bytes(id))?;
+    }
+    let (a, me) = (account.as_bytes(), this.as_bytes());
+    tx.execute(
+        "DELETE FROM sessions WHERE device IN (SELECT id FROM devices WHERE account = ?1)",
+        [a],
+    )
+    .map_err(failed)?;
+    tx.execute(
+        "DELETE FROM challenges WHERE device IN \
+         (SELECT id FROM devices WHERE account = ?1 AND id != ?2)",
+        [a, me],
+    )
+    .map_err(failed)?;
+    tx.execute(
+        "DELETE FROM devices WHERE account = ?1 AND id != ?2",
+        [a, me],
+    )
+    .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
+/// E17-S3 (the lead's ruling (10) (f)): ends every approval request past
+/// its 15 minutes on the server's clock `now`, as [`end_approval`] does,
+/// with the pending device its seal registered, in one transaction. Run at
+/// the server's start, at each sign-in, at the start of every approval
+/// route and of the device routes.
+pub(crate) fn sweep(db: &mut Connection, now: u64) -> Result<(), Error> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    sweep_in(&tx, now)?;
+    tx.commit().map_err(failed)
+}
+
+/// Whether the approval that registered the pending `device` is still open
+/// on the clock `now` (its `expires` is later).
+fn open_request(db: &Connection, device: &[u8; 16], now: u64) -> Result<bool, Error> {
+    db.query_row(
+        "SELECT 1 FROM approvals WHERE device = ?1 AND expires > ?2",
+        params![device, at(now)?],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(failed)
+}
+
+fn sweep_in(db: &Connection, now: u64) -> Result<(), Error> {
+    let ended: Vec<[u8; 16]> = {
+        let mut q = db
+            .prepare("SELECT id FROM approvals WHERE expires <= ?1")
+            .map_err(failed)?;
+        q.query_map([at(now)?], |r| r.get(0))
+            .map_err(failed)?
+            .collect::<Result<_, _>>()
+            .map_err(failed)?
+    };
+    for old in ended {
+        end(db, &Id::from_bytes(old))?;
+    }
+    Ok(())
 }
 
 /// SYN-04.7: deletes the session stored under `hash`.
@@ -846,9 +1001,11 @@ pub(crate) fn revoke(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
+    // E17-S3 (ruling (10) (b)): a pending device is no device of the
+    // account here: its id gets 404, and it does not count toward the 409.
     let mine = tx
         .query_row(
-            "SELECT 1 FROM devices WHERE id = ?1 AND account = ?2",
+            &format!("SELECT 1 FROM devices WHERE id = ?1 AND account = ?2 AND {NOT_PENDING}"),
             [device.as_bytes(), account.as_bytes()],
             |_| Ok(()),
         )
@@ -859,7 +1016,7 @@ pub(crate) fn revoke(
     }
     let count: i64 = tx
         .query_row(
-            "SELECT count(*) FROM devices WHERE account = ?1",
+            &format!("SELECT count(*) FROM devices WHERE account = ?1 AND {NOT_PENDING}"),
             [account.as_bytes()],
             |r| r.get(0),
         )
@@ -994,18 +1151,7 @@ pub(crate) fn create_approval(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
-    let ended: Vec<[u8; 16]> = {
-        let mut q = tx
-            .prepare("SELECT id FROM approvals WHERE expires <= ?1")
-            .map_err(failed)?;
-        q.query_map([at(now)?], |r| r.get(0))
-            .map_err(failed)?
-            .collect::<Result<_, _>>()
-            .map_err(failed)?
-    };
-    for old in ended {
-        end(&tx, &Id::from_bytes(old))?;
-    }
+    sweep_in(&tx, now)?;
     let added = tx
         .execute(
             "INSERT INTO approvals (id, account, code_hash, expires) VALUES (?1, ?2, ?3, ?4) \
@@ -1089,8 +1235,9 @@ fn end(db: &Connection, id: &Id) -> Result<(), Error> {
     Ok(())
 }
 
-/// SYN-06.11 step 6: N has read the seal; the request is done and its row
-/// goes, the device it registered stays.
+/// SYN-06.11 step 6 (E17-S3, ruling (10) (b)): N confirmed after its last
+/// check, with the pending device's session; the request is done and its
+/// row goes, and the device it registered is no longer pending.
 pub(crate) fn hand_over(db: &Connection, id: &Id) -> Result<(), Error> {
     db.execute(
         "DELETE FROM approvals WHERE id = ?1 AND state = ?2",

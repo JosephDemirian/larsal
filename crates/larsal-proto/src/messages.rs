@@ -265,6 +265,79 @@ pub fn read_vault_list(bytes: &[u8]) -> Result<Vec<VaultVersion>, Error> {
         .collect()
 }
 
+/// One device of the account as `GET /v1/devices` names it (SYN-04.8):
+/// `{"device_id","name","added","last_seen","this_device"}`. `added` and
+/// `last_seen` are seconds since 1970 (UTC) on the server's clock;
+/// `last_seen` is kept to the minute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceItem {
+    /// The device's id.
+    pub device_id: DeviceId,
+    /// Its name ([`device_name_ok`]).
+    pub name: String,
+    /// When it was registered.
+    pub added: u64,
+    /// The minute of its last session use.
+    pub last_seen: u64,
+    /// True for the device of the session that asked, only.
+    pub this_device: bool,
+}
+
+impl DeviceItem {
+    fn value(&self) -> Value {
+        larsal_model::json!({
+            "device_id": self.device_id.to_string(),
+            "name": self.name.as_str(),
+            "added": self.added,
+            "last_seen": self.last_seen,
+            "this_device": self.this_device
+        })
+    }
+
+    fn of(map: &Map) -> Result<Self, Error> {
+        let name = text(map, "name")?;
+        if !device_name_ok(name) {
+            return Err(Error::Invalid("name"));
+        }
+        Ok(Self {
+            device_id: id(map, "device_id")?,
+            name: name.to_owned(),
+            added: number(map, "added")?,
+            last_seen: number(map, "last_seen")?,
+            this_device: map
+                .get("this_device")
+                .ok_or(Error::Missing("this_device"))?
+                .as_bool()
+                .ok_or(Error::Invalid("this_device"))?,
+        })
+    }
+}
+
+/// The device list, `{"devices":[…]}`, in the order given (SYN-04.8).
+#[must_use]
+pub fn device_list(devices: &[DeviceItem]) -> Vec<u8> {
+    let items: Vec<Value> = devices.iter().map(DeviceItem::value).collect();
+    write(&larsal_model::json!({"devices": items}))
+}
+
+/// Reads the device list (the client, SYN-04.8, SYN-01.10): at most
+/// [`MAX_JSON`] bytes, checked first. Untrusted bytes; never panics.
+///
+/// # Errors
+/// As [`read_record`], or `devices` missing, not an array, or an item that
+/// is not a valid device record (a name [`device_name_ok`] refuses
+/// included).
+pub fn read_device_list(bytes: &[u8]) -> Result<Vec<DeviceItem>, Error> {
+    let map = read_record(bytes, MAX_JSON)?;
+    map.get("devices")
+        .ok_or(Error::Missing("devices"))?
+        .as_array()
+        .ok_or(Error::Invalid("devices"))?
+        .iter()
+        .map(|item| DeviceItem::of(item.as_object().ok_or(Error::Invalid("devices"))?))
+        .collect()
+}
+
 /// True when `name` is a device name Larsal takes (SYN-04.2, SYN-02.3): 1 to
 /// 64 Unicode scalar values, none in the Unicode category Cc (U+0000 to
 /// U+001F and U+007F to U+009F, which is what `char::is_control` tests).
@@ -1006,5 +1079,66 @@ mod tests {
             VaultVersion::read(short.as_bytes()),
             Err(Error::Invalid("id"))
         );
+    }
+
+    /// SYN-04.8, SYN-01.8: each device of the list holds its five fields and
+    /// nothing else, and the client reads the list back; a missing field, a
+    /// flag that is not a boolean, a name SYN-04.2 refuses, an id that is not
+    /// 32 lowercase hex digits or a list that is not an array is refused.
+    #[test]
+    fn syn04_8_t11_device_list_record_written_and_read() {
+        let one = DeviceItem {
+            device_id: Id::from_bytes([1; 16]),
+            name: "Mac".to_owned(),
+            added: 1_800_000_000,
+            last_seen: 1_800_000_060,
+            this_device: true,
+        };
+        let two = DeviceItem {
+            device_id: Id::from_bytes([2; 16]),
+            name: "Mac 2".to_owned(),
+            this_device: false,
+            ..one.clone()
+        };
+        let list = device_list(&[one.clone(), two.clone()]);
+        let map = read_record(&list, MAX_JSON).unwrap();
+        let items = map.get("devices").unwrap().as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let mut keys: Vec<&str> = item
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|k| k.as_ref())
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["added", "device_id", "last_seen", "name", "this_device"]
+            );
+        }
+        assert_eq!(read_device_list(&list).unwrap(), vec![one, two]);
+        assert_eq!(read_device_list(br#"{"devices":[]}"#).unwrap(), vec![]);
+        let good = concat!(
+            r#"{"devices":[{"added":1,"device_id":"01010101010101010101010101010101","#,
+            r#""last_seen":0,"name":"Mac","this_device":false}]}"#
+        );
+        assert!(read_device_list(good.as_bytes()).is_ok());
+        for (from, to) in [
+            (r#""this_device":false"#, r#""this_device":0"#),
+            (r#""this_device":false"#, r#""x":false"#),
+            (r#""name":"Mac""#, r#""name":"""#),
+            (r#""name":"Mac""#, r#""name":"M\nc""#),
+            (r#""device_id":"0101"#, r#""device_id":"0X01"#),
+            (r#""added":1"#, r#""added":-1"#),
+            (r#""devices":[{"#, r#""devices":{"a":{"#),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{to}");
+            assert!(read_device_list(bad.as_bytes()).is_err(), "{to}");
+        }
+        assert!(read_device_list(br#"{"vaults":[]}"#).is_err());
+        let over = format!("{good}{}", " ".repeat(MAX_JSON));
+        assert_eq!(read_device_list(over.as_bytes()), Err(Error::TooLarge));
     }
 }

@@ -812,6 +812,7 @@ fn syn06_8_t18_after_a_restart_this_mac_signs_and_opens_with_no_password() {
             label: state::part_label(c.address(), vault),
         }],
         retired: std::collections::BTreeMap::new(),
+        dropping: Vec::new(),
     };
     let folder = scratch("state");
     let path = folder.0.join("sync-state.json");
@@ -997,6 +998,7 @@ fn syn06_12_t13_e17s1_the_kit_and_the_password_restore_into_an_empty_demo_app_st
         links: vec![l],
         parts: Vec::new(),
         retired: std::collections::BTreeMap::new(),
+        dropping: Vec::new(),
     };
     state.save(&state_path).unwrap();
     assert_eq!(State::load(&state_path).unwrap(), state);
@@ -1411,6 +1413,7 @@ fn syn02_t14_cry05_t29_no_secret_in_any_stored_byte_after_a_full_run() {
                 label: state::part_label(c.address(), vault),
             }],
             retired: std::collections::BTreeMap::new(),
+            dropping: Vec::new(),
         };
         let path = folder.0.join(format!("mac-{name}.json"));
         s.save(&path).unwrap();

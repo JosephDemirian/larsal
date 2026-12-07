@@ -25,6 +25,9 @@
 //!   key whose public key equals the stored one, so a key another program
 //!   planted under the label can only stop sign-in, never sign in as this
 //!   Mac.
+//! - E17-S3: [`DeviceKey::remove`] deletes the one key `open` would take,
+//!   by its exact label and the stored public key, when this Mac drops its
+//!   account data for a server (SYN-04.9).
 //! - `DeviceKey::test_seam` (tests only): a software key in memory that no
 //!   keychain holds (`kSecAttrIsPermanent` false, no keychain named), so no
 //!   test touches a real keychain (LD-317 (2)).
@@ -165,6 +168,25 @@ impl DeviceKey {
         Self::pick(find(store, label)?, public)
     }
 
+    /// E17-S3 (SYN-04.9, the lead's ruling (6)): deletes from `store` the
+    /// private key named exactly `label` whose public key is `public`, the
+    /// one the local state held; a key under the label with another public
+    /// key stays. None there is done (a drop that a restart finishes).
+    ///
+    /// # Errors
+    /// [`KeyError::Os`] when macOS refuses the search or the delete.
+    pub fn remove(
+        store: Store,
+        label: &str,
+        public: &[u8; PUBLIC_KEY_LEN],
+    ) -> Result<(), KeyError> {
+        match Self::pick(find(store, label)?, public) {
+            Ok(Self(key)) => removed(key.delete().err().map_or(0, |e| e.code())),
+            Err(KeyError::Missing) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The first of `keys` whose public key is `public`.
     fn pick(
         keys: impl IntoIterator<Item = SecKey>,
@@ -260,19 +282,40 @@ pub fn part_get(label: &str) -> Result<SecretBytes, KeyError> {
     }
 }
 
-/// Removes the key-file part under `label`; none there is no error.
+/// Removes the key-file part under `label`; none there is no error. E17-S3
+/// round 2 (R1, C2-01): macOS's status of the delete is read, so a refused
+/// delete is never taken for a removal; the item's secret is not read.
 ///
 /// # Errors
 /// [`KeyError::Os`] when macOS refuses.
 pub fn part_remove(label: &str) -> Result<(), KeyError> {
-    let keychain = SecKeychain::default().map_err(|e| os(e.code()))?;
-    match keychain.find_generic_password(PART_SERVICE, label) {
-        Ok((_, item)) => {
-            item.delete();
-            Ok(())
-        }
-        Err(e) if e.code() == NOT_FOUND => Ok(()),
-        Err(e) => Err(os(e.code())),
+    removed(crate::macos::keychain::generic_password_delete(
+        PART_SERVICE,
+        label,
+    ))
+}
+
+/// E17-S3 round 2 (R1, C2-01): a keychain delete's status as a removal:
+/// `errSecSuccess` and `errSecItemNotFound` (none there) removed it; any
+/// other status is macOS's refusal, so the caller keeps what it would
+/// forget (a drop keeps its record and tries again).
+fn removed(status: i32) -> Result<(), KeyError> {
+    match status {
+        0 | NOT_FOUND => Ok(()),
+        refused => Err(os(refused)),
+    }
+}
+
+/// E17-S3 round 3 (R5, C2R2-02): a step of `generic_password_delete`
+/// (`SecKeychainCopyDefault`, `SecKeychainFindGenericPassword`) that gave
+/// `status` and a result reference (`null` when none). A failed step is that
+/// status, never 0; a status of 0 with no result is `errSecParam` (-50).
+/// `Ok` goes on to the next step.
+pub(crate) fn delete_step(status: i32, null: bool) -> Result<(), i32> {
+    match (status, null) {
+        (0, false) => Ok(()),
+        (0, true) => Err(-50),
+        (refused, _) => Err(refused),
     }
 }
 
@@ -404,6 +447,114 @@ mod tests {
         assert!(!body("pub fn make(").contains("find("));
     }
 
+    /// E17-S3, the lead's ruling (6): the drop's one delete of a device key
+    /// is the key named exactly `label` (the keychain search by label, never
+    /// a prefix) that `pick` takes, the one whose public key is the stored
+    /// one; a planted key under the label is never deleted, and none there
+    /// is done. It deletes by the key's reference (`SecItemDelete` with
+    /// `kSecValueRef`), one key, never a query that could match others.
+    #[test]
+    fn e17s3_remove_deletes_only_the_stored_key_by_exact_label() {
+        let src = include_str!("device_key.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let start = code.find("pub fn remove(").unwrap();
+        let end = start + code[start..].find("\n    }\n").unwrap();
+        let exact: String = code[start..end].split_whitespace().collect();
+        assert_eq!(
+            exact,
+            "pubfnremove(store:Store,label:&str,public:&[u8;PUBLIC_KEY_LEN],)->Result<(),KeyError>{matchSelf::pick(find(store,label)?,public){Ok(Self(key))=>removed(key.delete().err().map_or(0,|e|e.code())),Err(KeyError::Missing)=>Ok(()),Err(e)=>Err(e),}"
+        );
+        assert_eq!(code.matches(".delete()").count(), 1, "this one only");
+        let find = &code[code.find("fn find(").unwrap()..];
+        assert!(find.contains(".label(label)"));
+        for word in ["prefix", "starts_with", "contains(", "Limit::One"] {
+            assert!(!find.contains(word), "{word}");
+        }
+    }
+
+    /// E17-S3 round 2, the lead's ruling R1 (C2-01): a keychain delete that
+    /// macOS refuses is no removal. `removed` reads the status: success and
+    /// "none there" removed it; a refusal (a failed authorization, a
+    /// cancelled prompt, a read-only or missing keychain, one that cannot ask
+    /// the user) is `KeyError::Os` with macOS's code, so a drop keeps its
+    /// record and tries again at the next start. The part's delete is that
+    /// rule over the status of `SecKeychainItemDelete` on the item found
+    /// (`macos/keychain.rs`), and so is the device key's. No keychain is
+    /// touched here: the rule and the source shape only.
+    #[test]
+    fn e17s3_r1_c2_01_a_refused_keychain_delete_is_no_removal() {
+        assert_eq!(removed(0), Ok(()));
+        assert_eq!(removed(NOT_FOUND), Ok(()));
+        // errSecAuthFailed, errSecUserCanceled, errSecReadOnly,
+        // errSecNoSuchKeychain, errSecNoDefaultKeychain,
+        // errSecInteractionNotAllowed, errSecParam.
+        for refused in [-25293, -128, -25292, -25294, -25307, -25308, -50] {
+            assert_eq!(removed(refused), Err(KeyError::Os(refused.into())));
+        }
+        let src = include_str!("device_key.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let body = |name: &str| {
+            let start = code.find(name).unwrap();
+            let end = start + code[start..].find("\n}\n").unwrap();
+            code[start..end].split_whitespace().collect::<String>()
+        };
+        assert!(
+            body("pub fn part_remove").ends_with(
+                "{removed(crate::macos::keychain::generic_password_delete(PART_SERVICE,label,))"
+            ),
+            "{}",
+            body("pub fn part_remove")
+        );
+        let platform = include_str!("macos/keychain.rs");
+        let delete: String = platform[platform.find("pub fn generic_password_delete").unwrap()..]
+            .split_whitespace()
+            .collect();
+        for step in [
+            "SecKeychainCopyDefault(&rawmutkeychain)",
+            "SecKeychainFindGenericPassword(keychain,service_length,service.as_ptr().cast(),account_length,account.as_ptr().cast(),ptr::null_mut(),ptr::null_mut(),&rawmutitem,)",
+            "letstatus=unsafe{SecKeychainItemDelete(item)};",
+        ] {
+            assert!(delete.contains(step), "{step}");
+        }
+        assert!(
+            delete.ends_with("unsafe{CFRelease(item)};status}"),
+            "the delete's status"
+        );
+    }
+
+    /// E17-S3 round 3, the lead's ruling R5 (C2R2-02): the early returns of
+    /// `generic_password_delete`. A failed `SecKeychainCopyDefault` or
+    /// `SecKeychainFindGenericPassword` (a status other than 0, or 0 with a
+    /// null result, `errSecParam`) is that status, never 0, so `removed`
+    /// never takes a refused find or default keychain for a removal (C2-01);
+    /// only 0 with a result goes on to the delete. Each step's guard is that
+    /// rule (the source shape). No keychain is touched. Checker 2's mutants
+    /// K2 (the find's failure returns 0) and K3 (the default keychain's
+    /// failure returns 0) make it red, in the pure rule or at either guard.
+    #[test]
+    fn e17s3_r5_c2r2_02_a_failed_step_of_the_delete_is_its_status_never_0() {
+        assert_eq!(delete_step(0, true), Err(-50), "0 with a null result");
+        assert_eq!(delete_step(NOT_FOUND, true), Err(NOT_FOUND), "the find");
+        // errSecNoDefaultKeychain and errSecUserCanceled from CopyDefault.
+        for refused in [-25308, -128] {
+            assert_eq!(delete_step(refused, true), Err(refused));
+            assert_eq!(delete_step(refused, false), Err(refused));
+        }
+        assert_eq!(delete_step(0, false), Ok(()), "on to the delete");
+        assert_eq!(removed(-50), Err(KeyError::Os((-50).into())));
+        assert_eq!(removed(NOT_FOUND), Ok(()), "none there is removed");
+        let platform = include_str!("macos/keychain.rs");
+        let delete: String = platform[platform.find("pub fn generic_password_delete").unwrap()..]
+            .split_whitespace()
+            .collect();
+        for guarded in [
+            "letstatus=unsafe{SecKeychainCopyDefault(&rawmutkeychain)};ifletErr(refused)=delete_step(status,keychain.is_null()){returnrefused;}",
+            "unsafe{CFRelease(keychain)};ifletErr(refused)=delete_step(status,item.is_null()){returnrefused;}",
+        ] {
+            assert!(delete.contains(guarded), "{guarded}");
+        }
+    }
+
     /// LD-317 (2): the test seam names no keychain and no token, and asks
     /// for no permanent key, so macOS keeps it in memory only. The Secure
     /// Enclave and login keychain calls are not reached from any test.
@@ -434,6 +585,7 @@ mod tests {
             "part_get(",
             "part_remove(",
             "DeviceKey::open(",
+            "DeviceKey::remove(",
             "Store::SecureEnclave",
             "Store::LoginKeychain",
         ] {

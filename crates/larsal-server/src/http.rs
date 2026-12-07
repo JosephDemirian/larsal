@@ -323,13 +323,21 @@ async fn run(
     } else {
         None
     };
+    // E17-S3 (ruling (10) (b)): a pending device's session (N between E's
+    // seal and its own confirm) reads the account's keys only; its confirm
+    // and its refusal are approval routes, which check it themselves.
+    if caller.as_ref().is_some_and(|c| c.pending) && route != Route::KeysGet {
+        return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
     match (route, caller) {
         (Route::Health, _) => reply(StatusCode::OK, Health::this_server().to_json()),
         (Route::Accounts, _) => accounts::create(body, blobs, auth).await,
         (Route::Challenge, _) => accounts::challenge(body, blobs, auth).await,
         (Route::SignIn, _) => accounts::sign_in(body, blobs, auth).await,
         (Route::SignOut, Some(c)) => accounts::sign_out(c, blobs).await,
-        (Route::DeviceDelete(device), Some(c)) => accounts::revoke(c, device, blobs).await,
+        (Route::Devices, Some(c)) => accounts::devices(c, blobs, auth).await,
+        (Route::DeviceDelete(device), Some(c)) => accounts::revoke(c, device, blobs, auth).await,
+        (Route::SignOutEverywhere, Some(c)) => accounts::sign_out_everywhere(c, blobs, auth).await,
         (Route::Vaults, Some(c)) => vaults::list(blobs, c.account).await,
         (Route::VaultGet(id), Some(c)) => vaults::get(headers, id, c.account, blobs).await,
         (Route::VaultPut(id), Some(c)) => vaults::put(headers, body, id, c.account, blobs).await,

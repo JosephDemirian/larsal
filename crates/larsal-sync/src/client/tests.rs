@@ -367,3 +367,401 @@ fn ld325_5b_the_signin_reply_moves_into_the_wiping_buffer() {
     assert_eq!(src.matches("Session::read(body.expose())").count(), 1);
     assert!(!src.contains("a.body.clone()"));
 }
+
+/// E17-S3: the routes of [`Queues`].
+const CHALLENGE: usize = 0;
+const SIGNIN: usize = 1;
+const LIST: usize = 2;
+
+/// E17-S3, the lead's ruling (4): a scripted server whose challenge,
+/// sign-in and vault list answer the statuses queued for them in turn, then
+/// 200. A queued 0 holds a 200 for 31 s, past the client's 30 s read
+/// timeout.
+#[derive(Clone, Default)]
+struct Queues(std::sync::Arc<std::sync::Mutex<[std::collections::VecDeque<u16>; 3]>>);
+
+impl Queues {
+    fn push(&self, route: usize, statuses: &[u16]) {
+        self.0.lock().unwrap()[route].extend(statuses);
+    }
+
+    fn server(&self) -> Scripted {
+        let q = self.clone();
+        Scripted::new(move |r| {
+            let at = match (r.method.as_str(), r.path.as_str()) {
+                ("POST", "/v1/signin/challenge") => CHALLENGE,
+                ("POST", "/v1/signin") => SIGNIN,
+                _ => LIST,
+            };
+            let status = q.0.lock().unwrap()[at].pop_front().unwrap_or(200);
+            if status == 0 {
+                std::thread::sleep(std::time::Duration::from_secs(31));
+            }
+            match status {
+                0 | 200 => signin(r).unwrap_or_else(|| Response::new(200, br#"{"vaults":[]}"#)),
+                429 => Response::new(429, b"{}").with("retry-after", "1"),
+                s => Response::new(s, b"{}"),
+            }
+        })
+    }
+}
+
+/// E17-S3, SYN-04.9, the lead's ruling (4) (i): a call answered 401, then
+/// at once a fresh sign-in (a new challenge, a new signature) answered
+/// 401: this Mac must drop.
+#[test]
+fn syn04_9_a_401_then_a_refused_fresh_sign_in_drops() {
+    let q = Queues::default();
+    q.push(LIST, &[200, 401]);
+    q.push(SIGNIN, &[200, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    c.list().unwrap();
+    assert!(!c.must_drop());
+    assert_eq!(c.list().unwrap_err(), Fail::SignedOut);
+    assert!(c.must_drop());
+    assert_eq!(s.count("GET"), 2);
+}
+
+/// E17-S3, the lead's ruling (4) (ii): holding no session, a fresh sign-in
+/// answered 401, then at once a second one answered 401: this Mac must
+/// drop; the first alone is no drop.
+#[test]
+fn syn04_9_two_refused_sign_ins_in_a_row_drop_and_one_does_not() {
+    let q = Queues::default();
+    q.push(SIGNIN, &[401, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(!c.must_drop(), "one refused sign-in");
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(c.must_drop());
+
+    // One refused sign-in, then one that passes: no drop.
+    let q = Queues::default();
+    q.push(SIGNIN, &[401]);
+    let s = q.server();
+    let mut c = client(&s);
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    c.list().unwrap();
+    assert!(!c.must_drop());
+}
+
+/// E17-S3, the lead's ruling (4): never a drop when a 429, a 5xx, a 400 or
+/// a sign-in that passed comes between two refusals: a refused sign-in,
+/// then the event, then a refused sign-in. The control (nothing between)
+/// drops.
+#[test]
+fn syn04_9_a_429_5xx_400_or_passed_sign_in_between_is_no_drop() {
+    for (between, want) in [
+        (None, true),
+        (Some(429), false),
+        (Some(500), false),
+        (Some(503), false),
+        (Some(400), false),
+        (Some(200), false),
+    ] {
+        let q = Queues::default();
+        q.push(SIGNIN, &[401]);
+        q.push(SIGNIN, between.as_slice());
+        q.push(SIGNIN, &[401]);
+        let s = q.server();
+        let mut c = client(&s);
+        assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+        if let Some(status) = between {
+            let got = c.sign_in();
+            assert_eq!(got.is_ok(), status == 200, "{status}: {got:?}");
+        }
+        assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+        assert_eq!(c.must_drop(), want, "{between:?}");
+    }
+}
+
+/// E17-S3, the lead's ruling (4): a session call answered 429 or a 5xx is
+/// no drop, however often it comes; the call fails with what it was
+/// answered and the next call goes on with the session.
+#[test]
+fn syn04_9_a_call_answered_429_or_5xx_is_no_drop() {
+    for status in [429, 500, 502, 503] {
+        let q = Queues::default();
+        q.push(LIST, &[status, status, status]);
+        let s = q.server();
+        let mut c = client(&s);
+        for _ in 0..3 {
+            let got = c.list().unwrap_err();
+            assert!(
+                matches!(got, Fail::Limited(_) | Fail::Offline),
+                "{status}: {got:?}"
+            );
+            assert!(!c.must_drop(), "{status}");
+        }
+        c.list().unwrap();
+        assert!(!c.must_drop(), "{status}");
+        assert_eq!(s.count("GET"), 4);
+    }
+}
+
+/// E17-S3, the lead's ruling (4): a 401 followed by a sign-in that passed
+/// is no drop, nor is one more refused sign-in after it (a new run).
+#[test]
+fn syn04_9_a_401_then_a_passed_sign_in_is_no_drop() {
+    let q = Queues::default();
+    q.push(LIST, &[200, 401, 200]);
+    q.push(SIGNIN, &[200, 200, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    c.list().unwrap();
+    c.list().unwrap();
+    assert!(!c.must_drop());
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(!c.must_drop(), "one refusal of a new run");
+}
+
+/// E17-S3 (NOTES.txt: "a new challenge, a new signature"): a 401 to the
+/// challenge is no refused sign-in: a call's 401, then challenges answered
+/// 401 again and again, is never a drop (E16-S9's signed-out status shows).
+#[test]
+fn syn04_9_a_401_of_the_challenge_is_no_drop() {
+    let q = Queues::default();
+    q.push(LIST, &[200, 401]);
+    q.push(CHALLENGE, &[200, 401, 401, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    c.list().unwrap();
+    assert_eq!(c.list().unwrap_err(), Fail::SignedOut);
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(!c.must_drop());
+}
+
+/// E17-S3, the lead's ruling (4): a timeout between two refusals is no
+/// drop: a call's 401, then a sign-in whose challenge is held past the
+/// 30 s read timeout, then a refused sign-in.
+#[test]
+fn syn04_9_a_timeout_between_is_no_drop() {
+    let q = Queues::default();
+    q.push(LIST, &[200, 401]);
+    q.push(CHALLENGE, &[200, 0]);
+    q.push(SIGNIN, &[200, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    c.list().unwrap();
+    assert_eq!(c.list().unwrap_err(), Fail::Offline, "timed out");
+    assert!(!c.must_drop());
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(!c.must_drop());
+}
+
+/// E17-S3, the lead's ruling (4): a TLS or pin failure between two
+/// refusals is no drop (the client is pinned to another certificate for
+/// one sign-in, which reaches no server).
+#[test]
+fn syn04_9_a_pin_failure_between_is_no_drop() {
+    let q = Queues::default();
+    q.push(SIGNIN, &[401, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    c.net = net::Client::pinned(timeouts(), [0; 32]).unwrap();
+    assert_eq!(c.sign_in(), Err(Fail::CertChanged));
+    c.net = net::Client::pinned(timeouts(), s.pin).unwrap();
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    assert!(!c.must_drop());
+    assert_eq!(
+        s.requests()
+            .iter()
+            .filter(|r| r.path == "/v1/signin")
+            .count(),
+        2
+    );
+}
+
+/// E17-S3, the lead's ruling (4)'s restart: the run of refusals lives in
+/// memory only. A client refused once, then made again from the state file
+/// (its server, pin and device), is not dropping after its first refused
+/// sign-in, and drops at its second.
+#[test]
+fn syn04_9_a_client_from_the_state_file_drops_at_its_second_refusal() {
+    use crate::state::{Account, Server as Entry, State};
+    let q = Queues::default();
+    q.push(SIGNIN, &[401, 401, 401]);
+    let s = q.server();
+    let mut c = client(&s);
+    assert_eq!(c.sign_in(), Err(Fail::SignedOut));
+    let key = DeviceKey::test_seam().unwrap();
+    let state = State {
+        servers: vec![Entry {
+            address: c.address().to_owned(),
+            pin: s.pin,
+            account: Some(Account {
+                account: AccountId::from_bytes([4; 16]),
+                device: DeviceId::from_bytes([9; 16]),
+                label: "0123456789abcdef0123456789abcdef".to_owned(),
+                public_key: Signer::public_key(&key).unwrap(),
+            }),
+        }],
+        ..State::default()
+    };
+    let dir = std::env::temp_dir().join(format!("larsal-e17s3-restart-{}", std::process::id()));
+    let path = dir.join("sync-state.json");
+    state.save(&path).unwrap();
+    drop(c);
+    let read = State::load(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let entry = &read.servers[0];
+    let mut again = Server::new(&entry.address, entry.pin).unwrap();
+    again.set_device(entry.account.as_ref().unwrap().device, key);
+    assert_eq!(again.sign_in(), Err(Fail::SignedOut));
+    assert!(!again.must_drop(), "the first refusal after the restart");
+    assert_eq!(again.sign_in(), Err(Fail::SignedOut));
+    assert!(again.must_drop());
+}
+
+/// Larsal's server in process with its clock, moved a minute on for each
+/// [`Clocked::later`] (SYN-01.12's sign-in bucket).
+struct Clocked {
+    app: crate::test_server::LarsalServer,
+    t0: u64,
+    minute: std::cell::Cell<u64>,
+}
+
+impl Clocked {
+    fn new() -> Self {
+        let app = larsal_server();
+        let t0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        app.seams.set_clock(t0);
+        Self {
+            app,
+            t0,
+            minute: std::cell::Cell::new(0),
+        }
+    }
+
+    fn later(&self) {
+        self.minute.set(self.minute.get() + 1);
+        self.app.seams.set_clock(self.t0 + 61 * self.minute.get());
+    }
+
+    fn client(&self) -> Server<DeviceKey> {
+        Server::new(&self.app.address(), self.app.pin).unwrap()
+    }
+
+    /// E with an account and its keys, and N joined by approval.
+    fn two(&self) -> (Server<DeviceKey>, Server<DeviceKey>, DeviceId, DeviceId) {
+        let mut e = self.client();
+        let made = e.sign_up(DeviceKey::test_seam().unwrap()).unwrap();
+        let password = SecretString::new("demo-e17s3-pw".to_owned());
+        e.sign_up_account(&made.account_id, &password, &Memory::default())
+            .unwrap();
+        self.later();
+        let mut n = self.client();
+        let n_id = crate::test_server::approve(
+            &mut e,
+            &mut n,
+            DeviceKey::test_seam().unwrap(),
+            &*TestClock::at(0),
+            &password,
+            &Memory::default(),
+        )
+        .unwrap();
+        self.later();
+        (e, n, made.device_id, n_id)
+    }
+}
+
+/// E17-S3, SYN-04.8, SYN-04 T11 at the client: each Mac's list is the
+/// account's two devices, its own marked `this_device`.
+#[test]
+fn syn04_8_t11_the_client_lists_the_accounts_devices() {
+    let w = Clocked::new();
+    let (mut e, mut n, e_id, n_id) = w.two();
+    for (c, mine) in [(&mut e, e_id), (&mut n, n_id)] {
+        let list = c.devices().unwrap();
+        let mut ids: Vec<DeviceId> = list.iter().map(|d| d.device_id).collect();
+        ids.sort_by_key(|d| *d.as_bytes());
+        let mut want = vec![e_id, n_id];
+        want.sort_by_key(|d| *d.as_bytes());
+        assert_eq!(ids, want);
+        let marked: Vec<DeviceId> = list
+            .iter()
+            .filter(|d| d.this_device)
+            .map(|d| d.device_id)
+            .collect();
+        assert_eq!(marked, [mine]);
+    }
+}
+
+/// E17-S3 check 1, SYN-04.8, SYN-04 T10, the lead's ruling (5): E revokes
+/// N; N's next call gets 401 and its next sign-in 401, so N must drop. A
+/// device of no account of E's gets 404; E alone then gets 409 for itself.
+#[test]
+fn syn04_8_t10_a_revoked_mac_gets_401_and_drops() {
+    let w = Clocked::new();
+    let (mut e, mut n, e_id, n_id) = w.two();
+    assert_eq!(e.revoke(&n_id), Ok(Revoked::Done));
+    assert!(!e.must_drop(), "E revoked another Mac");
+    assert_eq!(n.list().unwrap_err(), Fail::SignedOut);
+    assert!(n.must_drop());
+    assert_eq!(
+        e.revoke(&DeviceId::from_bytes([0x77; 16])),
+        Ok(Revoked::NotFound)
+    );
+    assert_eq!(e.revoke(&e_id), Ok(Revoked::Last));
+    assert!(!e.must_drop());
+    assert_eq!(e.devices().unwrap().len(), 1);
+}
+
+/// E17-S3, the lead's rulings (2) and (5): a Mac may revoke itself; after
+/// the 204 it must drop and holds no session; the other Mac is the
+/// account's one device.
+#[test]
+fn syn04_8_a_mac_that_revokes_itself_drops() {
+    let w = Clocked::new();
+    let (mut e, mut n, e_id, n_id) = w.two();
+    assert_eq!(n.revoke(&n_id), Ok(Revoked::Done));
+    assert!(n.must_drop());
+    assert!(!n.signed_in());
+    let list = e.devices().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].device_id, e_id);
+}
+
+/// E17-S3 checks 2 and 3 at the client, SYN-04.9, SYN-04 T12: E signs out
+/// everywhere and signs in again at once; only E is registered; N's next
+/// call gets 401 and its next sign-in 401, so N must drop; E does not.
+#[test]
+fn syn04_9_t12_sign_out_everywhere_at_the_client() {
+    let w = Clocked::new();
+    let (mut e, mut n, e_id, _) = w.two();
+    e.sign_out_everywhere().unwrap();
+    assert!(e.signed_in(), "E signed in again");
+    let list = e.devices().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].device_id, e_id);
+    assert!(list[0].this_device);
+    assert_eq!(n.list().unwrap_err(), Fail::SignedOut);
+    assert!(n.must_drop());
+    assert!(!e.must_drop());
+}
+
+/// E17-S3 round 2, the lead's ruling R6 (C1-06, C2-07), ruling (7): a
+/// forgotten client holds no device key. N's device is still the
+/// account's (nothing was revoked), so a client that kept its key would
+/// sign in again; after `forget()` the sign-in finds no key (`Fail::Key`),
+/// and N stays signed out with no account.
+#[test]
+fn syn04_9_r6_a_forgotten_client_holds_no_device_key() {
+    let w = Clocked::new();
+    let (_e, mut n, _, _) = w.two();
+    w.later();
+    assert_eq!(n.sign_in(), Ok(()), "the device signs in before");
+    n.forget();
+    assert!(!n.signed_in());
+    w.later();
+    assert_eq!(n.sign_in(), Err(Fail::Key), "no device key after forget()");
+    assert!(!n.signed_in());
+    assert_eq!(n.account_id(), None);
+}
