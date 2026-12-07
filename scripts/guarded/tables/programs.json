@@ -445,7 +445,15 @@
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
+ "workspace:larsal-crypto/sync_pq_wipe_schedule": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:larsal-crypto/sync_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-crypto/tls_pq_wipe": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
