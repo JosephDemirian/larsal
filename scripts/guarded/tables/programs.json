@@ -716,6 +716,22 @@
   "classes": [],
   "profile": "harness-runtime-key.sb"
  },
+ "workspace:larsal-sync/c2_sync_ours": {
+  "classes": [],
+  "profile": "harness-runtime-key.sb"
+ },
+ "workspace:larsal-sync/c2_sync_relay": {
+  "classes": [],
+  "profile": "harness-runtime-key.sb"
+ },
+ "workspace:larsal-sync/c2_wipe_zeroing": {
+  "classes": [],
+  "profile": "harness-runtime-key.sb"
+ },
+ "workspace:larsal-sync/drop_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-key.sb"
+ },
  "workspace:larsal-sync/larsal_sync": {
   "classes": [],
   "profile": "harness-runtime-key.sb"

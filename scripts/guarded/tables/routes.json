@@ -163,7 +163,8 @@
   "pq_receiving_key": "d2b56ac944e0989eec3894808070e8897d47bad82d3b905f66a45357c9d35a9d",
   "pq_signature": "7e603920f68ca73d065e720eb4911293d44c1b95e2ed789c5d061761f4599843",
   "hwkey_cbor": "c31324e1dd449895c3fb32c3630025b17b7af8e39f38484e16af2a5ad5a51dbe",
-  "hwkey_ctaphid": "173238c587524c7208e0d47c538de93c5255a90b1ce0c5e2f1be526e5b5fc331"
+  "hwkey_ctaphid": "173238c587524c7208e0d47c538de93c5255a90b1ce0c5e2f1be526e5b5fc331",
+  "proto_approval": "8876cfc33ad602386a183efc90cda5a82a4b0eaa9ae29bee7a2510bdf0c9671a"
  },
  "fuzz_bins": {
   "autotype_match": [
@@ -435,6 +436,13 @@
   "hwkey_ctaphid": [
    "name = \"hwkey_ctaphid\"",
    "path = \"fuzz_targets/hwkey_ctaphid.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "proto_approval": [
+   "name = \"proto_approval\"",
+   "path = \"fuzz_targets/proto_approval.rs\"",
    "test = false",
    "doc = false",
    "bench = false"
