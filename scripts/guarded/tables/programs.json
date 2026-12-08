@@ -101,6 +101,10 @@
   ],
   "profile": "harness-runtime-pasteboard.sb"
  },
+ "sync:larsal-ffi/passkey_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "sync:larsal-ffi/qr": {
   "classes": [
    "session"
@@ -183,6 +187,10 @@
   "profile": "harness-runtime-base.sb"
  },
  "workspace:larsal-browser/int03": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-browser/int04": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
@@ -287,6 +295,10 @@
   "profile": "harness-runtime-base.sb"
  },
  "workspace:larsal-core/fuzz_seeds": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-core/int04_import": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
@@ -413,6 +425,10 @@
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
+ "workspace:larsal-crypto/passkey_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:larsal-crypto/pq_wipe": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
@@ -519,6 +535,10 @@
   ],
   "profile": "harness-runtime-pasteboard.sb"
  },
+ "workspace:larsal-ffi/passkey_wipe": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:larsal-ffi/qr": {
   "classes": [
    "session"
@@ -597,6 +617,10 @@
   "profile": "harness-runtime-base.sb"
  },
  "workspace:larsal-format/testdata": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-format/verify_reference": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
  },
