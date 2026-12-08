@@ -1141,7 +1141,13 @@ mod tests {
     /// file, the recovery folder's names, whether the vault is locked, and
     /// the notice. `tag`: two characters, as every socket folder's (the
     /// socket path has 104 bytes, in a guarded run's long temp folder too).
-    fn bridge_lock_after_a_save(tag: &str, on: bool) -> (bool, Vec<String>, bool, Option<String>) {
+    /// `fail`: the vault's folder is read-only while the lock saves, so the
+    /// save fails (F-1062).
+    fn bridge_lock_after_a_save(
+        tag: &str,
+        on: bool,
+        fail: bool,
+    ) -> (bool, Vec<String>, bool, Option<String>) {
         let dir = socket_folder(tag);
         let dir = &dir.0;
         let settings = store(dir);
@@ -1159,7 +1165,9 @@ mod tests {
         let mut proven = Client::hello(&dir.join(larsal_browser::BRIDGE_SOCKET));
         let id = Secret::generate().unwrap();
         proven.prove(&id);
-        let pv = dir.join(format!("{tag}-v.larsalvault"));
+        let vdir = dir.join(format!("{tag}-vd"));
+        std::fs::create_dir_all(&vdir).unwrap();
+        let pv = vdir.join(format!("{tag}-v.larsalvault"));
         demo_vault(&pv);
         let v = s.open(pv.display().to_string()).unwrap();
         unlock_demo(&s, v);
@@ -1181,7 +1189,15 @@ mod tests {
             1,
             "a change not saved yet"
         );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::set_permissions(&vdir, std::fs::Permissions::from_mode(m)).unwrap();
+        if fail {
+            mode(0o555);
+        }
         let (_, told) = proven.ask_with_notice(r#"{"type":"lock","req":5}"#);
+        if fail {
+            mode(0o755);
+        }
         let rewritten = std::fs::read(&pv).unwrap() != before;
         let copies: Vec<String> = std::fs::read_dir(folder.join("recovery"))
             .map(|d| {
@@ -1200,7 +1216,7 @@ mod tests {
     /// (so no false MSG-LOCK-RECOVERY), the vault locked, `locked` told.
     #[test]
     fn f_01_int01_35_a_bridge_lock_saves_first_and_keeps_no_recovery_copy() {
-        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fs", true);
+        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fs", true, false);
         assert!(rewritten, "the change was not saved");
         assert!(
             copies.is_empty(),
@@ -1214,9 +1230,29 @@ mod tests {
     /// goes to a recovery copy, the file stays, and the vault locks.
     #[test]
     fn f_01_int01_35_a_bridge_lock_without_a_save_setting_keeps_a_recovery_copy() {
-        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fc", false);
+        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("fc", false, false);
         assert!(!rewritten, "saved with both save settings off");
         assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(locked);
+        assert_eq!(told, notice("locked"));
+    }
+
+    /// F-1062 (Checker 1's probe c1_probe_f1_lock_after_a_failed_save_keeps_a_recovery_copy,
+    /// E7-S4): with both save settings on and the save failing (the
+    /// vault's folder read-only), the change goes to a recovery copy, the
+    /// file stays, and the vault locks.
+    #[test]
+    fn f_01_int01_35_a_bridge_lock_after_a_failed_save_keeps_a_recovery_copy() {
+        let (rewritten, copies, locked, told) = bridge_lock_after_a_save("ff", true, true);
+        assert!(
+            !rewritten,
+            "the save worked although the folder is read-only"
+        );
+        assert_eq!(
+            copies.len(),
+            1,
+            "no recovery copy after a failed save: {copies:?}"
+        );
         assert!(locked);
         assert_eq!(told, notice("locked"));
     }
@@ -1528,6 +1564,21 @@ mod tests {
         let closed = notices(&mut t.clients[1], 2);
         assert_eq!(closed, [notice("locked").unwrap(), shown().unwrap()]);
         assert_eq!(notices(&mut t.clients[0], 1), [shown().unwrap()]);
+        t.quiet();
+    }
+
+    /// F-1068 (3), F-886 (INT-01.29, INT-01.46): a session that proved no
+    /// key gets no `shown` when the shown vault changes; the sessions of
+    /// the vaults before and after do.
+    #[test]
+    fn f886_int01_46_a_session_that_proved_no_key_is_told_nothing() {
+        let mut t = shown_bench("sk");
+        let mut bare = Client::hello(&t.dir.0.join(larsal_browser::BRIDGE_SOCKET));
+        let [_, w, _] = t.vaults;
+        t.s.switch_to(w).unwrap();
+        assert_eq!(t.clients[0].notice(Duration::from_secs(10)), shown());
+        assert_eq!(t.clients[1].notice(Duration::from_secs(10)), shown());
+        assert_eq!(bare.notice(QUIET), None, "a session that proved no key");
         t.quiet();
     }
 }

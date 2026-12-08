@@ -636,20 +636,45 @@ pub(crate) fn is_favorite(e: &Entry) -> bool {
     e.tags().iter().any(|t| t.eq_ignore_ascii_case(FAVORITE))
 }
 
+/// The detail's and the editor's passkey row (INT-04.51), for an entry
+/// that has a passkey by INT-04.2's test.
 pub(crate) fn passkey(v: &Vault, e: &Entry) -> Option<PasskeyView> {
-    let site = plain(e, "KPEX_PASSKEY_RELYING_PARTY");
-    if site.is_empty() {
-        return None;
-    }
-    let user = plain(e, "KPEX_PASSKEY_USERNAME");
-    Some(PasskeyView {
-        site,
-        user: if user.is_empty() {
-            plain_in(v, e, "UserName")
-        } else {
-            user
-        },
+    has_passkey(e).then(|| PasskeyView {
+        site: plain(e, "KPEX_PASSKEY_RELYING_PARTY"),
+        user: passkey_user(v, e),
     })
+}
+
+/// The foreign user-name field's name (INT-04.4), from its stored bytes.
+fn foreign_user() -> &'static str {
+    core::str::from_utf8(&larsal_core::export::passkey::FOREIGN_USER).unwrap_or("")
+}
+
+/// INT-04.4: the passkey user name is the foreign field's when that field
+/// exists, else `KPEX_PASSKEY_USERNAME`'s; an empty one falls back to the
+/// entry's user name (LD-207: the vault's flag for UserName counts too).
+pub(crate) fn passkey_user(v: &Vault, e: &Entry) -> String {
+    let name = if e.field(foreign_user()).is_some() {
+        foreign_user()
+    } else {
+        "KPEX_PASSKEY_USERNAME"
+    };
+    let user = plain(e, name);
+    if user.is_empty() {
+        plain_in(v, e, "UserName")
+    } else {
+        user
+    }
+}
+
+/// INT-04.46 (D-INT04-11): the fields Remove passkey deletes: every field
+/// whose name starts with [`PASSKEY`], and the foreign user-name field.
+pub(crate) fn passkey_fields(e: &Entry) -> Vec<String> {
+    e.fields()
+        .map(|(n, _)| n)
+        .filter(|n| n.starts_with(PASSKEY) || *n == foreign_user())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The OpenSSH public key types Larsal names, with their labels. Any other
@@ -740,9 +765,11 @@ pub(crate) fn has_totp_fields(e: &Entry) -> bool {
     e.field(totp::SETTINGS).is_some() || filled(totp::OTP) || filled(totp::FORM_T[0])
 }
 
-fn has_passkey(e: &Entry) -> bool {
-    e.field("KPEX_PASSKEY_RELYING_PARTY")
-        .is_some_and(|f| !f.value.is_empty())
+/// INT-04.2: an entry has a passkey when one of its field names starts
+/// with [`PASSKEY`] (case-sensitive); the foreign user-name field alone
+/// does not count.
+pub(crate) fn has_passkey(e: &Entry) -> bool {
+    e.fields().any(|(n, _)| n.starts_with(PASSKEY))
 }
 
 fn kind(e: &Entry) -> EntryKind {

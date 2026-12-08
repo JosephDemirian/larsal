@@ -350,7 +350,11 @@ fn passkey(d: &mut Draft, c: &Json) -> R<()> {
     }
     d.set("KPEX_PASSKEY_USERNAME", c.get("userName").text(), false)?;
     d.set("KPEX_PASSKEY_RELYING_PARTY", c.get("rpId").text(), false)?;
-    d.set("KPEX_PASSKEY_USER_HANDLE", c.get("userHandle").text(), true)
+    d.set("KPEX_PASSKEY_USER_HANDLE", c.get("userHandle").text(), true)?;
+    // D-INT04-19 (review R5-01): both backup flags set, as INT-04.48 writes
+    // them; Bitwarden registers and signs every passkey with BE and BS set.
+    d.set("KPEX_PASSKEY_FLAG_BE", Text::from("1").into_secret(), false)?;
+    d.set("KPEX_PASSKEY_FLAG_BS", Text::from("1").into_secret(), false)
 }
 
 /// Hex digits to bytes; an odd count reads as if a `0` led. `hex` holds

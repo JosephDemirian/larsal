@@ -23,6 +23,9 @@ larsal-platform = { workspace = true, features = ["code-sign"] }
 [dev-dependencies]
 # E7-S4: the wipe probe of LD-308 (6) (tests/ld308_secret_reader.rs).
 larsal-platform = { workspace = true, features = ["test-memory"] }
+# E7-S5 (lead ruling (3)): INT-04's key hook, larsal-crypto sign.rs
+# `passkey_hook` (tests/int04.rs). Tests only.
+larsal-crypto = { workspace = true, features = ["test-passkey-keys"] }
 
 [lints]
 workspace = true

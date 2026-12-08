@@ -19,8 +19,8 @@
 use crate::edit::{chain, custom_value, iso_utc, refused, site_access};
 use crate::session::{LarsalError, Session};
 use crate::views::{
-    EntryRow, Offset, PASSKEY, count, find, has_totp_fields, live, now, parse_id, plain, plain_in,
-    row, unix,
+    EntryRow, Offset, count, find, has_passkey, has_totp_fields, live, now, parse_id,
+    passkey_fields, passkey_user, plain, row, unix,
 };
 use larsal_core::breach::{Check, MAX_PARALLEL, RANGE_URL, exposure};
 use larsal_core::edit::{change_entry, holds_reference};
@@ -743,27 +743,22 @@ impl Session {
             Ok(live(v)
                 .into_iter()
                 .filter(|e| e.fields().any(|(n, _)| n == "KPEX_PASSKEY_PRIVATE_KEY_PEM"))
-                .map(|e| {
-                    let user = plain(e, "KPEX_PASSKEY_USERNAME");
-                    PasskeyRow {
-                        entry: row(v, e, at, rated, false),
-                        site: plain(e, "KPEX_PASSKEY_RELYING_PARTY"),
-                        // LD-207: the vault's flag for UserName counts too.
-                        user: if user.is_empty() {
-                            plain_in(v, e, "UserName")
-                        } else {
-                            user
-                        },
-                        has_password: !e.value("Password").is_empty(),
-                        has_totp: has_totp_fields(e),
-                    }
+                .map(|e| PasskeyRow {
+                    entry: row(v, e, at, rated, false),
+                    site: plain(e, "KPEX_PASSKEY_RELYING_PARTY"),
+                    // INT-04.4's name; LD-207: the vault's flag for
+                    // UserName counts too.
+                    user: passkey_user(v, e),
+                    has_password: !e.value("Password").is_empty(),
+                    has_totp: has_totp_fields(e),
                 })
                 .collect())
         })
     }
 
-    /// Remove passkey from a report row (INT-04.46, entry menu path): every
-    /// passkey field and the tag `Passkey` leave the entry, outside an edit
+    /// Remove passkey from a report row or the Entry menu (INT-04.46, entry
+    /// menu path): every passkey field, the foreign user-name field
+    /// (D-INT04-11) and the tag `Passkey` leave the entry, outside an edit
     /// session (no history item; times move to now).
     ///
     /// # Errors
@@ -773,17 +768,11 @@ impl Session {
         let id = parse_id(&entry, LarsalError::UnknownEntry)?;
         self.change(vault, |v, at| {
             let e = crate::views::entry_of(v, &entry)?;
-            if !e.fields().any(|(n, _)| n.starts_with(PASSKEY)) {
+            if !has_passkey(e) {
                 return Err(LarsalError::UnknownField);
             }
             let done = change_entry(v, id, at, |e| {
-                let names: Vec<String> = e
-                    .fields()
-                    .map(|(n, _)| n)
-                    .filter(|n| n.starts_with(PASSKEY))
-                    .map(str::to_owned)
-                    .collect();
-                for n in names {
+                for n in passkey_fields(e) {
                     e.remove_field(&n);
                 }
                 larsal_core::tags::remove_from(e, "Passkey");
@@ -1835,5 +1824,265 @@ mod tests {
         assert_eq!(grouped(60_000), "60,000");
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    /// One field of the model.
+    fn put_field(e: &mut Entry, name: &str, value: &str, protected: bool) {
+        e.set_field(
+            name.into(),
+            larsal_model::entry::Field {
+                value: larsal_crypto::secret::SecretString::from(value),
+                protected,
+            },
+        );
+    }
+
+    /// A new entry `title` in `group`; with `rp`, INT-04's seven passkey
+    /// fields for that RP ID and `user` (INT-04.1) and the tag.
+    fn add_entry(vault: &mut Vault, group: Uuid, title: &str, rp: Option<(&str, &str)>) {
+        let mut e = larsal_core::edit::new_entry(vault, group, false).unwrap();
+        put_field(&mut e, "Title", title, false);
+        if let Some((rp, user)) = rp {
+            put_field(&mut e, "UserName", user, false);
+            for (n, value, protected) in [
+                ("KPEX_PASSKEY_RELYING_PARTY", rp, false),
+                ("KPEX_PASSKEY_USERNAME", user, false),
+                (
+                    "KPEX_PASSKEY_CREDENTIAL_ID",
+                    "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+                    true,
+                ),
+                ("KPEX_PASSKEY_USER_HANDLE", "ZGVtby11c2VyLTE", true),
+                (
+                    "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+                    "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJz4DANKB5wE/aun9YNvMxcb01J08p7XHSBBA11G5GlI\n-----END PRIVATE KEY-----\n",
+                    true,
+                ),
+                ("KPEX_PASSKEY_FLAG_BE", "1", false),
+                ("KPEX_PASSKEY_FLAG_BS", "1", false),
+            ] {
+                put_field(&mut e, n, value, protected);
+            }
+            e.set_tags(vec!["Passkey".into()]);
+        }
+        larsal_core::edit::add_entry(vault, group, e, now()).unwrap();
+    }
+
+    /// INT-04's V in the empty Family demo vault: P1 "Example (Passkey)"
+    /// and L1 "Login only" at the root, P2 "Shop (Passkey)" in Work.
+    fn int04_v(name: &str) -> (Arc<Session>, u64, TempDir) {
+        let (s, v, folder) = demo("option-a-family.larsalvault", "demo-pass-9", name);
+        s.with_edit(v, |vault, _, _, _| {
+            let root = vault.root.uuid;
+            add_entry(
+                vault,
+                root,
+                "Example (Passkey)",
+                Some(("example.com", "alice")),
+            );
+            add_entry(vault, root, "Login only", None);
+            let mut work = larsal_core::edit::new_group(vault).unwrap();
+            work.name = "Work".into();
+            let work = larsal_core::edit::add_group(vault, root, work, now()).unwrap();
+            add_entry(vault, work, "Shop (Passkey)", Some(("shop.example", "bob")));
+            Ok(())
+        })
+        .unwrap();
+        (s, v, folder)
+    }
+
+    fn foreign_user() -> String {
+        String::from_utf8(larsal_core::export::passkey::FOREIGN_USER.to_vec()).unwrap()
+    }
+
+    /// INT-04 T02 (INT-04.2): any field named with the prefix is a passkey
+    /// (the Entry menu's Remove Passkey and the detail row follow the
+    /// entry's `passkey`; FEA-07.13 counts it); the foreign user-name field
+    /// alone is none.
+    #[test]
+    fn int04_t02_has_a_passkey_by_the_name_rule() {
+        let (s, v, _folder) = demo("option-a-family.larsalvault", "demo-pass-9", "t02");
+        // The passkey prefix and an `X` after it, stored encoded (the card's
+        // bytes, AGENTS.md rule 1).
+        let x_field = String::from_utf8(vec![
+            0x4B, 0x50, 0x45, 0x58, 0x5F, 0x50, 0x41, 0x53, 0x53, 0x4B, 0x45, 0x59, 0x58,
+        ])
+        .unwrap();
+        let foreign = foreign_user();
+        s.with_edit(v, |vault, _, _, _| {
+            let root = vault.root.uuid;
+            for (title, field) in [("X", x_field.as_str()), ("Y", foreign.as_str())] {
+                let mut e = larsal_core::edit::new_entry(vault, root, false).unwrap();
+                put_field(&mut e, "Title", title, false);
+                put_field(&mut e, field, "1", false);
+                larsal_core::edit::add_entry(vault, root, e, now()).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let x = s.entry(v, id_of(&s, v, "X")).unwrap();
+        let y = s.entry(v, id_of(&s, v, "Y")).unwrap();
+        assert!(x.passkey.is_some() && y.passkey.is_none());
+        let rows = s.list(v, ListView::All).unwrap().rows;
+        let flag = |t: &str| rows.iter().find(|r| r.title == t).unwrap().passkey;
+        assert!(flag("X") && !flag("Y"));
+        assert_eq!(s.statistics_report(v, 0).unwrap().passkeys, 1);
+        assert!(matches!(
+            s.remove_entry_passkey(v, y.id),
+            Err(LarsalError::UnknownField)
+        ));
+    }
+
+    /// INT-04 T07 (INT-04.4): with the foreign user-name field, the report's
+    /// Username column and the detail's passkey row show its value.
+    #[test]
+    fn int04_t07_foreign_user_name_wins() {
+        let (s, v, _folder) = int04_v("t07");
+        let p1 = id_of(&s, v, "Example (Passkey)");
+        let uuid = parse_id(&p1, LarsalError::UnknownEntry).unwrap();
+        let foreign = foreign_user();
+        s.with_edit(v, |vault, _, _, _| {
+            change_entry(vault, uuid, now(), |e| {
+                put_field(e, &foreign, "alice-other", false);
+            })
+            .map_err(|e| refused(&e))
+        })
+        .unwrap();
+        let rows = s.passkeys_report(v).unwrap();
+        let row = rows.iter().find(|r| r.entry.id == p1).unwrap();
+        assert_eq!(
+            (row.site.as_str(), row.user.as_str()),
+            ("example.com", "alice-other")
+        );
+        let detail = s.entry(v, p1).unwrap().passkey.unwrap();
+        assert_eq!(detail.user, "alice-other");
+    }
+
+    /// INT-04 T67 (INT-04.46, D-INT04-11): Remove passkey on P1 with two
+    /// history items (the Entry menu's path): the seven fields, the
+    /// foreign user-name field and the tag go, no history item is added,
+    /// the modification time moves to now; L1 has no passkey to remove.
+    #[test]
+    fn int04_t67_remove_passkey_from_the_entry_menu() {
+        let (s, v, _folder) = int04_v("t67");
+        let p1 = id_of(&s, v, "Example (Passkey)");
+        let uuid = parse_id(&p1, LarsalError::UnknownEntry).unwrap();
+        let foreign = foreign_user();
+        s.with_edit(v, |vault, _, _, _| {
+            let e = find(&vault.root, uuid, &mut Vec::new()).unwrap();
+            let mut old = e.duplicate(false);
+            old.times.last_modification = Time::from_unix(1_700_000_000).unwrap();
+            let older = old.duplicate(false);
+            let changed = change_entry(vault, uuid, Time::from_unix(1_700_000_000).unwrap(), |e| {
+                put_field(e, &foreign, "alice-other", false);
+            })
+            .map_err(|e| refused(&e));
+            // change_entry keeps the stored history; P1 sits in Root.
+            if let Some(e) = vault.root.entries.iter_mut().find(|e| e.uuid == uuid) {
+                e.history = vec![older, old];
+            }
+            changed
+        })
+        .unwrap();
+        let before = s.entry(v, p1.clone()).unwrap();
+        assert_eq!(before.history, 2);
+        let start = unix(now());
+        s.remove_entry_passkey(v, p1.clone()).unwrap();
+        let after = s.entry(v, p1.clone()).unwrap();
+        assert!(after.passkey.is_none());
+        assert!(!after.tags.iter().any(|t| t == "Passkey"));
+        assert_eq!(after.history, 2, "no history item");
+        assert!(after.modified >= start, "{} {start}", after.modified);
+        let names = s
+            .with_edit(v, |vault, _, _, _| {
+                let e = find(&vault.root, uuid, &mut Vec::new()).unwrap();
+                Ok(e.fields().map(|(n, _)| n.to_owned()).collect::<Vec<_>>())
+            })
+            .unwrap();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("KPEX_PASSKEY") || *n == foreign),
+            "{names:?}"
+        );
+        let l1 = id_of(&s, v, "Login only");
+        assert!(s.entry(v, l1.clone()).unwrap().passkey.is_none());
+        assert!(matches!(
+            s.remove_entry_passkey(v, l1),
+            Err(LarsalError::UnknownField)
+        ));
+    }
+
+    /// INT-04 T76 (INT-04.51): P1's detail has the passkey row (RP ID and
+    /// passkey user name) and lists no passkey field, so nothing of it can
+    /// be shown or copied; L1 has no passkey row.
+    #[test]
+    fn int04_t76_detail_row_and_no_passkey_field() {
+        let (s, v, _folder) = int04_v("t76");
+        let p1 = s.entry(v, id_of(&s, v, "Example (Passkey)")).unwrap();
+        assert_eq!(
+            p1.passkey,
+            Some(crate::views::PasskeyView {
+                site: "example.com".into(),
+                user: "alice".into(),
+            })
+        );
+        assert!(
+            p1.fields
+                .iter()
+                .all(|f| !f.name.starts_with("KPEX_PASSKEY")),
+            "{:?}",
+            p1.fields
+        );
+        let l1 = s.entry(v, id_of(&s, v, "Login only")).unwrap();
+        assert_eq!(l1.passkey, None);
+    }
+
+    /// INT-04 T77 and T78 (INT-04.52, INT-04.53): the rows are P1 and P2
+    /// (a recycled copy of P1 and Z, with only the RP field, are not,
+    /// while FEA-07.13 counts Z); P2's path is Work; Delete on P2 moves it
+    /// to the recycle bin and the rows are P1 alone.
+    #[test]
+    fn int04_t77_t78_report_rows_and_delete() {
+        let (s, v, _folder) = int04_v("t77");
+        s.with_edit(v, |vault, _, _, _| {
+            let root = vault.root.uuid;
+            add_entry(
+                vault,
+                root,
+                "Example (Passkey) copy",
+                Some(("example.com", "alice")),
+            );
+            let mut z = larsal_core::edit::new_entry(vault, root, false).unwrap();
+            put_field(&mut z, "Title", "Z", false);
+            put_field(&mut z, "KPEX_PASSKEY_RELYING_PARTY", "z.example", false);
+            larsal_core::edit::add_entry(vault, root, z, now()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let copy = id_of(&s, v, "Example (Passkey) copy");
+        assert_eq!(s.delete_entry(v, copy).unwrap().to_bin, 1);
+        let mut titles: Vec<String> = s
+            .passkeys_report(v)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.entry.title)
+            .collect();
+        titles.sort();
+        assert_eq!(titles, ["Example (Passkey)", "Shop (Passkey)"]);
+        // Z and both live passkeys; the recycled copy is in the bin.
+        assert_eq!(s.statistics_report(v, 0).unwrap().passkeys, 3);
+        let p2 = id_of(&s, v, "Shop (Passkey)");
+        assert_eq!(s.entry(v, p2.clone()).unwrap().path, ["Work"]);
+        // T78: Delete, MOD-04's rules.
+        assert_eq!(s.delete_entry(v, p2.clone()).unwrap().to_bin, 1);
+        assert!(s.entry(v, p2).unwrap().in_bin);
+        let rows = s.passkeys_report(v).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.entry.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Example (Passkey)"]
+        );
     }
 }

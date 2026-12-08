@@ -61,7 +61,7 @@ pub use matching::{
 };
 pub use prompts::{
     Access, Answer, Ask, CONNECT_TIME, Connect, MAX_QUEUE, Outcome, PROMPT_TIME, Prompts, Question,
-    Row, Unlock, VaultPick,
+    Row, Turn, Typed, Unlock, VaultPick, Verify,
 };
 pub use psl::{list_version, registrable_domain};
 pub use server::{
@@ -78,5 +78,5 @@ pub use site::{
 };
 pub use vaults::{
     Changed, MAX_FOUND, MAX_IDS, MAX_RECENT, MAX_SEARCH, MAX_SECRET, MAX_STEPS, MAX_TITLE,
-    OpenVault, Options, VaultSide, Vaults,
+    OpenVault, Options, VaultSide, Vaults, Verified,
 };

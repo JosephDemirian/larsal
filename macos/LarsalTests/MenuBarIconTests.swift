@@ -79,7 +79,9 @@ final class FakeApp {
                 self.log.append("activate")
             },
             unhide: { self.log.append("unhide") },
-            quit: { self.log.append("quit") })
+            quit: { self.log.append("quit") },
+            isHidden: { false }, hide: { self.log.append("hide") },
+            frontmost: { nil }, activateApp: { self.log.append("activate \($0)") })
     }
 }
 

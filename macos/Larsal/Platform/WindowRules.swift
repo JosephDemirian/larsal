@@ -15,11 +15,23 @@ struct LarsalCalls {
     }
     var unhide: () -> Void = { NSApp.unhide(nil) }
     var quit: () -> Void = { NSApp.terminate(nil) }
+    /// INT-04.28 (E7-S5 R3-1): Larsal is hidden (Hide Larsal).
+    var isHidden: () -> Bool = { NSApp.isHidden }
+    var hide: () -> Void = { NSApp.hide(nil) }
+    /// The app in front, when it is not Larsal.
+    var frontmost: () -> pid_t? = {
+        let app = NSWorkspace.shared.frontmostApplication
+        return app == NSRunningApplication.current ? nil : app?.processIdentifier
+    }
+    /// Another app comes to the front again (the browser, after a passkey
+    /// request).
+    var activateApp: (pid_t) -> Void = { NSRunningApplication(processIdentifier: $0)?.activate() }
 
     /// Calls that do nothing: the default inside a test run, so a test that
     /// reaches a menu action never takes the owner's screen.
     static let inert = LarsalCalls(
-        policy: { .prohibited }, setPolicy: { _ in }, isActive: { false }, activate: {}, unhide: {}, quit: {})
+        policy: { .prohibited }, setPolicy: { _ in }, isActive: { false }, activate: {}, unhide: {}, quit: {},
+        isHidden: { false }, hide: {}, frontmost: { nil }, activateApp: { _ in })
     static let system =
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil ? LarsalCalls() : inert
 }
@@ -55,6 +67,11 @@ final class WindowRules: NSObject {
     private(set) weak var window: NSWindow?
     /// The window is hidden to the menu bar icon (APP-08.22).
     private(set) var hidden = false
+    /// INT-04.28 (E7-S5 R2-2, R3-1): a passkey request's prompts show alone
+    /// in its panel; while they do, Larsal becoming active for them leaves
+    /// this window as it was: in the menu bar, minimized, or hidden with
+    /// Larsal (`PasskeyFront`).
+    var promptAlone = false
     private var onTop = false
 
     /// The main window appeared: its red and yellow buttons follow these
@@ -155,10 +172,11 @@ final class WindowRules: NSObject {
     }
 
     /// Larsal became active by any means (APP-09.22): a window that is
-    /// minimized or hidden comes back; one already on screen keeps its place
-    /// behind another of Larsal's windows.
+    /// minimized or hidden comes back, unless a passkey prompt shows alone;
+    /// one already on screen keeps its place behind another of Larsal's
+    /// windows.
     func activated() {
-        guard hidden || window?.isMiniaturized == true else { return }
+        guard !promptAlone, hidden || window?.isMiniaturized == true else { return }
         bring()
     }
 
@@ -177,5 +195,83 @@ final class WindowRules: NSObject {
     func keepOnTop(_ floating: Bool) {
         onTop = floating
         window?.level = floating ? .floating : .normal
+    }
+}
+
+/// INT-04.28's window service for a passkey request's prompts, each alone in the passkey panel (R2-2a, R3-5).
+/// `raise()` runs once per request, as its first prompt shows (R3-2): Larsal becomes active for the panel with the
+/// activation call the window rules use (R3-3) and never runs the main window's rules (R3-1): `hold` keeps the
+/// window in the menu bar, minimized or hidden with Larsal (`WindowRules.promptAlone`), and a window on screen while
+/// Larsal is hidden or behind another app leaves the screen list, so unhiding or activating Larsal for the panel
+/// brings nothing else. What it returns runs once, after the request's last prompt: that window goes back to the
+/// screen list, behind, and Larsal hides again with it when it was hidden, and the app in front before (the
+/// browser) is in front again. Its closures act
+/// through `WindowRules`' macOS calls (`LarsalCalls`), which a test run gives as recorders or inert.
+struct PasskeyFront {
+    /// Larsal's main window: on screen (behind the app in front, or none
+    /// open), in the menu bar, or minimized.
+    enum Window { case onScreen, menuBar, minimized }
+
+    /// Larsal's state when a request's first prompt comes (R3-1).
+    struct Before: Equatable {
+        /// Larsal is hidden (Hide Larsal).
+        var hidden: Bool
+        var window: Window
+    }
+
+    var before: () -> Before
+    /// The app in front (the browser), when it is not Larsal.
+    var front: () -> pid_t?
+    /// While the request's prompts show: Larsal becoming active brings no
+    /// window back.
+    var hold: (Bool) -> Void
+    /// Larsal becomes active for the panel (R3-3).
+    var larsal: () -> Void
+    /// The main window leaves the screen list (`true`) or goes back to it,
+    /// at the back (`false`): Larsal hidden or behind another app.
+    var stash: (Bool) -> Void
+    var hide: () -> Void
+    var activate: (pid_t) -> Void
+
+    /// The service over `rules` and its macOS calls; a hidden launch's
+    /// calls (`.prohibited`) act on nothing.
+    static func system(_ rules: WindowRules) -> PasskeyFront {
+        let may = { rules.calls.policy() != .prohibited }
+        return PasskeyFront(
+            before: {
+                let window: Window =
+                    rules.hidden ? .menuBar : rules.window?.isMiniaturized == true ? .minimized : .onScreen
+                return Before(hidden: rules.calls.isHidden(), window: window)
+            },
+            front: { rules.calls.frontmost() },
+            hold: { rules.promptAlone = $0 },
+            larsal: {
+                // The window rules' own call for a window that must come to
+                // the front, not the cooperative `NSApp.activate()`.
+                if may() { rules.calls.activate() }
+            },
+            stash: { out in
+                guard may(), let window = rules.window else { return }
+                if out { window.orderOut(nil) } else { window.orderBack(nil) }
+            },
+            hide: { if may() { rules.calls.hide() } },
+            activate: { pid in if may() { rules.calls.activateApp(pid) } })
+    }
+
+    func raise() -> () -> Void {
+        let was = before()
+        let earlier = front()
+        // Activation brings Larsal's main window forward with the panel
+        // (R3-1): unless Larsal is already in front, it leaves the screen.
+        let stashed = was.window == .onScreen && (was.hidden || earlier != nil)
+        hold(true)
+        if stashed { stash(true) }
+        larsal()
+        return {
+            if stashed { stash(false) }
+            if was.hidden { hide() }
+            if let earlier { activate(earlier) }
+            hold(false)
+        }
     }
 }

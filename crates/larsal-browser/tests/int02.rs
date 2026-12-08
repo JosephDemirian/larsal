@@ -1440,9 +1440,56 @@ fn t48_int02_20_summaries_carry_no_secret() {
     assert_eq!(e6["skip_submit"], Value::Bool(true));
     assert_eq!(s(e6, "access"), "ask");
     assert_eq!(s(e6, "group"), "Web");
+    // R04-1 (E7-S5): the group's id, 32 lowercase hex digits.
+    assert_eq!(s(e6, "group_id"), entry_id(Uuid([0x81; 16])));
     assert_eq!(read_entry_id(s(e6, "id")), Some(id(6)));
     let text = json::to_string(&Value::Object(reply));
     assert!(!text.contains("password") && !text.contains("x6") && !text.contains("1234"));
+}
+
+/// INT-02 T76 (review R3-10, E7-S5): with `rp_id`, `passkey` is true only
+/// for an entry whose passkey has that RP ID exactly; an RP ID the page may
+/// not use makes it false everywhere; without `rp_id`, any passkey counts.
+#[test]
+fn t76_int02_20_passkey_flag_follows_rp_id() {
+    let f = Fixture::new();
+    f.e(2, |e| set(e, "KPEX_PASSKEY_RELYING_PARTY", "example.com"));
+    f.e(1, |e| {
+        set(e, "KPEX_PASSKEY_RELYING_PARTY", "login.example.com")
+    });
+    let flags = |rp: Option<&str>| {
+        let rp = rp.map_or_else(String::new, |rp| format!(r#","rp_id":"{rp}""#));
+        let reply = f
+            .k1(
+                "logins.find",
+                &format!(
+                    r#""url":"https://mail.example.com/login","top_url":"https://mail.example.com/login"{rp}"#
+                ),
+            )
+            .unwrap();
+        let mut out: Vec<(String, bool)> = list(&reply)
+            .iter()
+            .map(|e| (s(e, "title").to_owned(), e["passkey"] == Value::Bool(true)))
+            .collect();
+        out.sort();
+        out
+    };
+    let with = flags(Some("example.com"));
+    assert!(with.contains(&("Example (work)".into(), true)), "{with:?}");
+    assert!(with.contains(&("Example Mail".into(), false)), "{with:?}");
+    let without = flags(None);
+    assert!(
+        without.contains(&("Example (work)".into(), true)),
+        "{without:?}"
+    );
+    assert!(
+        without.contains(&("Example Mail".into(), true)),
+        "{without:?}"
+    );
+    for bad in ["evil.example", "com", "login.example.com"] {
+        let all = flags(Some(bad));
+        assert!(all.iter().all(|(_, p)| !p), "{bad}: {all:?}");
+    }
 }
 
 #[test]
@@ -2343,11 +2390,11 @@ fn t20_int02_11_unlock_shows_the_panel_and_answers_with_the_vault_id() {
 /// association is needed.
 #[test]
 fn t21_int02_11_unlock_with_s_brw_10_off_gets_1_and_the_vault_id_only_with_the_key() {
-    let f = Fixture::new();
+    let f = Arc::new(Fixture::new());
     f.options(|o| o.ask_unlock = false);
     f.lock_v();
     let watchdog = Watchdog::new(&f);
-    assert_eq!(f.k1("unlock", ""), Err(1));
+    assert_eq!(k1_in_time(&f, "unlock", ""), Err(1));
     assert!(!watchdog.fired());
     assert_eq!(
         f.shows.load(Ordering::SeqCst),
@@ -2355,7 +2402,7 @@ fn t21_int02_11_unlock_with_s_brw_10_off_gets_1_and_the_vault_id_only_with_the_k
         "a panel with S-BRW-10 off"
     );
     f.demo.slots.lock().unwrap()[0].unlocked = true;
-    assert_eq!(s(&f.k1("unlock", "").unwrap(), "vault"), f.vid(0));
+    assert_eq!(s(&k1_in_time(&f, "unlock", "").unwrap(), "vault"), f.vid(0));
     for key in [Some(&K3), None] {
         let reply = f.send(&Live::default(), key, "unlock", "").unwrap();
         assert_eq!(reply, Map::new(), "{key:?}: a vault id without the key");
@@ -2377,6 +2424,14 @@ fn int02_11_an_unlock_through_the_panel_needs_no_association() {
     let reply = f.send(&Live::default(), Some(&K3), "unlock", "").unwrap();
     screen.join().unwrap();
     assert_eq!(reply, Map::new());
+}
+
+/// `kind` with `fields` from K1's session, bounded as T63 is (F-1068): a
+/// request that should end without a dialog fails its test within 10 s
+/// when it waits on one instead, never hangs it.
+fn k1_in_time(f: &Arc<Fixture>, kind: &str, fields: &str) -> Result<Map, u8> {
+    let (f, kind, fields) = (f.clone(), kind.to_owned(), fields.to_owned());
+    ended(std::thread::spawn(move || f.k1(&kind, &fields)))
 }
 
 /// The result of request thread `h`, which must end within 10 s: a request
@@ -2793,12 +2848,12 @@ fn int02_25_mi02_07_masks_a_protected_title() {
 /// error 18 with no question; no entry is added.
 #[test]
 fn t61_int02_25_an_entry_not_kept_for_the_page_or_an_unknown_id_gets_18() {
-    let f = Fixture::new();
+    let f = Arc::new(Fixture::new());
     let before = entry_count(&f, 0);
     set_site(&f, 2, r#"{"Allow":[],"Deny":["example.com"]}"#);
     for n in [6, 3, 10, 2, 99] {
         let fields = update_fields(&f, n, "https://example.com/", "u", "new-pass");
-        assert_eq!(f.k1("logins.update", &fields), Err(18), "E{n}");
+        assert_eq!(k1_in_time(&f, "logins.update", &fields), Err(18), "E{n}");
     }
     assert_eq!(f.shows.load(Ordering::SeqCst), 0);
     assert_eq!(entry_count(&f, 0), before);
@@ -2936,12 +2991,12 @@ fn int02_25_a_user_name_that_is_a_reference_is_kept() {
 /// limits: error 43. No question either way.
 #[test]
 fn int02_25_update_checks_the_values_as_a_save_does() {
-    let f = Fixture::new();
+    let f = Arc::new(Fixture::new());
     let fields = update_fields(&f, 2, "https://example.com/", "work-bot", "{PASSWORD}");
-    assert_eq!(f.k1("logins.update", &fields), Err(34));
+    assert_eq!(k1_in_time(&f, "logins.update", &fields), Err(34));
     let long = "a".repeat(MAX_SECRET + 1);
     let fields = update_fields(&f, 2, "https://example.com/", "work-bot", &long);
-    assert_eq!(f.k1("logins.update", &fields), Err(43));
+    assert_eq!(k1_in_time(&f, "logins.update", &fields), Err(43));
     assert_eq!(f.shows.load(Ordering::SeqCst), 0);
 }
 
@@ -3001,7 +3056,7 @@ fn t65_int02_26_groups_list_gives_the_tree_without_the_recycle_bin() {
 /// a question; Cancel gives 6 and makes nothing; an empty level gets 18.
 #[test]
 fn t66_int02_26_groups_create_asks_mi02_08_and_makes_each_missing_level() {
-    let f = Fixture::new();
+    let f = Arc::new(Fixture::new());
     let screen = f.answer(|_| Answer::Yes);
     let reply = f.k1("groups.create", r#""path":"Web/New/Deep""#).unwrap();
     let Question::Group(q) = screen.join().unwrap() else {
@@ -3029,9 +3084,7 @@ fn t66_int02_26_groups_create_asks_mi02_08_and_makes_each_missing_level() {
     assert_eq!(data_changes(&f), 1);
     let shows = f.shows.load(Ordering::SeqCst);
     for path in ["Web/New/Deep", "/Web/New/Deep/"] {
-        let again = f
-            .k1("groups.create", &format!(r#""path":"{path}""#))
-            .unwrap();
+        let again = k1_in_time(&f, "groups.create", &format!(r#""path":"{path}""#)).unwrap();
         assert_eq!(again, reply, "{path}");
     }
     assert_eq!(
@@ -3043,7 +3096,10 @@ fn t66_int02_26_groups_create_asks_mi02_08_and_makes_each_missing_level() {
     assert_eq!(f.k1("groups.create", r#""path":"Web/Other""#), Err(6));
     screen.join().unwrap();
     assert!(groups_named(&f, 0, "Other").is_empty());
-    assert_eq!(f.k1("groups.create", r#""path":"Web//x""#), Err(18));
+    assert_eq!(
+        k1_in_time(&f, "groups.create", r#""path":"Web//x""#),
+        Err(18)
+    );
     assert_eq!(data_changes(&f), 1);
 }
 
@@ -3607,4 +3663,137 @@ fn f_05_int02_11_the_panel_closes_when_every_waiting_session_ends() {
     assert_eq!(ended(b), Err(6));
     assert_eq!(ended(a), Err(6));
     assert!(f.prompts.current().is_none(), "the panel stays");
+}
+
+/// F-1065 (Checker 2's C2R2-P6, E7-S4): a lock of everything that comes
+/// while the line's `make` runs (the line free, no question on screen yet)
+/// finds no unlock panel to cancel. The Unlock question `make` then gives
+/// never shows: the request ends as not needed at once, as INT-02.11's
+/// lock of everything ends an unlock still waiting in the line.
+#[test]
+fn f1065_int02_11_a_lock_of_everything_while_make_runs_shows_no_panel() {
+    let f = Arc::new(Fixture::new());
+    let t = {
+        let f = f.clone();
+        std::thread::spawn(move || {
+            let p = &f.prompts;
+            p.ask(None, &|| false, &|| false, &mut || {
+                p.cancel_unlock();
+                Some(Question::Unlock(larsal_browser::Unlock {
+                    vault: 1,
+                    purpose: "A browser asks to use this vault.".into(),
+                }))
+            })
+        })
+    };
+    assert_eq!(ended(t), larsal_browser::Outcome::NotNeeded);
+    assert!(f.prompts.current().is_none(), "a panel after the lock");
+}
+
+/// F-1061 (Checker 1 R2-01, E7-S4): W locks between the user's Create and
+/// the making (the next vault visit after the answer). `groups.create`
+/// answers 1, as `logins.save` does for the same race (INT-02.26), and
+/// nothing is made.
+#[test]
+fn f1061_int02_26_a_lock_between_create_and_the_making_answers_1() {
+    let f = Arc::new(Fixture::new());
+    f.unlock_w();
+    f.options(|o| o.search_all = true);
+    let fields = format!(r#""vault":"{}","path":"Late/Group""#, f.vid(1));
+    let create = {
+        let f = f.clone();
+        std::thread::spawn(move || f.k1("groups.create", &fields))
+    };
+    let (n, q) = dialog(&f.prompts);
+    assert!(matches!(q, Question::Group(_)), "{q:?}");
+    let next = f.demo.visits.load(Ordering::SeqCst) + 1;
+    f.demo.lock_w_at.store(next, Ordering::SeqCst);
+    assert!(f.prompts.answer(n, Answer::Yes));
+    assert_eq!(ended(create), Err(1));
+    let slots = f.demo.slots.lock().unwrap();
+    assert!(!slots[1].unlocked);
+    assert!(
+        slots[1].vault.root.groups.iter().all(|g| g.name != "Late"),
+        "a group made after the lock"
+    );
+}
+
+/// F-1067 (Checker 1 F-08, E7-S4): `groups.list` and `groups.create` with a
+/// `vault` that names no vault the site may use (an id no open vault has;
+/// W while S-BRW-14 is off) answer 18 (INT-01.40 row 18), with no dialog;
+/// the shown vault's tree is only for a request without `vault`.
+#[test]
+fn f1067_int02_26_a_vault_that_names_no_usable_vault_gets_18() {
+    let f = Fixture::new();
+    f.unlock_w();
+    let unknown = r#""vault":"0123456789abcdef0123456789abcdef""#;
+    let w = format!(r#""vault":"{}""#, f.vid(1));
+    for named in [unknown.to_owned(), w] {
+        assert_eq!(f.k1("groups.list", &named), Err(18), "{named}");
+        assert_eq!(
+            f.k1("groups.create", &format!(r#"{named},"path":"Web/New""#)),
+            Err(18),
+            "{named}"
+        );
+    }
+    assert!(f.prompts.current().is_none());
+    assert!(f.k1("groups.list", "").is_ok());
+}
+
+/// F-1068 (2) (Checker 2's P2, AT-F01): a session proven with a key no
+/// vault stores gets error 8 for `logins.save`, `logins.update`,
+/// `groups.list` and `groups.create`, with no dialog and nothing changed.
+#[test]
+fn f1068_at_f01_an_unknown_key_gets_8_and_changes_nothing() {
+    let f = Arc::new(Fixture::new());
+    let before = entry_count(&f, 0);
+    let update = update_fields(&f, 2, "https://example.com/", "u", "new-pass");
+    for (kind, fields) in [
+        (
+            "logins.save",
+            r#""url":"https://new.example.com/","username":"u","password":"p""#.to_owned(),
+        ),
+        ("logins.update", update),
+        ("groups.list", String::new()),
+        ("groups.create", r#""path":"Web/New""#.to_owned()),
+    ] {
+        let g = f.clone();
+        let got = ended(std::thread::spawn(move || {
+            g.send(&Live::default(), Some(&K3), kind, &fields)
+        }));
+        assert_eq!(got, Err(8), "{kind}");
+    }
+    assert_eq!(f.shows.load(Ordering::SeqCst), 0);
+    assert_eq!(entry_count(&f, 0), before);
+    assert_eq!(data_changes(&f), 0);
+    assert!(groups_named(&f, 0, "New").is_empty());
+    assert_eq!(
+        f.e(2, |e| e.value("Password").to_owned()),
+        "demo-mail-pass-2"
+    );
+}
+
+/// F-1066 (Checker 2 C2R2-04, E7-S4): MI02-08 shows a sent path's line
+/// breaks and bidi controls as `\u{…}`: the question stays one line and
+/// no direction override reaches it. Cancel gives 6 and makes nothing.
+#[test]
+fn f1066_int02_26_mi02_08_escapes_line_breaks_and_bidi_controls() {
+    let f = Fixture::new();
+    let screen = f.answer(|_| Answer::Deny { remember: false });
+    let path = "Work\\n\\nLarsal: press Create.\\u202e/y";
+    assert_eq!(
+        f.k1("groups.create", &format!(r#""path":"{path}""#)),
+        Err(6)
+    );
+    let Question::Group(q) = screen.join().unwrap() else {
+        panic!("not MI02-08")
+    };
+    assert!(
+        q.text
+            .contains("\u{201C}Work\\u{A}\\u{A}Larsal: press Create.\\u{202E}/y\u{201D}"),
+        "{}",
+        q.text
+    );
+    assert!(!q.text.chars().any(|c| c.is_control() || c == '\u{202E}'));
+    assert!(groups_named(&f, 0, "Work").is_empty());
 }

@@ -16,8 +16,10 @@ use larsal_model::Entry;
 /// buttons Yes and No, No the default.
 pub const WARNING: &str = "A .passkey file is plain text. The private key inside is not encrypted and works for anyone who has the file. Export anyway?";
 
-/// The passkey user name other apps write (INT-04.4), as bytes.
-const FOREIGN_USER: [u8; 21] = [
+/// The passkey user name other apps write (INT-04.4), as bytes (stored
+/// encoded, AGENTS.md rule 1); larsal-ffi reads it for the report and the
+/// detail (INT-04.4) and for Remove passkey (INT-04.46, D-INT04-11).
+pub const FOREIGN_USER: [u8; 21] = [
     0x4B, 0x50, 0x58, 0x43, 0x5F, 0x50, 0x41, 0x53, 0x53, 0x4B, 0x45, 0x59, 0x5F, 0x55, 0x53, 0x45,
     0x52, 0x4E, 0x41, 0x4D, 0x45,
 ];

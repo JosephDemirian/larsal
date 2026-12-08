@@ -44,8 +44,18 @@ pub enum Question {
     Update(Ask),
     /// MI02-08 with "Cancel" and "Create" (INT-02.26).
     Group(Ask),
-    /// The vault picker MI02-09 with "Cancel" and "Save Here" (INT-02.27).
+    /// The vault picker MI02-09 with "Cancel" and "Save Here" (INT-02.27);
+    /// for a passkey its title is MI04-19 (INT-04.20).
     Pick(VaultPick),
+    /// MI04-02, the notice with one OK button (INT-04.21): OK is
+    /// [`Answer::Yes`], closing it a Deny.
+    Notice(Ask),
+    /// MI04-01, the overwrite question with Replace (MI04-11, [`Answer::Yes`])
+    /// and Cancel, the default (INT-04.6).
+    Overwrite(Ask),
+    /// The unlock panel in its verify use (APP-06.31, INT-04.56 step 2): the
+    /// password only, answered with [`Answer::Password`].
+    Verify(Verify),
 }
 
 impl Question {
@@ -58,6 +68,8 @@ impl Question {
             Self::Unlock(u) => u.vault,
             Self::Update(a) | Self::Group(a) => a.vault,
             Self::Pick(p) => p.vault,
+            Self::Notice(a) | Self::Overwrite(a) => a.vault,
+            Self::Verify(v) => v.vault,
         }
     }
 }
@@ -82,6 +94,57 @@ pub struct Ask {
     /// The text holds the mask of a hidden value in place of the title.
     pub hidden: bool,
 }
+
+/// APP-06.31: the unlock panel in its verify use, for a passkey request
+/// (INT-04.56 step 2). It asks for the password only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verify {
+    /// The vault whose password verifies, as [`crate::Vaults`] names it:
+    /// the target's or the chosen entry's, never another open vault.
+    pub vault: u64,
+    /// MI04-39 (sign-in) or MI04-40 (save).
+    pub purpose: String,
+    /// M06-05, M06-06 or a security key's message after a try, else
+    /// `None`.
+    pub error: Option<String>,
+    /// Rust checks the typed password: the panel stays, its form disabled
+    /// and its button still M06-42, and it takes no answer (APP-06.31).
+    pub busy: bool,
+}
+
+/// The password typed in the verify panel (APP-06.31), handed to Rust to
+/// check. Wiped when the last copy goes; `Debug` prints `[hidden]`; two
+/// answers are equal only when they are the same typed text.
+#[derive(Clone)]
+pub struct Typed(std::sync::Arc<larsal_crypto::secret::SecretString>);
+
+impl Typed {
+    /// Takes the typed text.
+    #[must_use]
+    pub fn new(text: larsal_crypto::secret::SecretString) -> Self {
+        Self(std::sync::Arc::new(text))
+    }
+
+    /// The typed text, for the check.
+    #[must_use]
+    pub fn expose(&self) -> &larsal_crypto::secret::SecretString {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[hidden]")
+    }
+}
+
+impl PartialEq for Typed {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Typed {}
 
 /// INT-02.27: "Save the sign-in in which vault?".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +234,10 @@ pub enum Answer {
     Yes,
     /// "Save Here" with this vault (INT-02.27).
     Vault(u64),
+    /// The verify panel's Confirm (M06-42) with the typed password
+    /// (APP-06.31). It is only an answer: Rust checks it, and only that
+    /// check verifies the user (INT-04.56).
+    Password(Typed),
 }
 
 /// How a request's turn at the dialog ended.
@@ -196,6 +263,8 @@ struct Showing {
     /// `None`: no time limit (the unlock panel, INT-01.45).
     until: Option<Instant>,
     answer: Option<Answer>,
+    /// A request's [`Turn`] (a passkey request, INT-04.29) holds the line.
+    turn: bool,
 }
 
 #[derive(Default)]
@@ -248,9 +317,29 @@ impl Prompts {
     /// question.
     #[must_use]
     pub fn current(&self) -> Option<(u64, Question)> {
+        self.shown().map(|(id, question, _)| (id, question))
+    }
+
+    /// [`Prompts::current`] and, read with it, whether the dialog is a
+    /// prompt of a request's [`Turn`]: a passkey request's, which shows in
+    /// Larsal's passkey panel and never brings Larsal's window (INT-04.28,
+    /// INT-04.29; E7-S5 R3-1, R3-5).
+    #[must_use]
+    pub fn shown(&self) -> Option<(u64, Question, bool)> {
         let line = self.line();
         let shown = line.shown.as_ref()?;
-        Some((shown.id, shown.question.clone()?))
+        Some((shown.id, shown.question.clone()?, shown.turn))
+    }
+
+    /// The request whose [`Turn`] holds the line (a passkey request,
+    /// INT-04.29): its id, which each of its prompts carries in
+    /// [`Prompts::current`], from the turn's start until it ends, also
+    /// between two of its prompts. Larsal raises its passkey panel once for
+    /// the request and gives back its earlier state once, when this ends
+    /// (INT-04.28; E7-S5 R3-2).
+    #[must_use]
+    pub fn turn_id(&self) -> Option<u64> {
+        self.line().shown.as_ref().filter(|s| s.turn).map(|s| s.id)
     }
 
     /// How many locks of everything there have been ([`Prompts::cancel_unlock`]).
@@ -262,11 +351,13 @@ impl Prompts {
     /// Answers dialog `id`; false when it is no longer on screen.
     pub fn answer(&self, id: u64, answer: Answer) -> bool {
         let mut line = self.line();
-        let Some(shown) = line
-            .shown
-            .as_mut()
-            .filter(|s| s.id == id && s.question.is_some() && s.answer.is_none())
-        else {
+        let Some(shown) = line.shown.as_mut().filter(|s| {
+            s.id == id
+                && s.answer.is_none()
+                && s.question
+                    .as_ref()
+                    .is_some_and(|q| !matches!(q, Question::Verify(v) if v.busy))
+        }) else {
             return false;
         };
         shown.answer = Some(answer);
@@ -351,10 +442,17 @@ impl Prompts {
                     question: None,
                     until: None,
                     answer: None,
+                    turn: false,
                 });
+                // F-1065: a lock of everything while `make` runs finds no
+                // unlock panel to cancel; the count it moved ends the
+                // Unlock question here instead of showing it after the lock.
+                let locks = line.locks;
                 drop(line);
                 let question = make();
                 line = self.line();
+                let question =
+                    question.filter(|q| !matches!(q, Question::Unlock(_)) || line.locks == locks);
                 let Some(question) = question else {
                     line.shown = None;
                     drop(line);
@@ -378,6 +476,67 @@ impl Prompts {
         }
     }
 
+    /// INT-04.29: waits for a turn at the line that holds several prompts in
+    /// a row (a passkey request's notice, picker, questions and verify
+    /// panel), so no other dialog shows between them. `gone` tells that the
+    /// session ended (the turn is `Err(Outcome::Gone)`), `locked` that a
+    /// vault the request uses locked (`Err(Outcome::Ended)`). The turn ends
+    /// when the [`Turn`] drops.
+    ///
+    /// # Errors
+    /// [`Outcome::Busy`] when [`MAX_QUEUE`] already wait; `Gone` or `Ended`
+    /// as above while waiting.
+    pub fn turn(
+        &self,
+        limit: Duration,
+        gone: &dyn Fn() -> bool,
+        locked: &dyn Fn() -> bool,
+    ) -> Result<Turn<'_>, Outcome> {
+        let mut line = self.line();
+        if line.waiting.len() >= MAX_QUEUE {
+            return Err(Outcome::Busy);
+        }
+        let id = line.next;
+        line.next = line.next.wrapping_add(1);
+        line.waiting.push_back(id);
+        loop {
+            let ended = if gone() {
+                Some(Outcome::Gone)
+            } else if locked() {
+                Some(Outcome::Ended)
+            } else {
+                None
+            };
+            if let Some(outcome) = ended {
+                line.waiting.retain(|w| *w != id);
+                drop(line);
+                self.after(false);
+                return Err(outcome);
+            }
+            if line.shown.is_none() && line.waiting.front() == Some(&id) {
+                line.waiting.pop_front();
+                line.shown = Some(Showing {
+                    id,
+                    question: None,
+                    until: None,
+                    answer: None,
+                    turn: true,
+                });
+                return Ok(Turn {
+                    prompts: self,
+                    id,
+                    limit,
+                    until: None,
+                });
+            }
+            line = self
+                .turn
+                .wait_timeout(line, TICK)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// A request left the line: the next may go, and the screen reads again
     /// when the dialog on it closed.
     fn after(&self, was_shown: bool) {
@@ -385,5 +544,113 @@ impl Prompts {
         if was_shown {
             (self.changed)();
         }
+    }
+}
+
+/// One request's turn at the line (INT-04.29): its prompts show one after
+/// another and share one time limit, which starts when the first shows
+/// (INT-04.18). While it is held, no other request's dialog shows.
+pub struct Turn<'p> {
+    prompts: &'p Prompts,
+    id: u64,
+    limit: Duration,
+    until: Option<Instant>,
+}
+
+impl std::fmt::Debug for Turn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Turn").field("id", &self.id).finish()
+    }
+}
+
+impl Turn<'_> {
+    /// Shows `question` and waits for its answer. It closes as
+    /// [`Outcome::Ended`] when the turn's time limit ends or `locked` turns
+    /// true, and as [`Outcome::Gone`] when `gone` does. `own` is the
+    /// prompt's own shorter limit (the group question's 60 seconds,
+    /// INT-04.24): when it ends first, the answer is a Deny, as Cancel.
+    pub fn ask(
+        &mut self,
+        own: Option<Duration>,
+        gone: &dyn Fn() -> bool,
+        locked: &dyn Fn() -> bool,
+        question: Question,
+    ) -> Outcome {
+        let p = self.prompts;
+        let start = (p.clock)();
+        let until = *self
+            .until
+            .get_or_insert_with(|| start.checked_add(self.limit).unwrap_or(start));
+        let own_until = own
+            .and_then(|o| start.checked_add(o))
+            .filter(|o| *o < until);
+        let mut line = p.line();
+        match line.shown.as_mut().filter(|s| s.id == self.id) {
+            Some(shown) => {
+                shown.question = Some(question);
+                shown.until = Some(own_until.unwrap_or(until));
+                shown.answer = None;
+            }
+            None => return Outcome::Ended,
+        }
+        drop(line);
+        (p.changed)();
+        line = p.line();
+        loop {
+            let now = (p.clock)();
+            let ended = if gone() {
+                Some(Outcome::Gone)
+            } else if locked() || now >= until {
+                Some(Outcome::Ended)
+            } else if own_until.is_some_and(|o| now >= o) {
+                Some(Outcome::Answered(Answer::Deny { remember: false }))
+            } else {
+                line.shown
+                    .as_mut()
+                    .filter(|s| s.id == self.id)
+                    .and_then(|s| s.answer.take())
+                    .map(Outcome::Answered)
+            };
+            if let Some(outcome) = ended {
+                if let Some(shown) = line.shown.as_mut().filter(|s| s.id == self.id) {
+                    // APP-06.31: a typed password keeps the verify panel on
+                    // screen, busy, until Rust's check ends (the next ask or
+                    // the turn's end); every other end closes the dialog.
+                    match (&outcome, shown.question.as_mut()) {
+                        (Outcome::Answered(Answer::Password(_)), Some(Question::Verify(v))) => {
+                            v.busy = true;
+                            v.error = None;
+                        }
+                        _ => shown.question = None,
+                    }
+                    shown.until = None;
+                    shown.answer = None;
+                }
+                drop(line);
+                (p.changed)();
+                return outcome;
+            }
+            line = p
+                .turn
+                .wait_timeout(line, TICK)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut line = self.prompts.line();
+        // A question kept on screen closes now, so the screen reads again.
+        let mut kept = false;
+        if line.shown.as_ref().is_some_and(|s| s.id == self.id) {
+            kept = line.shown.take().is_some_and(|s| s.question.is_some());
+        }
+        drop(line);
+        // E7-S5 R3-2: a turn that showed a prompt reads the screen again at
+        // its end, so Larsal gives back its earlier state once, after the
+        // request's last prompt (INT-04.28).
+        self.prompts.after(kept || self.until.is_some());
     }
 }

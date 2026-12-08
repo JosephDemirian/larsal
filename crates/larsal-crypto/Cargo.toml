@@ -100,6 +100,11 @@ test-kem-secret = []
 # the OS source fail for New SSH Key's generator. Only larsal-ffi's
 # dev-dependency turns it on; a normal build has no such seam.
 test-random = []
+# E7-S5 (lead ruling (3)): sign.rs `passkey_hook`, INT-04's key hook (a fixed
+# key pair and credential id, the counts of key pairs and signatures). Only
+# larsal-browser's and larsal-ffi's dev-dependencies turn it on; a normal
+# build has no such hook.
+test-passkey-keys = []
 # E25-S5 (CRY-05.11): tls.rs, the X25519MLKEM768 key exchange group of the
 # link to Larsal's server. Only larsal-platform's `net` and larsal-server turn
 # it on; the web vault's build never does.

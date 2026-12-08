@@ -246,7 +246,7 @@ private struct Confirm: View {
             if let editor {
                 editor.run { try session.removePasskey(vault: vault) }
             } else {
-                model.removeReportPasskey()  // the Passkeys report's Remove (INT-04.46)
+                model.removeReportPasskey()  // the Passkeys tab's or the Entry menu's (INT-04.46)
             }
         case .removeField(let name): editor?.run { try session.removeField(vault: vault, name: name) }
         case .removeCustomData(let key): editor?.run { try session.removeCustomData(vault: vault, key: key) }

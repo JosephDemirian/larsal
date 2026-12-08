@@ -5,7 +5,10 @@ import SwiftUI
 /// The bridge's dialogs (INT-02.15): the Connect dialog (INT-02.4), the
 /// site access prompt (INT-02.18), the unlock panel (INT-02.11), the update
 /// question (MI02-07), the group question (MI02-08) and the vault picker
-/// (MI02-09). Rust holds the line and every word; titles and user names are
+/// (MI02-09); for passkeys (INT-04) the verify panel (APP-06.31), the
+/// exclude notice (MI04-02) and the overwrite question (MI04-01), and the
+/// picker and group question when a passkey request asks them, each in the
+/// passkey panel (BrowserVerify.swift, INT-04.28). Rust holds the line and every word; titles and user names are
 /// plain text (AT-E01), never a protected value or a password: one Rust
 /// hides comes empty with its mark, or as the mask, and reads "hidden".
 extension MainWindowModel {
@@ -17,13 +20,21 @@ extension MainWindowModel {
 
     /// Reads the bridge's dialog: a new one shows, an ended one (answered,
     /// timed out, its vault locked, its session gone) closes. The unlock
-    /// panel shows alone, as Auto-Type's does (APP-06.27); the others over
-    /// the window.
+    /// panel shows alone, as Auto-Type's does (APP-06.27); every prompt of a
+    /// passkey request (Rust's turn: the verify panel, MI04-02, MI04-01, the
+    /// vault picker and the group question) alone in the passkey panel,
+    /// raised once for the request and restored once after its last prompt
+    /// by INT-04.28's window service (APP-06.31, R2-2, R3-1, R3-2, R3-5);
+    /// the others over the window.
     func refreshBrowser() {
         let question = session.browserQuestion()
+        let turn = session.browserPasskeyTurn()
         let unlock = question?.kind == "unlock"
+        // Rust says it with the question, in the same read (R3-5).
+        let passkey = question?.passkey == true
         BrowserUnlocks.show(unlock ? question : nil, window: self)
-        let ask = unlock ? nil : question
+        BrowserVerifies.show(passkey ? question : nil, turn: turn, window: self)
+        let ask = unlock || passkey ? nil : question
         if ask?.id != browserAsk?.id {
             browserAsk = ask
         }
@@ -43,8 +54,9 @@ extension MainWindowModel {
         browserAsk = nil
     }
 
-    /// MI02-07's Update or MI02-08's Create (`yes`); Not Now, Cancel or
-    /// Escape otherwise (INT-02.25, INT-02.26).
+    /// MI02-07's Update, MI02-08's Create, MI04-01's Replace or MI04-02's
+    /// OK (`yes`); Not Now, Cancel or Escape otherwise (INT-02.25,
+    /// INT-02.26, INT-04.6, INT-04.21).
     func answerBrowserQuestion(_ yes: Bool) {
         guard let ask = browserAsk else { return }
         session.answerBrowserQuestion(id: ask.id, yes: yes)
@@ -211,41 +223,81 @@ struct BrowserAccessRow: View {
 
 /// Frames `e7-s4-update-question` and `e7-s4-group-question` (proposed):
 /// MI02-07 with Not Now and the primary Update, or MI02-08 with Cancel and
-/// the primary Create; Rust's one sentence, never a password. A title Rust
+/// the primary Create; frames `e7-s5-exclude-notice` and
+/// `e7-s5-overwrite-question` (proposed): MI04-02 with OK, MI04-01 with
+/// Replace and the default Cancel, in the passkey panel. Rust's one sentence, never a password. A title Rust
 /// hides (INT-02.18) comes as the mask and reads "hidden".
 struct BrowserQuestionDialog: View {
-    let window: MainWindowModel
     let ask: BrowserQuestion
+    /// Update, Create, Replace or OK (`true`); Not Now or Cancel (`false`).
+    let answer: (Bool) -> Void
+
+    init(ask: BrowserQuestion, answer: @escaping (Bool) -> Void) {
+        self.ask = ask
+        self.answer = answer
+    }
+
+    /// Over the main window (INT-02.15).
+    init(window: MainWindowModel, ask: BrowserQuestion) {
+        self.init(ask: ask) { window.answerBrowserQuestion($0) }
+    }
 
     var body: some View {
-        let update = ask.kind == "update"
         // DialogCard reads its `user` in the title "hidden" while user names
         // are masked: here the mask Rust put in place of the title.
-        DialogCard(
-            tint: "teal", glyph: update ? "arrows-clockwise" : "folder-simple", title: ask.text,
-            user: ask.hidden ? Masked.text : nil
-        ) {
+        DialogCard(tint: "teal", glyph: glyph, title: ask.text, user: ask.hidden ? Masked.text : nil) {
             EmptyView()
         } foot: {
-            SheetButton(title: update ? "Not Now" : "Cancel", cancel: true) { window.answerBrowserQuestion(false) }
-            SheetButton(title: update ? "Update" : "Create", kind: .primary) { window.answerBrowserQuestion(true) }
+            switch ask.kind {
+            case "notice":
+                // MI04-02: OK alone, the default; Escape is a cancel.
+                SheetButton(title: "OK", kind: .primary) { answer(true) }
+            case "overwrite":
+                // MI04-01: Replace (MI04-11) and Cancel, Cancel the default.
+                SheetButton(title: "Replace") { answer(true) }
+                SheetButton(title: "Cancel", kind: .primary) { answer(false) }
+            default:
+                let update = ask.kind == "update"
+                SheetButton(title: update ? "Not Now" : "Cancel", cancel: true) {
+                    answer(false)
+                }
+                SheetButton(title: update ? "Update" : "Create", kind: .primary) {
+                    answer(true)
+                }
+            }
         }
         .environment(\.maskUserNames, ask.hidden)
+    }
+
+    private var glyph: String {
+        switch ask.kind {
+        case "update": "arrows-clockwise"
+        case "notice": "info"
+        case "overwrite": "key"
+        default: "folder-simple"
+        }
     }
 }
 
 /// Frame `e7-s4-vault-picker` (proposed): MI02-09 over one choice per usable
 /// vault, the shown vault chosen at first (INT-02.27; Rust's `vault`), Cancel
-/// and the primary Save Here.
+/// and the primary Save Here; for a passkey MI04-19, in the passkey panel
+/// (INT-04.20, R3-5).
 struct BrowserPickDialog: View {
-    let window: MainWindowModel
     let ask: BrowserQuestion
+    /// Save Here with the chosen vault; `nil` is Cancel.
+    let answer: (UInt64?) -> Void
     @State private var chosen: UInt64
 
-    init(window: MainWindowModel, ask: BrowserQuestion) {
-        self.window = window
+    init(ask: BrowserQuestion, answer: @escaping (UInt64?) -> Void) {
         self.ask = ask
+        self.answer = answer
         _chosen = State(initialValue: ask.vault)
+    }
+
+    /// Over the main window (INT-02.15).
+    init(window: MainWindowModel, ask: BrowserQuestion) {
+        self.init(ask: ask) { window.answerBrowserPick($0) }
     }
 
     var body: some View {
@@ -258,8 +310,8 @@ struct BrowserPickDialog: View {
                 }
             }
         } foot: {
-            SheetButton(title: "Cancel", cancel: true) { window.answerBrowserPick(nil) }
-            SheetButton(title: "Save Here", kind: .primary) { window.answerBrowserPick(chosen) }
+            SheetButton(title: "Cancel", cancel: true) { answer(nil) }
+            SheetButton(title: "Save Here", kind: .primary) { answer(chosen) }
         }
     }
 }

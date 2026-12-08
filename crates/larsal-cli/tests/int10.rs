@@ -3304,3 +3304,58 @@ fn e20_s2_b17_saves_read_the_system_clock() {
     assert_eq!(o.code, Some(0), "{}{}", o.out, o.err);
     between(before, after);
 }
+
+/// INT-04 T81 (INT-04.55, story E7-S5): a vault holding INT-04's P1, made
+/// with Larsal's own model and writer (never the reference command line):
+/// `show` with all attributes lists the passkey fields, the protected ones
+/// as `(hidden)`; `search attr:alice` finds nothing, since search over
+/// custom fields skips passkey fields (FEA-01). The reference's installed
+/// version column is Verify's.
+#[test]
+fn int04_t81_show_lists_passkey_fields_and_search_skips_them() {
+    let d = Dir::new("int04-t81");
+    let mut v = small_vault("Example (Passkey)");
+    let e = find_mut(&mut v.root, "Example (Passkey)").unwrap();
+    for (name, value, protected) in [
+        ("UserName", "alice", false),
+        ("URL", "https://example.com", false),
+        ("KPEX_PASSKEY_RELYING_PARTY", "example.com", false),
+        ("KPEX_PASSKEY_USERNAME", "alice", false),
+        (
+            "KPEX_PASSKEY_CREDENTIAL_ID",
+            "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+            true,
+        ),
+        ("KPEX_PASSKEY_USER_HANDLE", "ZGVtby11c2VyLTE", true),
+        (
+            "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJz4DANKB5wE/aun9YNvMxcb01J08p7XHSBBA11G5GlI\n-----END PRIVATE KEY-----\n",
+            true,
+        ),
+        ("KPEX_PASSKEY_FLAG_BE", "1", false),
+        ("KPEX_PASSKEY_FLAG_BS", "1", false),
+    ] {
+        e.set_field(name.into(), field(value, protected));
+    }
+    store(&d.path("p.larsalvault"), &v, "demo-pass");
+    let o = d.run(
+        &["show", "--all", "p.larsalvault", "Example (Passkey)"],
+        "demo-pass\n",
+    );
+    assert_eq!(o.code, Some(0), "{}", o.err);
+    let l = lines(&o.out);
+    for want in [
+        "KPEX_PASSKEY_CREDENTIAL_ID: (hidden)",
+        "KPEX_PASSKEY_FLAG_BE: 1",
+        "KPEX_PASSKEY_FLAG_BS: 1",
+        "KPEX_PASSKEY_PRIVATE_KEY_PEM: (hidden)",
+        "KPEX_PASSKEY_RELYING_PARTY: example.com",
+        "KPEX_PASSKEY_USER_HANDLE: (hidden)",
+        "KPEX_PASSKEY_USERNAME: alice",
+    ] {
+        assert!(l.contains(&want), "{want}: {}", o.out);
+    }
+    let o = d.run(&["search", "p.larsalvault", "attr:alice"], "demo-pass\n");
+    assert_eq!(o.code, Some(1), "{}{}", o.out, o.err);
+    assert!(o.out.is_empty(), "{}", o.out);
+}

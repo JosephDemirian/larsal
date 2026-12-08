@@ -1086,6 +1086,110 @@ const E24_S3D_FRAMES = [
 ];
 P.push({id:'e24-s3d',title:'E24-S3d · SSH keys on a security key (proposed)',line:'Adds the touch notice of an SSH sign by a key on a security key: M06-35’s words (MI06-40) from the moment the request has gone to the key until the wait ends, alone or above the next request’s question; and the three ways a sign can end without a signature, in frame git-error’s layout with Close only: no key connected (MI06-41, M06-17’s words), no touch before the request’s deadline (MI06-42, M06-18’s words), any other failure (MI06-43, the heading alone). Where the notice shows with the main window closed, and whether the window comes forward, is the owner’s choice. Serves INT-06.E24.17, INT-06.E24.19, INT-06.E24.29. Waiting: the owner’s OK.',frames:E24_S3D_FRAMES.map(([state,title,text,body,foot,rules,icon])=>({id:`e24-s3d-${state}`,t:`E24-S3d ${title}`,n:`${rules}. Proposal only.`,card:true,after:win=>{win.closest('figure').style.width='min-content';},html:()=>dlg('--teal',icon,title,text,body,foot,'wide').replace('class="dlg wide"','class="dlg wide" style="width:600px"')}))});
 // ---------- end E24-S3d proposal additions ----------
+// ---------- E7-S5 Passkeys (proposed) ----------
+// D-INT04-17's list, each state with its words, over demo data: Larsal's own prompts (the verify use of the unlock panel, MI04-02, MI04-01) and the .passkey placement dialog (INT-04.48), which E7-S5 builds; and the states of the extension's passkey frames and fill menu that the locked frames do not draw, which E7-S7i builds.
+const e7s5Fit = (win) => { win.closest('figure').style.width = 'min-content'; };
+const E7S5_SIGN = 'Firefox wants to sign in to github.com with a passkey from “Personal”.';
+const E7S5_SAVE = 'Firefox wants to save a passkey for paypal.com in “Personal”.';
+// APP-06.31: W-17's card in its verify use: the purpose line, the tile, M06-41 in UL-TITLE's place, UL-PW alone, Cancel and M06-42 in UL-GO's place. `line`: UL-ERR (red) or, `grey`, M06-35; `busy`: the form disabled, the button still M06-42.
+const e7s5Verify = ({ purpose = E7S5_SIGN, line = '', grey = false, busy = false } = {}) => {
+  const off = busy ? ' disabled' : '';
+  const err = line ? (grey ? `<p class="help" role="status" style="margin:8px 0 0">${line}</p>` : `<div class="uerr" style="margin-top:8px">${ic('warning-circle')}<span>${line}</span></div>`) : '';
+  return `<div class="wiz"><div class="wtop"><div class="lights"><i></i><i></i><i></i></div><b>Confirm it's you</b></div><div class="wmain" style="padding:23px 25px"><div class="ucard" style="width:auto"><p style="margin:0 0 16px;font-size:13px;color:var(--muted)">${purpose}</p>${tile('--teal', 'keyhole', 'xl')}<h1>Confirm it's you</h1><div class="path" style="overflow-wrap:anywhere">~/Documents/Passwords/Personal.larsalvault</div>
+  <form class="stack" onsubmit="return false"${busy ? ' style="opacity:.55"' : ''}>
+    <div><label class="lab">Password</label><div class="inp lg${line && !grey ? ' bad' : ''}">${ic('key')}<input type="password" placeholder="Password" autocomplete="off"${off}>${ibtn('eye', 'Show password')}</div>${err}</div>
+    <div style="display:flex;gap:8px"><button class="btn xl"${off}>Cancel</button><button class="btn primary xl" style="flex:1"${off}>Confirm</button></div></form></div></div></div>`;
+};
+const e7s5VerifyFrame = (id, t, n, opts) => ({ id, t, n, w: 446, html: () => e7s5Verify(opts) });
+// The extension's save frame (`extension-in-page-save-passkey`) with other choices and buttons.
+const e7s5Choice = (on, title, small, extra = '') => `<button class="choice" aria-checked="${on}">${rb(on)}<span style="flex:1"><b>${title}</b><small>${small}</small></span>${extra}</button>`;
+const e7s5Save = (choices, foot, off = false) => browser({ url: 'www.paypal.com/myaccount/security', tab: 'PayPal · Security', brand: 'paypal', page: site({ brand: 'paypal', title: 'Create a passkey', fields: [{ label: 'Account', value: 'alex.morgan@posteo.de' }], button: 'Create passkey' }), xon: true,
+  over: `<div class="xprompt" role="dialog" aria-label="Save passkey"><div class="ph-head">${tile('--purple', 'fingerprint')}<b>Save a passkey for paypal.com?</b>${ibtn('x', 'Close', '', '', 'sm')}</div><div class="choices"${off ? ' style="opacity:.55"' : ''}>${choices}</div><div class="df">${foot}</div></div>` });
+const e7s5SaveFoot = (wait) => wait
+  ? '<button class="btn left ghost" disabled>Use another device</button><button class="btn" disabled>Cancel</button><button class="btn primary" disabled role="status">Waiting for Larsal…</button>'
+  : '<button class="btn left ghost">Use another device</button><button class="btn">Cancel</button><button class="btn primary">Save Passkey</button>';
+// The extension's sign-in frame (`extension-in-page-sign-in-with-passkey`) with other rows, lines and buttons.
+const E7S5_OLD = E({ id: 'ghold', title: 'GitHub (old account)', username: 'alex-dev-2019', brand: 'github', password: 'Vb4!pR8#tK2@mW6$', modified: '2026-01-12T10:00' });
+const E7S5_PK = `<span class="pill neu">${ic('fingerprint')}passkey</span>`;
+const e7s5Use = (rows, line, foot) => browser({ url: 'github.com/login', tab: 'Sign in to GitHub', brand: 'github', page: ghLogin(), xon: true,
+  over: `<div class="xprompt" role="dialog" aria-label="Sign in with a passkey"><div class="ph-head">${tile('--purple', 'fingerprint')}<b>Sign in to github.com with a passkey</b>${ibtn('x', 'Close', '', '', 'sm')}</div>${rows}${line}<div class="df">${foot}</div></div>` });
+const e7s5Rows = (list, style = '') => `<div class="panel" style="padding:4px 0;${style}">${list.map((e, i) => xRow(e, E7S5_PK, i === 0 ? 'on' : '')).join('')}</div>`;
+const E7S5_MI11_82 = '<p class="help">Larsal confirms with Touch ID before it signs in.</p>';
+const E7S5_USE_FOOT = `<button class="btn left ghost">Use another device</button><button class="btn">Cancel</button><button class="btn primary">${ic('fingerprint')}Continue</button>`;
+// The fill menu (`extension-in-page-fill-menu`) in a passkey context: one size, the locked two-row state's, for every state (INT-11.31).
+const E7S5_MENU = 'height:236px;display:flex;flex-direction:column';
+const e7s5Menu = (head, body) => browser({ url: 'github.com/login', tab: 'Sign in to GitHub', brand: 'github', badge: '2',
+  page: ghLogin({ focusUser: true, menu: `<div class="xi" role="listbox" aria-label="Fill from Larsal" style="${E7S5_MENU}"><div class="xih">${larsalMark()}${head}</div>${body}</div>` }) });
+const e7s5Pill = (e) => `<button class="pill neu" aria-label="Sign in to github.com with the passkey of ${esc(e.title)}">${ic('fingerprint')}passkey</button>`;
+const e7s5Items = (off = '') => `<div class="msep"></div><button class="mi"${off}>${ic('clock-countdown')}Fill one-time code next<span class="k">GitHub</span></button><button class="mi"${off}>${ic('magnifying-glass')}Search Personal…</button>`;
+const e7s5MenuRows = (list, { wait = false, line = '' } = {}) => `${line}<div style="flex:1;min-height:0;overflow-y:auto${wait ? ';opacity:.55' : ''}"${wait ? ' aria-disabled="true"' : ''}>${list.map((e, i) => xRow(e, e.passkey ? (wait && i === 0 ? '<span class="k" role="status">Waiting for Larsal…</span>' : e7s5Pill(e)) : '')).join('')}</div>${e7s5Items(wait ? ' disabled' : '')}`;
+const e7s5Only = (text) => `<p style="flex:1;margin:0;padding:6px 8px;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${text}</p>`;
+const E7S5_GH = { ...byId('github'), passkey: true };
+const E7S5_GH_OLD = { ...E7S5_OLD, passkey: true };
+// The .passkey placement dialog (INT-04.48): MI04-07 and MI04-08, then the vault level's lists or the entry level's MI04-15.
+const e7s5Place = (body) => dlg('--teal', 'key', 'Import Passkey', '', `<p style="margin:0">Site: example.com</p><p style="margin:0">Account: alice</p>${body}`, cancel() + '<button class="btn lg primary">Import</button>');
+const e7s5List = (label, value, off = false) => `<div style="margin-top:12px"><label class="lab">${label}</label><span class="selx"${off ? ' style="opacity:.55"' : ''}>${value}${ic('caret-up-down')}</span></div>`;
+P.push({ id: 'e7-s5', title: 'E7-S5 Passkeys (proposed)',
+  line: 'Adds the states D-INT04-17 lists, with their words. Larsal\'s own: the unlock panel in its verify use (APP-06.31), which a passkey request shows for an unlocked vault: M06-41 under the tile, the purpose line MI04-39 or MI04-40, the password row alone, Cancel and M06-42; its messages M06-05, M06-06 and MSG-QU-GONE, its busy state and, for a vault with a security key, M06-35 and the key\'s messages; the exclude notice MI04-02 (OK, the default) and the overwrite question MI04-01 (Replace, and Cancel, the default), alone in the passkey panel, the verify panel\'s own window (INT-04.28, R2-2a); and the placement dialog of a .passkey import (INT-04.48) at the vault level and the entry level. One at a time on the bridge\'s dialog line (INT-02.15), each ended by a lock or the request\'s one time limit, with no countdown. The extension\'s (E7-S7i builds them): the save frame with New entry alone, with "Add to" not checked, and waiting; the sign-in frame with several rows at the one-row size, with no passkey, waiting, and with the line D-INT11-5 proposes; and the fill menu in a passkey context at one size: the rows with the pill "passkey", one and three rows, waiting after a pick, after a failed pick, with no match or an error, and before Larsal answers.',
+  table: [
+    ['e7-s5-sign-in-line', 'Larsal confirms with Touch ID before it signs in. (MI11-82)', 'Larsal confirms it\'s you before it signs in.', 'D-INT11-5'],
+    ['e7-s5-verify-panel', 'Unlock Personal (UL-TITLE) · Unlock (UL-GO)', 'Confirm it\'s you (M06-41) · Confirm (M06-42)', 'APP-06.31'],
+  ],
+  frames: [
+    e7s5VerifyFrame('e7-s5-verify-panel', 'E7-S5 Verify panel for a sign-in', 'MI04-39; no key file, security key, Touch ID or switcher: the key file part and the key slot come from the open vault (D-INT04-20)', {}),
+    e7s5VerifyFrame('e7-s5-verify-panel-save', 'E7-S5 Verify panel for a new passkey', 'MI04-40', { purpose: E7S5_SAVE }),
+    e7s5VerifyFrame('e7-s5-verify-panel-empty', 'E7-S5 Verify panel, empty password', 'M06-05 without the blank-password link; nothing is checked', { line: 'Enter the password for this vault.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-wrong', 'E7-S5 Verify panel, wrong password', 'M06-06; the user may try again within the request\'s time limit', { line: 'Wrong password, key file or security key. Check them and try again.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-quick-gone', 'E7-S5 Verify panel after Touch ID was lost', 'MSG-QU-GONE (APP-04.11, with E6-S3)', { line: 'Touch ID is no longer set up for this vault. Enter your password.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-busy', 'E7-S5 Verify panel while Rust checks', 'The form disabled; the button keeps M06-42, never “Unlocking…”', { busy: true }),
+    e7s5VerifyFrame('e7-s5-verify-panel-touch', 'E7-S5 Verify panel, security key waits', 'M06-35 in grey in UL-ERR\'s place (APP-06.15)', { busy: true, grey: true, line: 'Waiting for a touch on the security key…' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-key-missing', 'E7-S5 Verify panel, security key missing', 'M06-17; the focus in the password row', { line: 'Your security key is not connected. Plug it in, then try again.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-key-timeout', 'E7-S5 Verify panel, security key not touched', 'M06-18', { line: 'The security key was not touched in time. Try again, and touch the key when it flashes.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-key-slot', 'E7-S5 Verify panel, slot not set up', 'M06-19', { line: 'The chosen slot of your security key is not set up for challenge-response. Choose another slot.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-key-failed', 'E7-S5 Verify panel, security key failed', 'M06-20', { line: 'Larsal could not use your security key. Unplug it, plug it in again, then try again.' }),
+    e7s5VerifyFrame('e7-s5-verify-panel-key-permission', 'E7-S5 Verify panel, input monitoring off', 'MI07-01', { line: 'macOS did not let Larsal reach your security key. Allow Larsal under System Settings › Privacy &amp; Security › Input Monitoring, then try again.' }),
+    { id: 'e7-s5-exclude-notice', t: 'E7-S5 Passkey already saved', n: 'MI04-02 alone in the passkey panel (INT-04.28, R2-2a); OK alone, the default; closing it is a cancel (INT-04.21)', card: true, after: e7s5Fit,
+      html: () => dlg('--teal', 'info', 'A passkey for this site and account is already in your vault.', '', '', '<button class="btn lg primary">OK</button>') },
+    { id: 'e7-s5-overwrite-question', t: 'E7-S5 Replace a passkey', n: 'MI04-01 alone in the passkey panel (INT-04.28, R2-2a): Replace (MI04-11) and Cancel, Cancel the default (INT-04.6)', card: true, after: e7s5Fit,
+      html: () => dlg('--teal', 'key', 'PayPal - alex.morgan@posteo.de already has a passkey. Replace it with the new one?', '', '', '<button class="btn lg">Replace</button><button class="btn lg primary">Cancel</button>') },
+    { id: 'e7-s5-placement-vault', t: 'E7-S5 Import a passkey file', n: 'INT-04.48 at the vault level: the vault list (usable with two or more unlocked), the group list (MI04-16 first, no recycle bin), the entry list (MI04-17 first, refilled when the group changes)', card: true, after: e7s5Fit,
+      html: () => e7s5Place(e7s5List('Vault', 'Personal') + e7s5List('Group', 'Imported Passkeys (created if needed)') + e7s5List('Entry', 'Save as a new entry', true)) },
+    { id: 'e7-s5-placement-entry', t: 'E7-S5 Import a passkey file into an entry', n: 'INT-04.48 at the entry level (the entry menu\'s Import Passkey…): no lists, MI04-15', card: true, after: e7s5Fit,
+      html: () => e7s5Place('<p class="help" style="margin-top:12px">This passkey will be added to the selected entry.</p>') },
+    { id: 'e7-s5-save-new-only', t: 'E7-S5 Save a passkey, no entry to add to', n: 'MI11-78 alone and checked, its line MI11-107 (INT-11.38)', w: 1100, h: 720,
+      html: () => e7s5Save(e7s5Choice(true, 'New entry', 'In Browser Passkeys'), e7s5SaveFoot(false)) },
+    { id: 'e7-s5-save-add-unchecked', t: 'E7-S5 Save a passkey, another account', n: 'A page whose user.name no summary has: “Add to PayPal” shown, not checked; New entry checked (INT-11.38, review R3-09)', w: 1100, h: 720,
+      html: () => e7s5Save(e7s5Choice(false, 'Add to PayPal', 'alex.morgan@posteo.de · the entry keeps its password', logo(byId('paypal'), 'xs')) + e7s5Choice(true, 'New entry', 'In Banking'), e7s5SaveFoot(false)) },
+    { id: 'e7-s5-save-waiting', t: 'E7-S5 Save a passkey, waiting', n: 'MI11-13 in Save Passkey\'s place; every button disabled (INT-11.38, review R3-11)', w: 1100, h: 720,
+      html: () => e7s5Save(e7s5Choice(false, 'Add to PayPal', 'alex.morgan@posteo.de · the entry keeps its password', logo(byId('paypal'), 'xs')) + e7s5Choice(true, 'New entry', 'In Banking'), e7s5SaveFoot(true), true) },
+    { id: 'e7-s5-sign-in-rows', t: 'E7-S5 Sign in, several passkeys', n: 'At the one-row state\'s size; the rows scroll inside (INT-11.38)', w: 1100, h: 720,
+      html: () => e7s5Use(e7s5Rows([byId('github'), BOT, E7S5_OLD], 'height:60px;overflow-y:auto'), E7S5_MI11_82, E7S5_USE_FOOT) },
+    { id: 'e7-s5-sign-in-none', t: 'E7-S5 Sign in, no passkey', n: 'MI11-106 in the rows\' place; no MI11-82; Use another device the primary button, and Cancel; no Continue', w: 1100, h: 720,
+      html: () => e7s5Use('<div class="panel" style="padding:12px 14px"><p style="margin:0">Larsal has no passkey for github.com.</p></div>', '', '<button class="btn">Cancel</button><button class="btn primary">Use another device</button>') },
+    { id: 'e7-s5-sign-in-waiting', t: 'E7-S5 Sign in, waiting', n: 'MI11-13 in Continue\'s place; every button and row disabled (review R3-11)', w: 1100, h: 720,
+      html: () => e7s5Use(e7s5Rows([byId('github')], 'opacity:.55'), E7S5_MI11_82, '<button class="btn left ghost" disabled>Use another device</button><button class="btn" disabled>Cancel</button><button class="btn primary" disabled role="status">Waiting for Larsal…</button>') },
+    { id: 'e7-s5-sign-in-line', t: 'E7-S5 Sign in, the proposed line', n: 'D-INT11-5: true for Touch ID and for the vault\'s password; until the owner answers, the locked MI11-82 stays', w: 1100, h: 720,
+      html: () => e7s5Use(e7s5Rows([byId('github')]), '<p class="help">Larsal confirms it\'s you before it signs in.</p>', E7S5_USE_FOOT) },
+    { id: 'e7-s5-fill-menu-pills', t: 'E7-S5 Fill menu while a passkey sign-in waits', n: 'The pill MI11-100 q on each row whose summary has passkey true; its name MI11-108 (INT-11.31, reviews R3-01 and R4-01)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal · Personal · 2 matches', e7s5MenuRows([E7S5_GH, BOT])) },
+    { id: 'e7-s5-fill-menu-one', t: 'E7-S5 Fill menu with one match', n: 'The same size; the second row\'s place empty (MI11-48 b)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal · Personal · 1 match', e7s5MenuRows([E7S5_GH])) },
+    { id: 'e7-s5-fill-menu-three', t: 'E7-S5 Fill menu with three matches', n: 'The same size; the rows scroll inside', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal · Personal · 3 matches', e7s5MenuRows([E7S5_GH, BOT, E7S5_GH_OLD])) },
+    { id: 'e7-s5-fill-menu-waiting', t: 'E7-S5 Fill menu after a pill pick', n: 'MI11-13 in the picked pill\'s place; every row and item disabled (review R3-11)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal · Personal · 2 matches', e7s5MenuRows([E7S5_GH, BOT], { wait: true })) },
+    { id: 'e7-s5-fill-menu-failed', t: 'E7-S5 Fill menu after a failed pick', n: 'MI11-109 in one line under the header; the rows usable for a new pick (INT-11.33)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal · Personal · 2 matches', e7s5MenuRows([E7S5_GH, BOT], { line: '<p style="margin:0 8px 6px;font-size:12px;color:var(--negative);white-space:nowrap">Larsal could not sign in with this passkey.</p>' })) },
+    { id: 'e7-s5-fill-menu-no-match', t: 'E7-S5 Fill menu, no match', n: 'MI11-48 c and MI11-66 in one line; no other item and no control (review R4-01)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal', e7s5Only('Larsal has no entry for this page.')) },
+    { id: 'e7-s5-fill-menu-locked', t: 'E7-S5 Fill menu, vault locked', n: 'INT-11.22\'s words after logins.find\'s error: MI11-105', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal', e7s5Only('Unlock Personal in Larsal, then try again.')) },
+    { id: 'e7-s5-fill-menu-unreachable', t: 'E7-S5 Fill menu, Larsal not reachable', n: 'MI11-01', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal', e7s5Only('Larsal is not reachable')) },
+    { id: 'e7-s5-fill-menu-before', t: 'E7-S5 Fill menu before Larsal answers', n: 'MI11-48 c and MI11-13 in one line, at the same size (review R5-04)', w: 1100, h: 720,
+      html: () => e7s5Menu('Larsal', e7s5Only('Waiting for Larsal…')) },
+  ] });
+// ---------- end E7-S5 proposal additions ----------
 // ---------- board ----------
 let PTHEME = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
 function frameHtml(f, bw) {

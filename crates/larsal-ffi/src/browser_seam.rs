@@ -244,12 +244,17 @@ pub fn start(line: Arc<Prompts>, bridge: Arc<Mutex<Bridge>>) {
         }
     });
     std::thread::spawn(move || {
-        // An unbuffered handle: std's stdin buffer would keep later lines
-        // unwiped (C2-07, as F06 reads).
-        if let Ok(input) = std::fs::File::open("/dev/stdin") {
+        if let Some(input) = seam_input("/dev/stdin") {
             read_input(&line, input, &say);
         }
     });
+}
+
+/// The seam's reader (F-1064): `path` (`/dev/stdin`) opened as a plain
+/// file, an unbuffered handle: std's stdin buffer would keep later lines
+/// unwiped (C2-07, as F06 reads).
+fn seam_input(path: &str) -> Option<std::fs::File> {
+    std::fs::File::open(path).ok()
 }
 
 /// Told once the sockets follow the settings, as the test Larsal does.
@@ -262,6 +267,25 @@ mod tests {
     use super::*;
     use larsal_browser::{Connect, Outcome};
     use std::time::Instant;
+
+    /// F-1064: the seam's reader takes no byte past the line it answers,
+    /// so a later line (a vault's path and password) stays in no buffer
+    /// of Larsal's: after one line of two, the file is read to that line's
+    /// end only.
+    #[test]
+    fn f1064_the_seam_reader_keeps_no_later_line() {
+        use std::io::Seek;
+        let dir = std::env::temp_dir().join(format!("larsal-seam-f1064-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("input");
+        std::fs::write(&path, "sessions\nopen /demo/v.larsalvault demo-pass-1\n").unwrap();
+        let mut input = seam_input(path.to_str().unwrap()).unwrap();
+        let (text, len) = read_line(&mut input).unwrap();
+        assert_eq!(text.expose().get(..len), Some(&b"sessions"[..]));
+        assert_eq!(input.stream_position().unwrap(), 9, "read past the line");
+        drop(input);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn connect(words: &str) -> Question {
         Question::Connect(Connect {

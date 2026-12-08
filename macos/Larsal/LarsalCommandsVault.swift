@@ -27,8 +27,12 @@ struct VaultMenuItems: View {
             .disabled(state.list == nil)
         // INT-04: the passkey list is the Reports page of that name.
         Button("Passkeys…") { state.vault?.openReports(.passkeys) }.disabled(state.list == nil)
-        // INT-04 import and MOD-11 merge come with their stories.
-        Button("Import Passkey…") {}.disabled(true)
+        // INT-04.47: the vault level of INT-04.48. MOD-11 merge comes with
+        // its story.
+        Button("Import Passkey…") {
+            state.list.map { PasskeyImports.start(session: $0.session, vault: $0.vault.id) }
+        }
+        .disabled(state.list == nil)
         Button("Merge Another Vault…") {}.disabled(true)
     }
 }
@@ -71,11 +75,17 @@ struct EntryMenuItems: View {
             Button("Load into SSH Agent") {}.keyboardShortcut("h", modifiers: .control).disabled(true)
             Button("Remove from SSH Agent") {}.keyboardShortcut("h", modifiers: [.control, .shift]).disabled(true)
         }
-        // INT-04.46: removing from the list needs its question outside the
-        // editor and the reports; the editor's Remove does it for now.
-        if entry?.passkey != nil {
-            Button("Remove Passkey") {}.disabled(true)
+        // INT-04.46: one selected entry with a passkey (INT-04.2); MI04-34
+        // first, then no history item.
+        if let entry, let passkey = entry.passkey {
+            Button("Remove Passkey") { model?.askRemovePasskey(entry.id, site: passkey.site) }
         }
+        // INT-04.47: the entry level of INT-04.48, into the selected entry.
+        Button("Import Passkey…") {
+            guard let model, let entry else { return }
+            PasskeyImports.start(session: model.session, vault: model.vault.id, entry: entry.id)
+        }
+        .disabled(!usable)
         // Move Up and Move Down are hidden while the list is sorted, and
         // Larsal's list is always sorted (FEA-01), so they never show.
     }

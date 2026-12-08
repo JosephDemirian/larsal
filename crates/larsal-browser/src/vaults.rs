@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+pub(crate) mod passkeys;
+
 /// The error numbers of INT-01.40 this side sends.
 mod code {
     pub const LOCKED: u8 = 1;
@@ -116,6 +118,8 @@ pub struct Options {
     pub extra_fields: bool,
     /// S-ENTRY-11 website icon downloads (off; MOD-06, SN-02).
     pub icons: bool,
+    /// S-BRW-19 passkeys on `localhost` and `file://` pages (off; INT-04.9).
+    pub passkeys_localhost: bool,
 }
 
 impl Default for Options {
@@ -132,6 +136,7 @@ impl Default for Options {
             skip_http_ask: false,
             extra_fields: true,
             icons: false,
+            passkeys_localhost: false,
         }
     }
 }
@@ -181,6 +186,46 @@ pub trait Vaults: Send + Sync {
     /// Downloads the website icon of entry `entry` of vault `id` (MOD-06);
     /// called only while S-ENTRY-11 is on (INT-02.24).
     fn fetch_icon(&self, id: u64, entry: Uuid);
+    /// INT-04.56 step 3: whether vault `id` can verify its user now: its
+    /// credentials hold a password other than the empty one (or it has a
+    /// usable Touch ID slot), and they have not changed since the vault was
+    /// opened or saved (MOD-12.10). False unless the app says so.
+    fn can_verify(&self, _id: u64) -> bool {
+        false
+    }
+    /// APP-06.31's check of `password` for vault `id`: the composite key with
+    /// the key file part and hardware key kept since unlock, the KDF once,
+    /// and the reference header's check. Only Rust runs it; the screen only
+    /// types the password.
+    fn verify(&self, _id: u64, _password: &SecretString) -> Verified {
+        Verified::Cannot
+    }
+    /// [`Vaults::with`] that also gives `f` [`Vaults::can_verify`], read under
+    /// the same hold of the vault where the app can (INT-04.57).
+    fn with_verify(&self, id: u64, f: &mut dyn FnMut(&mut Vault, &str, bool) -> Changed) -> bool {
+        let ready = self.can_verify(id);
+        self.with(id, &mut |v, dir| f(v, dir, ready))
+    }
+    /// A test seam of INT-04.57: called while vault `id` is held, after a
+    /// passkey request's checks passed again and before its store or
+    /// signature. Larsal's app does nothing here.
+    fn held(&self, _id: u64) {}
+}
+
+/// The result of [`Vaults::verify`] (APP-06.31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verified {
+    /// The key checks: the user is verified.
+    Match,
+    /// The key does not check (M06-06).
+    Wrong,
+    /// No answer this time, with the message the panel shows (a hardware
+    /// key's, M06-17 to M06-20; APP-06.31 "Results"); the user may try
+    /// again.
+    Problem(String),
+    /// No check can run: no reference header (the credentials changed and
+    /// were not saved), the vault locked, or no password (error 23).
+    Cannot,
 }
 
 /// A vault a request may use (INT-02.10): its id, its vault id and the
@@ -429,8 +474,17 @@ fn has_code(e: &Entry) -> bool {
     larsal_core::totp::settings(e).is_some_and(|s| s.problem().is_none())
 }
 
-/// INT-02.20: an entry summary, never with a secret.
-fn summary(vid: &str, e: &Entry, g: &Group, flags: Flags, ctx: &Context<'_>, access: State) -> Map {
+/// INT-02.20: an entry summary, never with a secret. `rp`: `logins.find`'s
+/// `rp_id`, when it came: the RP ID, or `None` when the page may not use it.
+fn summary(
+    vid: &str,
+    e: &Entry,
+    g: &Group,
+    flags: Flags,
+    ctx: &Context<'_>,
+    access: State,
+    rp: Option<Option<&str>>,
+) -> Map {
     let mut m = Map::new();
     m.insert("vault".into(), vid.into());
     m.insert("id".into(), site::entry_id(e.uuid).into());
@@ -444,8 +498,15 @@ fn summary(vid: &str, e: &Entry, g: &Group, flags: Flags, ctx: &Context<'_>, acc
         m.insert("hidden_value".into(), true.into());
     }
     m.insert("group".into(), g.name.as_str().into());
+    // R04-1 (E7-S5): the group's id, for the save frame's New entry.
+    m.insert("group_id".into(), site::entry_id(g.uuid).into());
     m.insert("code".into(), has_code(e).into());
     let passkey = e.fields().any(|(n, _)| n.starts_with(PASSKEY));
+    // Review R3-10: with `rp_id`, only a passkey of that RP ID exactly.
+    let passkey = match rp {
+        None => passkey,
+        Some(rp) => passkey && rp.is_some_and(|rp| passkeys::rp_of(e) == rp),
+    };
     m.insert("passkey".into(), passkey.into());
     m.insert("skip_submit".into(), flags.skip_submit.into());
     if is_expired(&e.times, Instant::from(ctx.now)) {
@@ -921,6 +982,10 @@ impl VaultSide {
     fn find(&self, r: &Request<'_>, o: &Options) -> Result<Map, u8> {
         let uses = self.usable(r, o)?;
         let t = Target::read(r.content, o, true)?;
+        // INT-02.20 (review R3-10): `rp_id`, the RP ID of the page's
+        // passkey call, checked as INT-04.11 checks it for this page.
+        let rp = text(r.content, "rp_id").map(|given| passkeys::page_rp_id(given, &t.p));
+        let rp = rp.as_ref().map(Option::as_deref);
         let now = self.vaults.now();
         let meter = Cell::new(COPY_BUDGET);
         let mut found: Vec<(u8, Map)> = Vec::new();
@@ -940,7 +1005,7 @@ impl VaultSide {
                 kept.truncate(MAX_FOUND);
                 let shown = display(v, dir, now, &meter, &index);
                 for (rank, (e, g, flags, state)) in kept {
-                    found.push((rank, summary(&u.vid, e, g, flags, &shown, state)));
+                    found.push((rank, summary(&u.vid, e, g, flags, &shown, state, rp)));
                 }
                 Changed::Nothing
             });
@@ -1374,7 +1439,7 @@ impl VaultSide {
                             fit(t, e, flags, &ctx, o).map(|(_, s)| access(s, t, false, o))
                         })
                         .unwrap_or(State::Ask);
-                    found.push(summary(&u.vid, e, g, flags, &shown, state));
+                    found.push(summary(&u.vid, e, g, flags, &shown, state, None));
                 }
                 Changed::Nothing
             });
@@ -1401,8 +1466,9 @@ impl VaultSide {
         name
     }
 
-    /// The usable vault a request names by `vault` (INT-02.26), else the
-    /// shown one when usable, else the first usable one.
+    /// The usable vault a request names by `vault` (INT-02.26; one that is
+    /// not usable: error 18, F-1067), else the shown one when usable, else
+    /// the first usable one.
     fn chosen<'u>(&self, uses: &'u [Use], r: &Map) -> Result<&'u Use, u8> {
         let shown = self
             .vaults
@@ -1410,9 +1476,13 @@ impl VaultSide {
             .into_iter()
             .find(|v| v.shown)
             .map(|v| v.id);
-        text(r, "vault")
-            .and_then(|vid| uses.iter().find(|u| u.vid == vid))
-            .or_else(|| uses.iter().find(|u| Some(u.id) == shown))
+        // F-1067: a `vault` that names no vault the site may use is
+        // INT-01.40 row 18; only a missing `vault` takes the shown one.
+        if let Some(vid) = text(r, "vault") {
+            return uses.iter().find(|u| u.vid == vid).ok_or(code::BAD_ID);
+        }
+        uses.iter()
+            .find(|u| Some(u.id) == shown)
             .or_else(|| uses.first())
             .ok_or(code::NOT_PROVEN)
     }
@@ -1696,8 +1766,9 @@ impl VaultSide {
         }
         let _wait = r.session.wait().ok_or(code::BUSY)?;
         let words = format!(
-            "{} wants to make the group \u{201C}{path}\u{201D} in \u{201C}{}\u{201D}.",
+            "{} wants to make the group \u{201C}{}\u{201D} in \u{201C}{}\u{201D}.",
             r.browser,
+            shown_path(path),
             self.display_name(u.id)
         );
         let mut make = || {
@@ -1722,7 +1793,9 @@ impl VaultSide {
             _ => return Err(code::DENIED),
         }
         let now = self.vaults.now();
-        let mut made: Result<Map, u8> = Err(code::NOT_MADE);
+        // F-1061: a vault that locked after Create answers 1, as
+        // `logins.save` does (INT-02.26); a making that fails gives its own.
+        let mut made: Result<Map, u8> = Err(code::LOCKED);
         self.vaults.with(u.id, &mut |v, _| {
             let (made_any, result) = make_path(v, &names, now);
             made = result.map(|g| group_reply(v, g));
@@ -1750,7 +1823,7 @@ impl VaultSide {
                         continue;
                     }
                     if let Some(at) = site::last_use(e, &u.names) {
-                        found.push((at, summary(&u.vid, e, g, flags, &shown, State::Ask)));
+                        found.push((at, summary(&u.vid, e, g, flags, &shown, State::Ask, None)));
                     }
                 }
                 Changed::Nothing
@@ -1901,6 +1974,28 @@ fn group_tree(g: &Group, bin: Option<Uuid>) -> Value {
         .collect();
     m.insert("children".into(), Value::Array(children));
     Value::Object(m)
+}
+
+/// F-1066: MI02-08 shows the path a client sent with each control
+/// character, line or paragraph separator and bidi formatting character
+/// written as `\u{…}`, so a sent line break or direction override cannot
+/// shape the question; every other character as sent.
+fn shown_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    | '\u{2028}' | '\u{2029}'
+            )
+        {
+            out.push_str(&format!("\\u{{{:X}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// INT-04.24's path rules: relative to the root, `/` between levels, a
@@ -2066,8 +2161,10 @@ impl SharedHandler for VaultSide {
             "logins.update" => self.update(r, &o),
             "groups.list" => self.groups(r, &o),
             "groups.create" => self.create(r, &o),
-            // Later stories (E7-S5, INT-01.34 to INT-01.36): the association
-            // check first, then "unknown".
+            "passkey.create" => self.passkey_create(r, &o),
+            "passkey.get" => self.passkey_get(r, &o),
+            // Later stories (INT-01.34 to INT-01.36): the association check
+            // first, then "unknown".
             _ => {
                 self.usable(r, &o)?;
                 Err(code::UNKNOWN)

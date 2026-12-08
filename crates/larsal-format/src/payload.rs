@@ -272,6 +272,106 @@ fn open_v3(
     })))
 }
 
+/// The reference of APP-06.31's verify use: the start of `file` that the
+/// check needs, all of it public (FMT-05.15). Version 4: the outer header,
+/// its SHA-256 and its stored HMAC (FMT-05.7 steps 2 to 5); version 3: the
+/// header and the first 32 payload bytes (FMT-05.10's start bytes compare).
+///
+/// # Errors
+/// As [`read_header`]; `Corrupt` when the file ends before those bytes.
+pub fn reference(file: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+    let header = read_header(file, limits)?;
+    let end = header
+        .len
+        .checked_add(if header.v3.is_some() { 32 } else { 64 });
+    let start = end.and_then(|end| file.get(..end)).ok_or(Error::Corrupt)?;
+    Ok(start.to_vec())
+}
+
+/// APP-06.31's check (INT-04.56 step 2): do `credentials` open the file
+/// whose start [`reference`] kept? It runs the unlock path's own steps and
+/// nothing else: version 4, FMT-05.7 steps 4b to 5 on that header (the
+/// hardware key challenged with the KDF seed, one KDF run, `K_hdr`, the
+/// header HMAC compared in constant time); version 3, FMT-05.13 steps 3 to
+/// 5 (the hardware key challenged with the master seed, one KDF run, the
+/// start bytes compared in constant time). No payload is decrypted past
+/// the start bytes; no cost question: the settings were accepted when the
+/// file was opened or saved, as a save does (CRY-02.14); its refusals
+/// still hold.
+///
+/// # Errors
+/// `WrongKey` when they do not match (the only "no"); `NoCredentials` with
+/// no part; `HardwareKey` from the device; `Corrupt`, `TooLarge(KdfCost)`
+/// or `Unsupported` for a reference that cannot be checked.
+pub fn check_reference(
+    reference: &[u8],
+    credentials: &Credentials<'_>,
+    host: &mut Host,
+    limits: &Limits,
+) -> Result<(), Error> {
+    if credentials.is_empty() {
+        return Err(Error::NoCredentials);
+    }
+    let header = read_header(reference, limits)?;
+    let (raw, after) = reference
+        .split_at_checked(header.len)
+        .ok_or(Error::Corrupt)?;
+    let v4 = header.v3.is_none();
+    let challenge = if v4 {
+        kdf_seed(&header.kdf).to_vec()
+    } else {
+        header.master_seed.to_vec()
+    };
+    let mut run = |approval: Option<&CostReport>| {
+        let password = credentials
+            .password
+            .map(|p| LockedKey::new(password_part(p)));
+        key_work(
+            &header.kdf,
+            credentials,
+            password,
+            &challenge,
+            v4,
+            host,
+            limits,
+            approval,
+        )
+    };
+    match &header.v3 {
+        None => {
+            let (hash, after) = after.split_first_chunk::<32>().ok_or(Error::Corrupt)?;
+            let (hmac, _) = after.split_first_chunk::<32>().ok_or(Error::Corrupt)?;
+            if !header_hash_ok(raw, hash) {
+                return Err(Error::Corrupt);
+            }
+            let (transformed, _) = match run(None)? {
+                Ok(keys) => keys,
+                Err(report) => run(Some(&report))?.map_err(|_| Error::Unsupported)?,
+            };
+            let keys = final_keys(&header.master_seed, &transformed);
+            if header_hmac_ok(&keys.hmac_key, raw, hmac) {
+                Ok(())
+            } else {
+                Err(Error::WrongKey)
+            }
+        }
+        Some(v3) => {
+            let start = after.get(..32).ok_or(Error::Corrupt)?;
+            let (transformed, hardware) = match run(None)? {
+                Ok(keys) => keys,
+                Err(report) => run(Some(&report))?.map_err(|_| Error::Unsupported)?,
+            };
+            let key = LockedKey::new(cipher_key_v3(
+                &header.master_seed,
+                hardware.as_deref(),
+                &transformed,
+            ));
+            drop(hardware);
+            decrypt_v3(header.cipher, &key, &header.iv, start, &v3.start_bytes).map(drop)
+        }
+    }
+}
+
 /// The transformed key `T` that `credentials` give under `params`, the KDF
 /// settings and seed of a file (FMT-04.11), the way an open of that file
 /// derives it: with `v4` the hardware key is asked with the KDF seed and
@@ -359,8 +459,10 @@ fn key_work(
     drop(password);
     let hardware = hardware.filter(|_| !v4); // drops the v4 part here
     probe::count(|c| c.kdf = c.kdf.saturating_add(1));
-    let transformed =
-        LockedKey::new(kdf::derive(&composite, &cleared).map_err(|_| Error::Unsupported)?);
+    let derived = kdf::derive(&composite, &cleared).map_err(|_| Error::Unsupported)?;
+    #[cfg(feature = "test-kdf-flip")]
+    let derived = probe::flipped(derived);
+    let transformed = LockedKey::new(derived);
     Ok(Ok((transformed, hardware)))
 }
 
@@ -638,6 +740,30 @@ pub mod probe {
     #[must_use]
     pub fn take() -> Counts {
         COUNTS.with(Cell::take)
+    }
+
+    #[cfg(feature = "test-kdf-flip")]
+    thread_local! {
+        static FLIP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// APP-06 T71 (feature `test-kdf-flip`, tests only): this thread's next
+    /// KDF output gets one bit flipped.
+    #[cfg(feature = "test-kdf-flip")]
+    pub fn flip_next_kdf() {
+        FLIP.with(|f| f.set(true));
+    }
+
+    #[cfg(feature = "test-kdf-flip")]
+    pub(crate) fn flipped(
+        mut key: larsal_crypto::secret::SecretBytes,
+    ) -> larsal_crypto::secret::SecretBytes {
+        if FLIP.with(Cell::take)
+            && let Some(b) = key.expose_mut().first_mut()
+        {
+            *b ^= 1;
+        }
+        key
     }
 }
 

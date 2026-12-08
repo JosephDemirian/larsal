@@ -181,7 +181,7 @@ mod probe {
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             let seen = self.1;
             let len = layout.size();
-            let needle = NEEDLE.load(Relaxed).to_le_bytes();
+            let mut needle = NEEDLE.load(Relaxed).to_le_bytes();
             seen.freed.fetch_add(1, Relaxed);
             // SAFETY: the caller guarantees `len` bytes at `ptr` are a live
             // block of ours until `A::dealloc`. They are read only through
@@ -198,6 +198,11 @@ mod probe {
                     seen.with_needle.fetch_add(1, Relaxed);
                     seen.largest_with_needle.fetch_max(len, Relaxed);
                 }
+                // The search's copy of the needle leaves this frame: a value
+                // built later in these stack bytes (a `Hasher` box copies its
+                // spare bytes from the stack) would carry it into a block the
+                // probe then counts (E7-S5).
+                std::ptr::write_volatile(&mut needle, [0; 8]);
                 let mut at = 0;
                 while at < len {
                     let n = (len - at).min(ZEROS.len());

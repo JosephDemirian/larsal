@@ -31,6 +31,7 @@ pub mod csv;
 mod json;
 pub mod onepux;
 pub mod opvault;
+pub mod passkey;
 pub mod proton;
 pub mod v1;
 pub mod xml;

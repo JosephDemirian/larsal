@@ -84,6 +84,11 @@ pub(crate) struct Saver {
     /// it again with the new seed (FMT-04.10), so the key part stays.
     pub(crate) hardware: Option<crate::hwkey::Choice>,
     pub(crate) key: TransformedKey,
+    /// APP-06.31 (E7-S5): the reference of the verify use, the start of
+    /// the file whose key `key` is (larsal-format's `payload::reference`,
+    /// public bytes); empty when there is none: a key taken from another
+    /// copy by a merge, until the next save writes its header.
+    pub(crate) reference: Vec<u8>,
     /// The last-known checksum of the pre-save check (APP-05.10).
     pub(crate) checksum: Checksum,
     /// The checksum the disk watch last saw (APP-05.24, saving.rs).
@@ -94,6 +99,13 @@ pub(crate) struct Saver {
     /// length only.
     #[cfg(feature = "sync")]
     pub(crate) proven: [u8; 32],
+}
+
+/// APP-06.31: the verify use's reference of the file `bytes` (the header
+/// and what its check reads); empty when it cannot be read.
+pub(crate) fn reference(bytes: &[u8]) -> Vec<u8> {
+    larsal_format::payload::reference(bytes, &larsal_format::limits::Limits::DEFAULT)
+        .unwrap_or_default()
 }
 
 impl Keep {
@@ -116,6 +128,7 @@ impl Keep {
             key_file,
             hardware: None,
             key,
+            reference: reference(bytes),
             checksum: storage::checksum(bytes),
             watched: storage::checksum(bytes),
             #[cfg(feature = "sync")]
@@ -2324,24 +2337,18 @@ impl Session {
         self.copy_value("One-time password link".to_owned(), uri.expose())
     }
 
-    /// Remove passkey from the editor (INT-04.46): every passkey field and
-    /// the tag `Passkey` leave the draft; part of the edit session.
+    /// Remove passkey from the editor (INT-04.46): every passkey field, the
+    /// foreign user-name field (D-INT04-11) and the tag `Passkey` leave the
+    /// draft; part of the edit session.
     ///
     /// # Errors
     /// `UnknownField` without a passkey; `Refused` when no editor is open.
     pub fn remove_passkey(&self, vault: u64) -> Result<(), LarsalError> {
         self.with_draft(vault, |_, d| {
-            let names: Vec<String> = d
-                .entry
-                .fields()
-                .map(|(n, _)| n)
-                .filter(|n| n.starts_with(PASSKEY))
-                .map(str::to_owned)
-                .collect();
-            if names.is_empty() {
+            if !crate::views::has_passkey(&d.entry) {
                 return Err(LarsalError::UnknownField);
             }
-            for n in names {
+            for n in crate::views::passkey_fields(&d.entry) {
                 d.entry.remove_field(&n);
             }
             tags::remove_from(&mut d.entry, PASSKEY_TAG);

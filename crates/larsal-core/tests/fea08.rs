@@ -1050,10 +1050,21 @@ fn fea08_42_bw_passkey() {
         assert!(protected(e, n), "{n}");
     }
     assert!(!protected(e, "KPEX_PASSKEY_RELYING_PARTY"));
+    // D-INT04-19, review R5-01 (E7-S5): both backup flag fields `1`, neither
+    // protected.
+    for n in ["KPEX_PASSKEY_FLAG_BE", "KPEX_PASSKEY_FLAG_BS"] {
+        assert_eq!(e.value(n), "1", "{n}");
+        assert!(!protected(e, n), "{n}");
+    }
     assert_eq!(e.tags(), ["Passkey"]);
+    let odd = find(&r.vault, "Odd");
+    assert_eq!(odd.value("KPEX_PASSKEY_CREDENTIAL_ID"), "Crw");
     assert_eq!(
-        find(&r.vault, "Odd").value("KPEX_PASSKEY_CREDENTIAL_ID"),
-        "Crw"
+        (
+            odd.value("KPEX_PASSKEY_FLAG_BE"),
+            odd.value("KPEX_PASSKEY_FLAG_BS")
+        ),
+        ("1", "1")
     );
 }
 

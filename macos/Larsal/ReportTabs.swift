@@ -102,6 +102,18 @@ struct PasskeysTab: View {
     let rows: [PasskeyRow]
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            table
+            // W-12's proposal: Import Passkey… under the table, the vault
+            // level of INT-04.48 (INT-04.47).
+            Button("Import Passkey…") { PasskeyImports.start(session: model.session, vault: model.vault.id) }
+                .buttonStyle(Btn(size: .small))
+                .padding(.top, 16)
+                .padding(.horizontal, 10)
+        }
+    }
+
+    @ViewBuilder private var table: some View {
         if rows.isEmpty {
             // MI04-35.
             ReportNote(text: "No passkeys in this vault yet.")
@@ -123,8 +135,7 @@ struct PasskeysTab: View {
                         )
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         Button("Remove") {
-                            reports.passkeyTarget = row.entry.id
-                            model.dialog = .removePasskey(site: row.site)
+                            model.askRemovePasskey(row.entry.id, site: row.site)
                         }
                         .buttonStyle(Btn(size: .small))
                         .accessibilityLabel(Text(verbatim: "Remove the passkey of \(row.entry.title)"))

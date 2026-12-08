@@ -215,9 +215,18 @@ extension VaultModel {
         self.reports = nil
     }
 
-    /// Remove on the Passkeys tab, after the question (INT-04.46).
+    /// Remove Passkey on the Passkeys tab (its row, kept by the reports) or
+    /// in the Entry menu (the selected entry): MI04-34 first (INT-04.46).
+    func askRemovePasskey(_ id: String, site: String) {
+        reports?.passkeyTarget = id
+        dialog = .removePasskey(site: site)
+    }
+
+    /// Remove after the question, outside the editor (INT-04.46): no
+    /// history item. The sheet is modal, so the selection is still the
+    /// entry the Entry menu asked about.
     func removeReportPasskey() {
-        guard let id = reports?.passkeyTarget else { return }
+        guard let id = reports?.passkeyTarget ?? selection else { return }
         reports?.passkeyTarget = nil
         do {
             try session.removeEntryPasskey(vault: vault.id, entry: id)

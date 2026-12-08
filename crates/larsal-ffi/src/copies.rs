@@ -371,6 +371,8 @@ impl Session {
         })?;
         if takes_key {
             sv.key = key;
+            // APP-06.31: no header of this key until the next save.
+            sv.reference.clear();
             drop(sv);
             if let Some(record) = retiring {
                 self.retire(root, record);

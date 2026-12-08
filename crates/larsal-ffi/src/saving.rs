@@ -615,6 +615,7 @@ impl Session {
                     version,
                 } = *file;
                 sv.key = key;
+                sv.reference = crate::edit::reference(&bytes);
                 Wrote::Saved(report, version, bytes)
             }
             Err(SaveError::ChangedOnDisk(_)) => Wrote::ChangedOnDisk,
@@ -909,6 +910,7 @@ impl Session {
         }
         if !keeps_mine {
             sv.key = key;
+            sv.reference = crate::edit::reference(&bytes);
         }
         drop(sv);
         if retire && let Some(record) = retiring {
@@ -1321,6 +1323,8 @@ impl Session {
                 s.set_key(&mut sv, Some(Some(given)), None);
                 s.disk.new_key = pending;
                 sv.key = key;
+                // APP-06.31: no header of this key until the save below.
+                sv.reference.clear();
             }
             Ok(Some((
                 v.duplicate(),

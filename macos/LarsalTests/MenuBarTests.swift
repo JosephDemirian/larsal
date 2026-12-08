@@ -48,6 +48,8 @@ enum MenuCard {
                 ("Show as QR Code", "⌃⌥⌘Q"), ("Show Field as QR Code", ""), ("Show Wi-Fi Join Code", ""), ("-", ""),
                 ("Open URL", "⌘U"), ("Fetch Site Icon", "⇧⌘D"), ("Type Login", "⇧⌘V"),
                 ("Auto-Type Username Only", ""), ("Auto-Type Password Only", ""),
+                // INT-04.47, T72 (E7-S5): the entry level of the import; APP-08.6 words proposed.
+                ("Import Passkey…", ""),
             ]
         ),
         (

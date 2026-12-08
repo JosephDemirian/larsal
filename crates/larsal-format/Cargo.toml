@@ -12,6 +12,9 @@ workspace = true
 # Tests only (INT-07.29): the software challenge-response key, `keys::SoftwareKey`.
 # Never in product builds.
 software-key = []
+# Tests only (APP-06 T71, E7-S5 R2-6): `payload::probe::flip_next_kdf` flips
+# one bit of this thread's next KDF output. Never in product builds.
+test-kdf-flip = []
 
 [dependencies]
 larsal-crypto = { workspace = true }
@@ -27,6 +30,6 @@ larsal-platform = { workspace = true, features = ["memory"] }
 
 [dev-dependencies]
 # This crate's own integration tests use the software key.
-larsal-format = { workspace = true, features = ["software-key"] }
+larsal-format = { workspace = true, features = ["software-key", "test-kdf-flip"] }
 # E3-S11: random valid vaults survive save and open (tests/property.rs).
 proptest = { workspace = true }

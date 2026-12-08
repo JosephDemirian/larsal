@@ -47,6 +47,9 @@ struct ScreenProtectionTests {
         NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
     }
 
+    /// The window subclasses Larsal sets up, each adopted before it shows.
+    static let adopted = ["AutoTypePicker.swift", "BrowserUnlock.swift", "BrowserVerify.swift", "PasskeyImport.swift"]
+
     /// Every kind of window Larsal can show (APP-10.3). Source that makes a
     /// window in a way not listed fails `listIsComplete`: add its kind here
     /// with the way protection reaches it.
@@ -61,14 +64,14 @@ struct ScreenProtectionTests {
             marker: #"ScreenProtection\.shared\.window\("#,
             files: ["LarsalSettingsWindow.swift", "AuxWindows.swift", "Snapshot.swift"], way: .made),
         Kind(
-            name: "Alerts Larsal runs (M09-06, MI05-10, MI05-30, MSG-08-2)",
+            name: "Alerts Larsal runs (M09-06, MI05-10, MI05-30, MSG-08-2, INT-04.47's refusals)",
             marker: #"ScreenProtection\.shared\.alert\(\)"#,
-            files: ["main.swift", "AutoType.swift", "AutoTypeTyping.swift", "OpenURL.swift"], way: .made),
+            files: ["main.swift", "AutoType.swift", "AutoTypeTyping.swift", "OpenURL.swift", "PasskeyImport.swift"],
+            way: .made),
         Kind(
-            name: "Window subclasses (the Auto-Type picker and unlock panels, the bridge's unlock panel)",
+            name: "Window subclasses (Auto-Type picker and unlock, bridge unlock and verify, passkey placement)",
             marker: #"contentRect:|\bclass\s+\w+\s*:\s*NS(Window|Panel)\b"#,
-            files: ["ScreenProtection.swift", "AutoTypePicker.swift", "BrowserUnlock.swift"],
-            way: .adoptedBeforeShown(files: ["AutoTypePicker.swift", "BrowserUnlock.swift"])),
+            files: Set(["ScreenProtection.swift"] + adopted), way: .adoptedBeforeShown(files: adopted)),
         Kind(name: "Popovers", marker: #"\.popover\("#, files: nil, way: .swept(panel)),
         Kind(
             name: "SwiftUI alerts (a sheet)", marker: #"(?<!shared)\.alert\("#, files: nil,

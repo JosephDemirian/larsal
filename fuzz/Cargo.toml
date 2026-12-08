@@ -362,3 +362,11 @@ path = "fuzz_targets/hwkey_ctaphid.rs"
 test = false
 doc = false
 bench = false
+
+# A passkey's private key: PEM, then PKCS#8 DER of P-256, Ed25519 or RSA (INT-04.3; E7-S5).
+[[bin]]
+name = "passkey_key_read"
+path = "fuzz_targets/passkey_key_read.rs"
+test = false
+doc = false
+bench = false
