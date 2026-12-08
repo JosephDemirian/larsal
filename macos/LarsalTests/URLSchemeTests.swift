@@ -21,19 +21,20 @@ enum ReleaseScheme {
                 owners[id] = object["name"] as? String ?? "the project"
             }
         }
-        var problems: [String] = []
+        var problems = phaseProblems(objects)
         var release: [String] = []
         for (id, object) in objects where object["isa"] as? String == "XCBuildConfiguration" {
             let place = "\(owners[id] ?? "no list") \(object["name"] as? String ?? "")"
-            let settings = object["buildSettings"] as? [String: Any] ?? [:]
-            if object["baseConfigurationReference"] != nil || settings["INFOPLIST_PREPROCESS"] != nil {
-                problems.append("APP-09.25-a: \(place) takes Info.plist keys from a base file or the preprocessor")
+            // F-1110: every key starting with baseConfigurationReference is a base file.
+            if object.keys.contains(where: { $0.hasPrefix("baseConfigurationReference") }) {
+                problems.append("APP-09.25-a: \(place) takes build settings from a base file")
             }
-            guard let file = settings["INFOPLIST_FILE"] as? String else { continue }
-            if place == "Larsal Release" {
-                release.append(file)
-            } else {
-                problems.append("APP-09.25-a: \(place) names an Info.plist; only a release build declares the scheme")
+            for (key, value) in object["buildSettings"] as? [String: Any] ?? [:] where key.hasPrefix("INFOPLIST_") {
+                if place == "Larsal Release" && key == "INFOPLIST_FILE", let file = value as? String {
+                    release.append(file)
+                } else {
+                    problems += try plistProblem(key, value, plist).map { ["APP-09.25-a: \(place) \($0)"] } ?? []
+                }
             }
         }
         guard release.count == 1 else {
@@ -48,6 +49,37 @@ enum ReleaseScheme {
             problems.append("APP-09.25-a: the Release plist's URL types are not the one scheme app.larsal.desktop")
         }
         return problems.sorted()
+    }
+
+    /// F-1110 (E7-S7e): a build phase that writes an Info.plist would pass every key the
+    /// configurations hold.
+    static func phaseProblems(_ objects: [String: [String: Any]]) -> [String] {
+        var problems: [String] = []
+        for phase in objects.values where phase["isa"] as? String == "PBXShellScriptBuildPhase" {
+            let script = phase["shellScript"] as? String ?? ""
+            for word in ["Info.plist", "INFOPLIST_PATH", "PlistBuddy", "CFBundleURLTypes"] where script.contains(word) {
+                problems.append("APP-09.25-a: the build phase \(phase["name"] as? String ?? "") names \(word)")
+            }
+        }
+        return problems
+    }
+
+    /// F-1110: a conditional key (`INFOPLIST_FILE[sdk=macosx*]`, `[arch=…]`) counts as the plain one;
+    /// any other configuration's plist, the Safari app extension's among them (E7-S7e), is read and
+    /// declares no URL type.
+    static func plistProblem(_ key: String, _ value: Any, _ plist: (String) throws -> Data) throws -> String? {
+        switch key.prefix(while: { $0 != "[" }) {
+        case "INFOPLIST_PREPROCESS":
+            return "runs the preprocessor over Info.plist (\(key))"
+        case "INFOPLIST_FILE":
+            guard let file = value as? String,
+                let other = try PropertyListSerialization.propertyList(from: plist(file), format: nil) as? NSDictionary,
+                other["CFBundleURLTypes"] == nil
+            else { return "names \(value) (\(key)); only Larsal's Release declares a URL type" }
+            return nil
+        default:
+            return nil
+        }
     }
 }
 
@@ -137,11 +169,46 @@ struct URLSchemeTests {
         #expect(problems.isEmpty, "\(problems)")
     }
 
-    @Test("APP-09.25-a: the Debug Larsal.app and LarsalTests.xctest of this build declare no URL types")
+    @Test("F-1110: a conditional key, a base file reference or a phase that writes Info.plist is found")
+    func everyOtherWayToTheSchemeIsFound() throws {
+        let macos = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "..")
+            .standardizedFileURL
+        let text = try String(contentsOf: macos.appending(path: "Larsal.xcodeproj/project.pbxproj"), encoding: .utf8)
+        let read = { (file: String) throws -> Data in try Data(contentsOf: macos.appending(path: file)) }
+        let debug = "PRODUCT_BUNDLE_IDENTIFIER = app.larsal.desktop.debug; "
+        // Checker 1's input and the others F-1110 names, each in a copy of this project.
+        let ways = [
+            (debug, debug + "\"INFOPLIST_FILE[sdk=macosx*]\" = LarsalRelease.plist; "),
+            (debug, debug + "\"INFOPLIST_PREPROCESS[arch=arm64]\" = YES; "),
+            ("isa = XCBuildConfiguration;", "isa = XCBuildConfiguration; baseConfigurationReferenceAnchor = X;"),
+        ]
+        for (old, new) in ways {
+            #expect(text.contains(old), "the project still holds \(old)")
+            let changed = Data(text.replacingOccurrences(of: old, with: new).utf8)
+            #expect(try !ReleaseScheme.problems(project: changed, plist: read).isEmpty, "not found: \(new)")
+        }
+        // R2-7 (C1-07): each word a phase must not name has a copy of its own, a phase line that names that
+        // word alone, found by that word only.
+        let phase = "set -e\\nout="
+        let lines = [
+            "Info.plist": "cp x \\\"$TARGET_BUILD_DIR/Larsal.app/Contents/Info.plist\\\"",
+            "INFOPLIST_PATH": "cp x \\\"$TARGET_BUILD_DIR/$INFOPLIST_PATH\\\"",
+            "PlistBuddy": "/usr/libexec/PlistBuddy -c x y",
+            "CFBundleURLTypes": "defaults write x CFBundleURLTypes -array",
+        ]
+        #expect(text.components(separatedBy: phase).count == 2, "the Safari package phase starts with \(phase)")
+        for (word, line) in lines {
+            let changed = Data(text.replacingOccurrences(of: phase, with: "set -e\\n\(line)\\nout=").utf8)
+            let found = try ReleaseScheme.problems(project: changed, plist: read)
+            #expect(found == ["APP-09.25-a: the build phase Safari package names \(word)"], "\(word): \(found)")
+        }
+    }
+
+    @Test("APP-09.25-a: the Debug Larsal.app, its Safari app extension and LarsalTests.xctest declare no URL types")
     func debugBundlesDeclareNoScheme() throws {
         let products = try #require(Bundle.allBundles.first { $0.bundleURL.pathExtension == "xctest" })
             .bundleURL.deletingLastPathComponent()
-        for bundle in ["Larsal.app", "LarsalTests.xctest"] {
+        for bundle in ["Larsal.app", "LarsalSafari.appex", "LarsalTests.xctest"] {
             let data = try Data(contentsOf: products.appending(path: "\(bundle)/Contents/Info.plist"))
             let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
             #expect(info?["CFBundleIdentifier"] != nil, "\(bundle)'s Info.plist is read")

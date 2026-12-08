@@ -15,21 +15,29 @@
 //! - `test_larsal run FOLDER SITE`: runs as Larsal with the test instance
 //!   folder `FOLDER`: Larsal's instance socket there, and, while the test
 //!   settings file `FOLDER/settings.json` has `"browser.enabled": true`
-//!   (S-BRW-01), the bridge socket too. One vault `demo-vault`, shown and
+//!   (S-BRW-01), the bridge socket too; while it also has `"browser.safari":
+//!   true`, the Safari socket `FOLDER/group/bridge.sock` (INT-01.13, the
+//!   stand-in group folder of a test launch; E7-S7e). One vault `demo-vault`, shown and
 //!   unlocked, holds one entry for the page `SITE`. Standard output gets one
 //!   line per event: `ready`; `request <type> url=… top_url=… identity=…`
 //!   before a request runs and `reply <type> ok` or `reply <type> error <n>`
 //!   after; `question <id> connect <words>` when the Connect dialog shows;
 //!   `sessions <n>` when the number of live sessions changes.
 //!   Standard input takes `allow <id> <name>`, `deny <id>`, `lock` and
-//!   `unlock` (each sends Larsal's notice, INT-01.46); its end quits.
+//!   `unlock` (each sends Larsal's notice, INT-01.46), and `skip <seconds>`,
+//!   which moves Larsal's clock on (the Safari idle end of INT-01.14 and the
+//!   dialog's 120 s of INT-01.45 without the wait; E7-S7e's T17 and T78), and
+//!   `hold`, which stops it where it is, so from then on only `skip` moves it
+//!   (E7-S7e R2-5: a test of a time limit does not race the wall clock); its
+//!   end quits.
 //! - `test_larsal vectors`: prints larsal-crypto's channel values of
 //!   INT-01.50 (C, A, CV-4, CV-5, CV-6, CV-9) as one JSON object, so the
 //!   test compares them byte for byte with the extension's WebCrypto.
 
 use larsal_browser::{
-    ADDON_ID, Answer, BRIDGE_SOCKET, Bridge, Browser, Changed, Manifests, OpenVault, Options,
-    Prompts, Question, Request, Route, Server, SharedHandler, VaultSide, Vaults,
+    ADDON_ID, Answer, BRIDGE_SOCKET, Bridge, Browser, Changed, Clock, Manifests, OpenVault,
+    Options, Prompts, Question, Request, Route, SAFARI_SOCKET, Server, SharedHandler, VaultSide,
+    Vaults,
 };
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::bridge::{self, Secret};
@@ -40,8 +48,8 @@ use std::error::Error;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Larsal's single-instance socket (APP-09.7), which `larsal-bridge` asks to
@@ -171,15 +179,28 @@ fn setup(home: &str, program: &str, id: &str) -> Result<()> {
 fn run(folder: &str, site: &str) -> Result<()> {
     let folder = Path::new(folder);
     let settings = std::fs::read(folder.join("settings.json"))?;
-    let enabled = json::from_slice(&settings)
-        .ok()
-        .and_then(|s| s.get("browser.enabled").and_then(Value::as_bool))
-        .unwrap_or(false);
+    let settings = json::from_slice(&settings).ok();
+    let on = |key: &str| {
+        settings
+            .as_ref()
+            .and_then(|s| s.get(key).and_then(Value::as_bool))
+            .unwrap_or(false)
+    };
+    let enabled = on("browser.enabled");
+    // Larsal's clock, which `skip` moves on and `hold` stops (E7-S7e); the
+    // time of day is untouched.
+    let skipped = Arc::new(AtomicU64::new(0));
+    let held = Arc::new(OnceLock::new());
+    let (ahead, stopped) = (skipped.clone(), held.clone());
+    let clock: Clock = Arc::new(move || {
+        stopped.get().copied().unwrap_or_else(Instant::now)
+            + Duration::from_secs(ahead.load(Ordering::SeqCst))
+    });
     let demo = Arc::new(Demo {
         vault: Mutex::new(demo_vault(site)),
         unlocked: AtomicBool::new(true),
     });
-    let prompts = Arc::new(Prompts::new(Arc::new(Instant::now), Box::new(|| {})));
+    let prompts = Arc::new(Prompts::new(clock.clone(), Box::new(|| {})));
     let handler = Arc::new(Logged(VaultSide::new(demo.clone(), prompts.clone())));
     let bridge = Arc::new(Mutex::new(Bridge::shared(
         env!("CARGO_PKG_VERSION"),
@@ -188,10 +209,21 @@ fn run(folder: &str, site: &str) -> Result<()> {
     let instance = folder.join(INSTANCE_SOCKET);
     let _listening = UnixListener::bind(&instance)?;
     let server = if enabled {
-        let clock = Arc::new(Instant::now);
         Some(Server::start(
             &folder.join(BRIDGE_SOCKET),
             Route::Port,
+            bridge.clone(),
+            clock.clone(),
+        )?)
+    } else {
+        None
+    };
+    // INT-01.13: the Safari socket in the group folder, which the test made.
+    let safari = if enabled && on("browser.safari") {
+        let socket = folder.join("group").join(SAFARI_SOCKET);
+        Some(Server::start(
+            &socket,
+            Route::Safari,
             bridge.clone(),
             clock,
         )?)
@@ -244,10 +276,19 @@ fn run(folder: &str, site: &str) -> Result<()> {
                 }
                 say(notice);
             }
+            ["skip", seconds] => {
+                skipped.fetch_add(seconds.parse()?, Ordering::SeqCst);
+                say(&format!("skipped {seconds}"));
+            }
+            ["hold"] => {
+                let _ = held.set(Instant::now());
+                say("held");
+            }
             _ => say(&format!("unknown {line}")),
         }
     }
     drop(server); // stops serving and removes the bridge socket
+    drop(safari);
     std::fs::remove_file(&instance)?;
     Ok(())
 }

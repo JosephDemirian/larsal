@@ -1,7 +1,8 @@
 // The extension's pure modules under macOS's own JavaScript shell (INT-11.43;
-// stories E7-S7c, E7-S7d): wire.js (strict base64, the request table), routes.js
+// stories E7-S7c, E7-S7d, E7-S7e): wire.js (strict base64, the request table), routes.js
 // (the sender classes), words.js (the pairing words' step, T68) and
-// popup/state.js (the popup frame of INT-11.23, T51; INT-11.24's marks). No
+// popup/state.js (the popup frame of INT-11.23, T51; INT-11.24's marks) and
+// target.js (which build a manifest is, INT-11.2). No
 // browser and no outside package. Run:
 //
 //     /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc -m extension/test/pure_test.js
@@ -13,6 +14,7 @@ import { MAX_IN_FLIGHT, Requests, decode, encode, same } from '../wire.js';
 import { classify, webOrigin } from '../routes.js';
 import { PAIRING, WORDS, pairingWords } from '../words.js';
 import { choose, marks } from '../popup/state.js';
+import { target } from '../target.js';
 
 const failed = [];
 function test(name, body) {
@@ -244,6 +246,14 @@ test('the pairing words: N = 0 gives the first line, N = 7,775 the last, four ti
 
 const vault = (name, state, shown = false) => ({ name, state, shown });
 const ok = (vaults, check = { vaults: [] }, more = {}) => ({ reach: 'ok', status: { vaults }, check, ...more });
+
+test('INT-11.2: the Safari build is the manifest with browser_specific_settings.safari; any other is Chrome', () => {
+  const safari = { browser_specific_settings: { safari: { strict_min_version: '18.4' } } };
+  eq(target(safari), { name: 'Safari', minimum: '18.4', safari: true });
+  eq(target({ minimum_chrome_version: '133' }), { name: 'Chrome', minimum: '133', safari: false });
+  eq(target({ browser_specific_settings: { gecko: {} }, minimum_chrome_version: '133' }).safari, false);
+  eq(target(undefined).safari, false);
+});
 
 test("INT-11.24's marks: no host, 44 and 45", () => {
   eq(marks('not-reachable'), ['failed', 'unknown', 'unknown']);

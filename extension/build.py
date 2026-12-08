@@ -1,16 +1,18 @@
-"""Builds a package of Larsal's browser extension (INT-11.2, research B2; stories E7-S7c, E7-S7d).
+"""Builds a package of Larsal's browser extension (INT-11.2, research B2; stories E7-S7c, E7-S7d, E7-S7e).
 
 Python 3 standard library only. Run:
 
-    python3 -I extension/build.py chrome OUT [--dev]
+    python3 -I extension/build.py chrome|safari OUT [--dev]
 
 It makes the new folder OUT with the browser's manifest.json, written from
 manifest.json.in, and the files the package uses, each copied as written: no
 bundler, no minifier, nothing generated but the manifest and words.txt (INT-11.39: the
-word column of Larsal's built-in list, checked against FEA-03's check value). --dev adds the
+word column of Larsal's built-in list, checked against FEA-03's check value), and
+nothing changed but idkey.js's one constant line in the Safari package (R3-1). --dev adds the
 development `key`, so an unpacked build keeps one id for the `allowed_origins`
-of Larsal's debug setup files (INT-11.2, INT-11.4); a store package has none.
-E7-S7e, E7-S7j and E7-S7l add the Safari, Firefox and Edge builds.
+of Larsal's debug setup files (INT-11.2, INT-11.4); a store package has none, and
+neither has a Safari package, which ships inside Larsal.app (its app extension's
+Resources, macos/Larsal.xcodeproj). E7-S7j and E7-S7l add the Firefox and Edge builds.
 """
 
 import argparse
@@ -24,7 +26,8 @@ import shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Every file a package ships besides its manifest and words.txt (INT-11.2: only the files it uses).
 FILES = (
-    "background.js", "channel.js", "idkey.js", "routes.js", "wire.js", "words.js", "_locales/en/messages.json",
+    "background.js", "channel.js", "idkey.js", "routes.js", "target.js", "wire.js", "words.js",
+    "_locales/en/messages.json",
     "popup/popup.html", "popup/popup.css", "popup/popup.js", "popup/state.js",
     "popup/fonts/ibm-plex-sans-latin-400-normal.woff2", "popup/fonts/ibm-plex-sans-latin-500-normal.woff2",
     "popup/fonts/ibm-plex-sans-latin-600-normal.woff2", "popup/fonts/ibm-plex-mono-latin-400-normal.woff2",
@@ -36,7 +39,18 @@ LICENCES = ("popup/fonts/IBM-Plex-OFL.txt", "popup/fonts/Phosphor-LICENSE.txt")
 WORD_LIST = os.path.join(HERE, os.pardir, "crates", "larsal-core", "src", "generator", "eff_large_wordlist.txt")
 WORDS_SHA256 = "6d557f0693958fb5e650b68b5bee585eb82cf4da32965505c789e924743bc522"
 # Each browser's own members (INT-11.2; INT-11 "Minimum browser versions").
-BROWSERS = {"chrome": {"minimum_chrome_version": "133"}}
+# Safari reads `background.scripts` (MDN, manifest.json background) and the
+# minimum in browser_specific_settings.safari (INT-11.2); the background and the
+# popup tell the builds apart by these members (target.js).
+BROWSERS = {
+    "chrome": {"minimum_chrome_version": "133"},
+    "safari": {"browser_specific_settings": {"safari": {"strict_min_version": "18.4"}}},
+}
+# R3-1 (INT-11.6): the packages whose identification key is stored wrapped, a constant build.py sets in
+# idkey.js. Safari's WebKit gives any X25519 CryptoKey back from IndexedDB as null; every other package
+# keeps the card's stored CryptoKeyPair (WRAPPED stays false).
+WRAPPED = ("safari",)
+WRAPPED_LINE = (b"const WRAPPED = false;", b"const WRAPPED = true;")
 # The public half of the development key (INT-11.4): a demo RSA-2048 key made for
 # this; its private half was never kept, so it signs no package. Its id is DEV_ID.
 DEV_KEY = (
@@ -81,7 +95,7 @@ def manifest(browser, dev=False):
     with open(os.path.join(HERE, "manifest.json.in")) as f:
         built = json.loads(f.read().replace("@VERSION@", larsal_version()))
     built.update(BROWSERS[browser])
-    if dev:
+    if dev and browser == "chrome":  # INT-11.2: `key` in Chromium development builds only
         built["key"] = DEV_KEY
     return built
 
@@ -93,6 +107,14 @@ def build(browser, out, dev=False):
         target = os.path.join(out, name)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(os.path.join(HERE, name), target)
+    if browser in WRAPPED:
+        idkey = os.path.join(out, "idkey.js")
+        with open(idkey, "rb") as f:
+            text = f.read()
+        if text.count(WRAPPED_LINE[0]) != 1:
+            raise SystemExit("build.py: idkey.js does not hold %r once (R3-1)" % WRAPPED_LINE[0])
+        with open(idkey, "wb") as f:
+            f.write(text.replace(*WRAPPED_LINE))
     with open(os.path.join(out, "words.txt"), "w", encoding="ascii", newline="\n") as f:
         f.write(words())
     with open(os.path.join(out, "manifest.json"), "w") as f:

@@ -1,7 +1,6 @@
 import AppKit
 import LarsalCore
 import Observation
-import Security
 
 /// The app delegate's launch, activation and quit events, moved here from
 /// AppDelegate.swift by E7-S6b. LarsalTests does not build this file: it
@@ -36,8 +35,9 @@ extension AppDelegate {
         Appearance.apply(settings)
         // E7-S6 (INT-01): the browser bridge's sockets follow S-BRW-01 and the
         // Safari switch; Larsal's setup files are written again at start (INT-01.11).
-        let team = Signing.teamID()
-        let browsers = Browsers(settings: settings, teamId: team, groupFolder: team.flatMap(Signing.groupFolder))
+        // LD-332 (3), F-258: a test launch never asks for the app group's
+        // container; it passes the stand-in folder (BrowserLaunch, R2-2).
+        let browsers = BrowserLaunch.browsers(settings: settings)
         LarsalBrowsers.shared = browsers
         _ = browsers.start()
         NotificationCenter.default.addObserver(
@@ -150,27 +150,5 @@ extension AppDelegate {
         window.session.sshEvent(event: .quit)
         LarsalBrowsers.shared?.stop()
         window.quit()
-    }
-}
-
-/// Larsal's own code signature (INT-01.15): the Safari route needs a team id.
-enum Signing {
-    /// The team id Larsal is signed with; `nil` in an ad hoc or unsigned build.
-    static func teamID() -> String? {
-        var code: SecCode?
-        var staticCode: SecStaticCode?
-        var info: CFDictionary?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-            SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-            SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
-                == errSecSuccess,
-            let info = info as? [String: Any]
-        else { return nil }
-        return info[kSecCodeInfoTeamIdentifier as String] as? String
-    }
-
-    /// The app group `‹team id›.app.larsal.browser`'s container (INT-01.13).
-    static func groupFolder(team: String) -> String? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "\(team).app.larsal.browser")?.path
     }
 }

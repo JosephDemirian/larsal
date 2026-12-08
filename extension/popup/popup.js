@@ -12,12 +12,13 @@
 // _locales/en/messages.json, set with textContent or setAttribute only; vault
 // names, the pairing words and Larsal's version are data, set the same way.
 
+import { target } from '../target.js';
 import { choose } from './state.js';
 
 globalThis.browser ??= chrome;
 
-const BROWSER = 'Chrome';
-const MINIMUM = '133'; // INT-11 "Minimum browser versions": the Chrome build's minimum_chrome_version
+// INT-11 "Minimum browser versions": the build's browser and its minimum version, from its own manifest.
+const { name: BROWSER, minimum: MINIMUM } = target(browser.runtime.getManifest());
 const OPEN = 'app.larsal.desktop://open'; // D-INT11-1 (a)
 const $ = (id) => document.getElementById(id);
 const say = (id, ...subs) => browser.i18n.getMessage(id, subs);
@@ -125,7 +126,7 @@ words();
 $('try').addEventListener('click', () => refresh()); // MI11-09: a new hello now
 $('again').addEventListener('click', () => connect());
 $('cancel').addEventListener('click', () => {
-  // INT-11.25: the background ends the session and says hello again; the popup closes.
+  // INT-11.25: the background ends the session and says hello again (port route only); the popup closes.
   send('popup.cancel');
   window.close();
 });

@@ -4,7 +4,9 @@
 // (INT-01.46), and the routing table with its sender checks (INT-11.11,
 // INT-11.12). Later stories each add one module and its row in ROUTES; E7-S7d
 // adds the popup's first routes (status, connect, cancel, unlock) and the
-// pairing words (words.js).
+// pairing words (words.js); E7-S7e adds the Safari route (INT-11.9): in the
+// Safari build each message goes alone with sendNativeMessage to Larsal's app
+// extension, through the stand-in port of nativeMessages().
 //
 // What it holds (INT-11 "Parts"): the port; the session (its non-extractable
 // keys, `sid` and requests in flight) until it ends (the port closes, a new
@@ -17,13 +19,16 @@
 import * as channel from './channel.js';
 import { identification } from './idkey.js';
 import { classify } from './routes.js';
+import { target } from './target.js';
 import { Requests, decode, encode, same } from './wire.js';
 import { PAIRING, pairingWords } from './words.js';
 
 globalThis.browser ??= chrome;
 
 const HOST = 'app.larsal.browser';
-const BROWSER = 'Chrome';
+/** The browser this package was built for (INT-11.2): its name in the hello, and its route. */
+const TARGET = target(browser.runtime.getManifest());
+const BROWSER = TARGET.name;
 /** INT-11.10: the wait for a reply to a request that does not wait for the user, and for a hello's answer. */
 const WAIT = 60_000;
 /** INT-11.8: a reconnected port that closes this soon is not tried again until the next need. */
@@ -63,7 +68,8 @@ capable.then((ok) => ok && state());
 
 /** Opens the port; `retry` marks the reconnect after a port closed (INT-11.8). */
 function connect(retry = false) {
-  const mine = { port: browser.runtime.connectNative(HOST), hello: null, answer: null };
+  const port = TARGET.safari ? nativeMessages() : browser.runtime.connectNative(HOST);
+  const mine = { port, hello: null, answer: null };
   const since = Date.now();
   link = mine;
   mine.port.onMessage.addListener((message) => link === mine && take(mine, message));
@@ -81,6 +87,39 @@ function connect(retry = false) {
       state();
     }
   });
+}
+
+/**
+ * INT-11.9: the Safari route has no port. Each message goes alone with sendNativeMessage, as its JSON
+ * text, which Larsal's app extension copies unchanged into one socket frame and never parses
+ * (INT-01.13); Safari's one reply, the reply frame's JSON text, comes back as this stand-in port's next
+ * message, so the rest of the background is the same on both routes. A message Safari cannot deliver
+ * closes the stand-in, as a closed port does (INT-11.8); a reply that is no JSON text is dropped.
+ */
+function nativeMessages() {
+  const heard = new Set();
+  const gone = new Set();
+  let open = true;
+  const close = () => {
+    if (!open) return;
+    open = false;
+    for (const f of gone) f();
+  };
+  return {
+    onMessage: { addListener: (f) => heard.add(f) },
+    onDisconnect: { addListener: (f) => gone.add(f) },
+    postMessage(message) {
+      browser.runtime.sendNativeMessage(HOST, JSON.stringify(message)).then((text) => {
+        let reply;
+        try {
+          reply = JSON.parse(text);
+        } catch {
+          return;
+        }
+        if (open) for (const f of heard) f(reply);
+      }, close);
+    },
+  };
 }
 
 /** One plain or boxed message from the port. */
@@ -325,9 +364,12 @@ function pair() {
  * The popup's Cancel on the first connection (INT-11.25, port route): the session ends first, so
  * every caller still waiting under it (the `connect` too) is told `ended` at once; then a new hello
  * on the same port replaces the session in Larsal, which closes its Connect dialog as Deny
- * (INT-01.20, LD-520 (5)).
+ * (INT-01.20, LD-520 (5)). On the Safari route a new hello would not end Larsal's waiting session
+ * (sessions by `sid`, INT-01.14): Cancel only closes the popup, Larsal's dialog stays, and the
+ * `connect` reply is taken as usual.
  */
 async function cancel() {
+  if (TARGET.safari) return {};
   if (session) end('ended');
   await ready();
   return {};

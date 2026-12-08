@@ -9,11 +9,37 @@
 /* Begin PBXBuildFile section */
 		A50000000000000000000101 /* LarsalCore in Frameworks */ = {isa = PBXBuildFile; productRef = A50000000000000000000501 /* LarsalCore */; };
 		A50000000000000000000102 /* LarsalCore in Frameworks */ = {isa = PBXBuildFile; productRef = A50000000000000000000502 /* LarsalCore */; };
+		E7E000000000000000000002 /* LarsalSafari.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E7E000000000000000000001 /* LarsalSafari.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		E7E00000000000000000000F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A50000000000000000000A01 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E7E000000000000000000007;
+			remoteInfo = LarsalSafari;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		E7E00000000000000000000E /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				E7E000000000000000000002 /* LarsalSafari.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 1;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A50000000000000000000201 /* Larsal.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Larsal.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A50000000000000000000202 /* LarsalTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LarsalTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E7E000000000000000000001 /* LarsalSafari.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LarsalSafari.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -34,6 +60,7 @@
 				AutoTypeTyping.swift,
 				AuxWindows.swift,
 				BrowserAsk.swift,
+				BrowserLaunch.swift,
 				BrowserUnlock.swift,
 				CapsLock.swift,
 				ContextMenus.swift,
@@ -137,6 +164,28 @@
 			);
 			target = A50000000000000000000702 /* LarsalTests */;
 		};
+		E7E000000000000000000004 /* Exceptions for "LarsalSafari" folder in "LarsalSafari" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				LarsalSafari.entitlements,
+			);
+			target = E7E000000000000000000007 /* LarsalSafari */;
+		};
+		E7E000000000000000000005 /* Exceptions for "LarsalSafari" folder in "Larsal" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Signing.swift,
+			);
+			target = A50000000000000000000701 /* Larsal */;
+		};
+		E7E000000000000000000006 /* Exceptions for "LarsalSafari" folder in "LarsalTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Signing.swift,
+			);
+			target = A50000000000000000000702 /* LarsalTests */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -151,6 +200,16 @@
 		A50000000000000000000302 /* LarsalTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = LarsalTests;
+			sourceTree = "<group>";
+		};
+		E7E000000000000000000003 /* LarsalSafari */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				E7E000000000000000000004 /* Exceptions for "LarsalSafari" folder in "LarsalSafari" target */,
+				E7E000000000000000000005 /* Exceptions for "LarsalSafari" folder in "Larsal" target */,
+				E7E000000000000000000006 /* Exceptions for "LarsalSafari" folder in "LarsalTests" target */,
+			);
+			path = LarsalSafari;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -180,6 +239,7 @@
 			children = (
 				A50000000000000000000301 /* Larsal */,
 				A50000000000000000000302 /* LarsalTests */,
+				E7E000000000000000000003 /* LarsalSafari */,
 				A50000000000000000000602 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -189,6 +249,7 @@
 			children = (
 				A50000000000000000000201 /* Larsal.app */,
 				A50000000000000000000202 /* LarsalTests.xctest */,
+				E7E000000000000000000001 /* LarsalSafari.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -206,10 +267,12 @@
 				A50000000000000000000903 /* License and Notices */,
 				A50000000000000000000904 /* larsal-bridge */,
 				A50000000000000000000905 /* larsal-sign */,
+				E7E00000000000000000000E /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				E7E000000000000000000010 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A50000000000000000000301 /* Larsal */,
@@ -245,6 +308,26 @@
 			productReference = A50000000000000000000202 /* LarsalTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		E7E000000000000000000007 /* LarsalSafari */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E7E00000000000000000000B /* Build configuration list for PBXNativeTarget "LarsalSafari" */;
+			buildPhases = (
+				E7E000000000000000000008 /* Sources */,
+				E7E000000000000000000009 /* Resources */,
+				E7E00000000000000000000A /* Safari package */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				E7E000000000000000000003 /* LarsalSafari */,
+			);
+			name = LarsalSafari;
+			productName = LarsalSafari;
+			productReference = E7E000000000000000000001 /* LarsalSafari.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -259,6 +342,9 @@
 						CreatedOnToolsVersion = 27.0;
 					};
 					A50000000000000000000702 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					E7E000000000000000000007 = {
 						CreatedOnToolsVersion = 27.0;
 					};
 				};
@@ -282,6 +368,7 @@
 			targets = (
 				A50000000000000000000701 /* Larsal */,
 				A50000000000000000000702 /* LarsalTests */,
+				E7E000000000000000000007 /* LarsalSafari */,
 			);
 		};
 /* End PBXProject section */
@@ -295,6 +382,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A50000000000000000000902 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E7E000000000000000000009 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -370,6 +464,29 @@
 			shellPath = /bin/sh;
 			shellScript = "# E24-S3c: git's SSH signing program (INT-06.E24.21) next to Larsal's main\n# program, from scripts/build-core.sh, signed as Larsal is with its own\n# identifier; Larsal's agent reads its code to know its git relay.\nset -e\ncp \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --identifier app.larsal.desktop.sign --options runtime \"$SCRIPT_OUTPUT_FILE_0\"\n";
 		};
+		E7E00000000000000000000A /* Safari package */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../extension",
+				"$(SRCROOT)/../Cargo.toml",
+				"$(SRCROOT)/../crates/larsal-core/src/generator/eff_large_wordlist.txt",
+			);
+			name = "Safari package";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/manifest.json",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# E7-S7e (INT-11.2, B7): build.py's Safari build of extension/ into the app\n# extension's Resources, where Safari reads its manifest.json. Xcode's own\n# python3 by its path (no xcrun); -B -I: no cache file, no user site.\n# R2-7: Resources holds the package alone and is made again from empty, so\n# no file of an earlier build stays; the phase runs at every build (a\n# folder input is not read file by file).\nset -e\nout=\"${DERIVED_FILE_DIR:?}/safari-package\"\nres=\"${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}\"\nrm -rf \"$out\" \"$res\"\n\"$DEVELOPER_DIR/usr/bin/python3\" -B -I \"$SRCROOT/../extension/build.py\" safari \"$out\" >/dev/null\nmkdir -p \"$res\"\ncp -R \"$out/.\" \"$res/\"\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -387,7 +504,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E7E000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		E7E000000000000000000010 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E7E000000000000000000007 /* LarsalSafari */;
+			targetProxy = E7E00000000000000000000F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A50000000000000000000B01 /* Debug */ = {
@@ -517,6 +649,59 @@
 			};
 			name = Release;
 		};
+		E7E00000000000000000000C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO; /* B7: its own entitlements only, no test exceptions */
+				CODE_SIGN_ENTITLEMENTS = LarsalSafari/LarsalSafari.entitlements; /* E7-S7e, B7: sandboxed, the app group */
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO; /* build.py reads extension/, Cargo.toml and the word list */
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = LarsalSafari/Info.plist; /* the extension point; no URL type (APP-09.25-a) */
+				INFOPLIST_KEY_CFBundleDisplayName = Larsal;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_CODE_SIGN_FLAGS = "--options=runtime";
+				PRODUCT_BUNDLE_IDENTIFIER = app.larsal.desktop.debug.safari;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		E7E00000000000000000000D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64; /* until the x86_64 slice, E14 */
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO; /* no get-task-allow in Release */
+				CODE_SIGN_ENTITLEMENTS = LarsalSafari/LarsalSafari.entitlements; /* E7-S7e, B7: sandboxed, the app group */
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO; /* build.py reads extension/, Cargo.toml and the word list */
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = LarsalSafari/Info.plist; /* the extension point; no URL type (APP-09.25-a) */
+				INFOPLIST_KEY_CFBundleDisplayName = Larsal;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				OTHER_CODE_SIGN_FLAGS = "--options=runtime";
+				PRODUCT_BUNDLE_IDENTIFIER = app.larsal.desktop.safari; /* INT-01.7's peer check names it */
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -543,6 +728,15 @@
 			buildConfigurations = (
 				A50000000000000000000B05 /* Debug */,
 				A50000000000000000000B06 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E7E00000000000000000000B /* Build configuration list for PBXNativeTarget "LarsalSafari" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E7E00000000000000000000C /* Debug */,
+				E7E00000000000000000000D /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
