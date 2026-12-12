@@ -115,6 +115,7 @@ APP-08.6 **Entry menu.** "One entry" means exactly one entry selected in the lis
 | `action.autotype_username`, `action.autotype_password` | Auto-Type Username Only, Auto-Type Password Only (mockup) | – | one entry with that field | INT-05 |
 | `action.ssh_add`, `action.ssh_remove` | Load into SSH Agent, Remove from SSH Agent (mockup; LD-100) | ⌃H, ⌃⇧H | hidden unless one entry with an SSH key and the agent feature on | INT-06 |
 | `action.passkey_remove` | Remove Passkey (mockup) | – | hidden unless one entry with a passkey | INT-04 |
+| `action.import_passkey_entry` | Import Passkey… | – | one entry, not in the recycle bin | INT-04.47 (the entry level of INT-04.48: the passkey goes into that entry) |
 | `action.entry_up`, `action.entry_down` | Move Up, Move Down | ⌥↑, ⌥↓ | hidden while the list is sorted; one entry not at the top (bottom) | MOD-02.19, APP-01.35 |
 
 APP-08.7 **Group menu.**
