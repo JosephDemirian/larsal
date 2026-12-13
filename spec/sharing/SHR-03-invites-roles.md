@@ -75,6 +75,7 @@ SHR-03.4 **Limits** (P11; LD-262 (2)). The state after every entry keeps them (S
 - family: at most 6 people; while anyone is in it, 1 or 2 Organizers ("up to 2, so a lost account cannot freeze the list", P11);
 - team: while anyone is in it, at least one Owner; at most 100 vaults (SHR-02's entry size, D-SHR02-2); no limit on people in this build (seats come with billing, LD-262 (2));
 - both: an account appears once; one identity key belongs to one account; the last person may leave, and the group then ends (SHR-04.12).
+- every group, from E18-S3 (D-SHR02-3, decided): at most 256 entries in its list (`MAX_GROUP_ENTRIES` in larsal-proto `limits.rs`). An entry at `seq` 257 fails SHR-02.6 step 7 on the server and on every client: the server answers 403 and keeps nothing, and a client shows `MSG-GROUP-BAD-LIST`. A family that reaches the limit starts a new group (SHR-02.9's way on).
 So the last Organizer or Owner leaves only after making somebody else one, or as the last person.
 
 SHR-03.5 **The paid folder** (P19; LD-263 (17), LD-266 (7)). Every client rule of SHR-01 to SHR-04, for families and teams, is GPL code in larsal-sync. On the server, the family rules are AGPL code in larsal-server; the team rules (SHR-03.2, the team column of SHR-03.3, `vault` and `grant` entries) are only in `crates/larsal-server-teams/`, linked through the cargo feature `teams`. A server built without `teams` answers a `create` of kind `team` with 403 and keeps no team group; Larsal then shows `MSG-GROUP-NO-TEAMS`. The Mac app links no paid code.
