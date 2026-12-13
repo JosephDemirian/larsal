@@ -1596,8 +1596,8 @@ fn fil06_t07_c1r9_07_r9b_a_stop_before_done_puts_the_duplicate_back() {
     assert!(fx.no_staging_left(), "nothing in staging");
 }
 
-/// X, another writer's version above every new one (its digest begins ff), with its
-/// plaintext.
+/// X, another writer's version, with its plaintext. Its digest begins ff, so it lies above a
+/// new version's random digest all but about one time in 512.
 fn x_above() -> (Vec<u8>, Vec<u8>) {
     for seed in 0u8..=255 {
         for len in 1..=2048usize {
@@ -1733,12 +1733,29 @@ fn fil06_t10_fil06_t07_c1r10_02_s4_a_keep_both_cut_after_its_seal_stays_kept_bot
             .iter()
             .map(|(n, _)| fx.read(&fx.find(&root, n).node))
             .collect();
-        let (low, high) = if update {
+        let (new, other) = if update {
             (edit.clone(), x_plain.clone())
         } else {
             (below_plain.clone(), user.clone())
         };
         assert_eq!(names.len(), 2, "{case}: the name and one conflict name");
+        // Keep Both puts the lower digest at the name (FIL-06.10). The new version is sealed
+        // with a fresh content key, so its digest is random: X lies above it all but about
+        // one time in 512, and the user's version lies above `below` (it begins 0000) all
+        // but about one time in 131,072. So the order comes from the two stored digests.
+        let digests: Vec<_> = names
+            .iter()
+            .map(|(n, _)| fx.digest(&fx.find(&root, n).node))
+            .collect();
+        let new_at = read
+            .iter()
+            .position(|r| *r == new)
+            .expect("the new version reads");
+        let (low, high) = if digests[new_at] < digests[1 - new_at] {
+            (new, other)
+        } else {
+            (other, new)
+        };
         let at_name = names.iter().position(|(n, _)| n == name).unwrap();
         assert_eq!(read[at_name], low, "{case}: the lower version at the name");
         assert!(
