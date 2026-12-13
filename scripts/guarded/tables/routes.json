@@ -1,6 +1,6 @@
 {
  "note": "The text of check.sh and of what its steps call, as the tool mirrors it. Any change is red with the reason named in gc_pins.py. A new fuzz route is picked up and listed. A change to this table is part of a story's commit, and its C1 and C2 review it.",
- "check_sh_sha256": "9ea647428145c29a417242cd3ba1622eced05a39ce3131ddd31ea830b680aa0d",
+ "check_sh_sha256": "6460b824a804a024d6239c8991de329e75c15df5b1b2c1e09142285a35694d01",
  "g1_steps": [
   "fmt",
   "fmt-fuzz",
@@ -101,7 +101,7 @@
   "line": "line() { local dots=\"..................\"; printf '%s %s %s\\n' \"$1\" \"${dots:${#1}}\" \"$2\"; }",
   "run": "run() {\n  local step=$1; shift\n  \"$@\" >\"$LOGS/$step.log\" 2>&1 && return 0\n  bad=\"$bad $step\"\n  echo \"--- $step FAILED. Last lines of $LOGS/$step.log:\"\n  tail -n 30 \"$LOGS/$step.log\"\n  return 1\n}",
   "gate": "gate() {\n  local status\n  echo \"--- $1\"\n  bad=\"\" note=\"\"\n  \"$2\"\n  if [ -n \"$bad\" ]; then status=\"FAIL (${bad# })\"; failed=1\n  else case $note in\n    SKIP*) status=$note ;;   # a skip counts as a pass\n    *) status=\"PASS${note:+ ($note)}\" ;;\n  esac; fi\n  summary=\"$summary$(line \"$1\" \"$status\")\n\"\n}",
-  "unsafe_count": "unsafe_count() {\n  local name manifest n f total=0 crates=0 debug=${CARGO_TARGET_DIR:-target}/debug\n  if [ ! -e \"$debug/.lock-clean\" ] || [ Cargo.lock -nt \"$debug/.lock-clean\" ]; then\n    echo \"Cargo.lock is newer than the last clean of $debug: cargo clean --profile dev\"\n    { cargo clean --offline --profile dev && mkdir -p \"$debug\" && touch \"$debug/.lock-clean\"; } || return 1\n  fi\n  while read -r name manifest; do\n    n=\"\" f=\"\"\n    read -r n f < <(cargo geiger --offline --locked --manifest-path \"$manifest\" --output-format Json --include-tests </dev/null |\n      jq -r --arg n \"$name\" '.packages[] | select(.package.id.name == $n) | .unsafety |\n        \"\\([.used, .unused | .[].unsafe_] | add) \\(.forbids_unsafe)\"')\n    case \"$name:$n:$f\" in\n      larsal-platform:[0-9]*:* | larsal-hwkey:[0-9]*:* | *:0:true) echo \"$name: $n unsafe\" ;;\n      *:[0-9]*:*) echo \"$name: $n unsafe, forbids unsafe: $f (outside larsal-platform and larsal-hwkey: need 0 and #![forbid(unsafe_code)])\"; return 1 ;;\n      *) echo \"$name: cargo-geiger failed (stale build files? run cargo clean)\"; return 1 ;;\n    esac\n    total=$((total + n)) crates=$((crates + 1))\n  done < <(cargo metadata --offline --locked --no-deps --format-version 1 | jq -r '.packages[] | \"\\(.name) \\(.manifest_path)\"')\n  [ \"$crates\" -gt 0 ] || { echo \"no crates found\"; return 1; }\n  note=\"unsafe count $total in $crates crates\"\n}",
+  "unsafe_count": "unsafe_count() {\n  local name manifest n f total=0 crates=0 debug=${CARGO_TARGET_DIR:-target}/debug\n  if [ ! -e \"$debug/.lock-clean\" ] || [ Cargo.lock -nt \"$debug/.lock-clean\" ]; then\n    echo \"Cargo.lock is newer than the last clean of $debug: cargo clean --profile dev\"\n    { cargo clean --offline --profile dev && mkdir -p \"$debug\" && touch \"$debug/.lock-clean\"; } || return 1\n  fi\n  while read -r name manifest; do\n    n=\"\" f=\"\"\n    read -r n f < <(cargo geiger --offline --locked --manifest-path \"$manifest\" --output-format Json --include-tests </dev/null |\n      jq -r --arg n \"$name\" '.packages[] | select(.package.id.name == $n) | .unsafety |\n        \"\\([.used, .unused | .[].unsafe_] | add) \\(.forbids_unsafe)\"')\n    case \"$name:$n:$f\" in\n      larsal-platform:[0-9]*:* | larsal-hwkey:[0-9]*:* | larsal-web:[0-9]*:* | *:0:true) echo \"$name: $n unsafe\" ;;\n      *:[0-9]*:*) echo \"$name: $n unsafe, forbids unsafe: $f (outside larsal-platform, larsal-hwkey and larsal-web: need 0 and #![forbid(unsafe_code)])\"; return 1 ;;\n      *) echo \"$name: cargo-geiger failed (stale build files? run cargo clean)\"; return 1 ;;\n    esac\n    total=$((total + n)) crates=$((crates + 1))\n  done < <(cargo metadata --offline --locked --no-deps --format-version 1 | jq -r '.packages[] | \"\\(.name) \\(.manifest_path)\"')\n  [ \"$crates\" -gt 0 ] || { echo \"no crates found\"; return 1; }\n  note=\"unsafe count $total in $crates crates\"\n}",
   "swift_format": "swift_format() { swift format lint --strict --recursive macos; }",
   "swiftlint_lint": "swiftlint_lint() {\n  local bin\n  bin=$(scripts/install-swiftlint.sh --path)\n  [ -x \"$bin\" ] || { echo \"SwiftLint is not installed: run scripts/install-swiftlint.sh\"; return 1; }\n  (cd macos && \"$bin\" lint --strict --quiet)\n}",
   "g1": "g1() {\n  run fmt cargo fmt --all -- --check\n  run fmt-fuzz cargo fmt --manifest-path fuzz/Cargo.toml -- --check\n  run clippy cargo clippy --offline --locked --workspace --all-targets -- -D warnings\n  run clippy-app09 cargo clippy --offline --locked -p larsal-ffi --test app09 -- -D warnings  # test = false: not in --all-targets\n  run clippy-net cargo clippy --offline --locked -p larsal-platform --features net --all-targets -- -D warnings  # off by default (E6-S7)\n  run vendor scripts/check-vendor.sh  # E0-S7: only this tree is read; no stub is built for a Mac\n  run server-blind scripts/check-server-blind.sh  # P16 (E16-S3): larsal-server never links the vault reader\n  run sync-link scripts/check-sync-link.sh  # E16-S7a check 7: larsal-ffi without sync links nothing of larsal-sync\n  run ffi-surface scripts/check-ffi-surface.sh  # E16-S9 C1-01: one exported surface in every build (SN-05)\n  run names-self-test scripts/check-names.sh --self-test  # a broken guard fails G1\n  run names scripts/check-names.sh\n  run unsafe unsafe_count\n  run swift-format swift_format\n  run swiftlint swiftlint_lint\n}",
@@ -165,7 +165,9 @@
   "hwkey_cbor": "c31324e1dd449895c3fb32c3630025b17b7af8e39f38484e16af2a5ad5a51dbe",
   "hwkey_ctaphid": "173238c587524c7208e0d47c538de93c5255a90b1ce0c5e2f1be526e5b5fc331",
   "proto_approval": "8876cfc33ad602386a183efc90cda5a82a4b0eaa9ae29bee7a2510bdf0c9671a",
-  "passkey_key_read": "c64e30ea93e165dfcff30ac4049d58741075a91b1eb6e98fe876e0b186357eb7"
+  "passkey_key_read": "c64e30ea93e165dfcff30ac4049d58741075a91b1eb6e98fe876e0b186357eb7",
+  "proto_group_routes": "83819123859f05c5b050d16d6f9e6458155cca9695ae88df7017f615b2ace3d7",
+  "proto_members": "0b087805a7eddef0491eb20ef976e0fbede41f119c7d59abd175f0f3ddc586f3"
  },
  "fuzz_bins": {
   "autotype_match": [
@@ -451,6 +453,20 @@
   "passkey_key_read": [
    "name = \"passkey_key_read\"",
    "path = \"fuzz_targets/passkey_key_read.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "proto_group_routes": [
+   "name = \"proto_group_routes\"",
+   "path = \"fuzz_targets/proto_group_routes.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "proto_members": [
+   "name = \"proto_members\"",
+   "path = \"fuzz_targets/proto_members.rs\"",
    "test = false",
    "doc = false",
    "bench = false"

@@ -1,5 +1,5 @@
 {
- "reviewed_commit": "9cd0fdcb4906d728125808d4806e4048bf22f228",
+ "reviewed_commit": "f10d6efce5cd89b81e208b1ddfde1afad5b388f7",
  "note": "Every row above base. Each hash is the path's git tree or blob hash at the reviewed commit, apart from the rows labelled F-334, whose hash is the one at that round's merge commit. A commit whose hash differs runs that row at base and the run ends NEEDS_REVIEW. A change to this table is part of a story's commit, and its C1 and C2 review it.",
  "reviews": {
   "R2b": {
@@ -181,6 +181,11 @@
    "what": "Pins moved by the picked diff of E23-S4 and the lead's fix (larsal-folders, larsal-ffi, Cargo.toml, Cargo.lock, macos/ and scripts/make-option-a-assets.py); no program, route or need moves; native-expected.txt moves 593 19 to 633 19 (E23-S4 adds 40 Swift tests in FIL-05 and FIL-06; APP09 stays 19). Its proof: the lead's two-part run of record of candidate-m41.",
    "source": "commit 9cd0fdcb4906d728125808d4806e4048bf22f228",
    "limits": "Content equality to E23-S4's reviewed diff, applied by levers/pick_patch.py as a three-way pick from its base 91a7377 with line unions on two appended blocks; then the lead's fix fix-m41-lint.patch, its own commit 'fix: one doc comment in MenuBarTests.swift joins, so the merged Swift stays inside the lint limits (m41)'; then the lead's fix fix-m41-flake.patch, its own commit 'test: the Keep Both custody test reads the order from the two stored digests, since a new version's digest is random (m41)'; not a new review of any grant."
+  },
+  "m42": {
+   "what": "Pins moved by the picked diffs of E20-S3 (.cargo/config.toml, Cargo.toml, Cargo.lock, crates/larsal-crypto, crates/larsal-format, vendor) and E18-S2 (crates/larsal-proto, crates/larsal-server, crates/larsal-sync; with the native needs rows xctest-loopback-in and xctest-loopback-out); routes.json check_sh_sha256 9ea647428145c29a417242cd3ba1622eced05a39ce3131ddd31ea830b680aa0d -> 6460b824a804a024d6239c8991de329e75c15df5b1b2c1e09142285a35694d01 and the unsafe_count function text (scripts/check.sh's case line and message name larsal-web beside larsal-platform and larsal-hwkey), as E20-S3's builder's moved tables give them (builds/e20s3/r2/proof/r2/gc-run5-tables/); routes.json gains E18-S2's fuzz_routes and fuzz_bins rows for proto_members (0b087805a7eddef0491eb20ef976e0fbede41f119c7d59abd175f0f3ddc586f3) and proto_group_routes (83819123859f05c5b050d16d6f9e6458155cca9695ae88df7017f615b2ace3d7), as E18-S2's builder's moved tables give them (builds/e18s2/r2/proof/r2/tables-moves-at-merge-1212.txt); programs.json gains E20-S3's three programs workspace:larsal-web/larsal_web, workspace:larsal-web/web_open and workspace:larsal-web/deps at harness-runtime-base.sb with no class; native-expected.txt and needs.json do not move (no Swift test, no need row: four native needs rows move only their pins, E20-S3's larsal-window and xctest-window by .cargo/config.toml and Cargo.toml, E18-S2's xctest-loopback-in and xctest-loopback-out by crates/larsal-server and crates/larsal-sync). The lead's fixes after the two picks, each its own commit (MBUILD_FIXES, each hash-checked): fix-m42-custody-words.patch fix-m42-private-names.patch fix-m42-card-seams.patch. Its proof: the lead's two-part run of record of candidate-m42.",
+   "source": "commit f10d6efce5cd89b81e208b1ddfde1afad5b388f7",
+   "limits": "Content equality to E20-S3's and E18-S2's reviewed diffs, each applied by levers/pick_patch.py as a three-way pick from its base d0baf3b4 (E18-S2's fuzz/Cargo.toml by PICK_INSERT: Main's passkey_key_read block, then E18-S2's two blocks, each whole, proven by the line check); not a new review of any grant. check.sh's unsafe_count reads larsal-web natively, where src/abi.rs (wasm32 only) is not compiled, so it counts 0 there (R2-6's F7 Info row); no guarded lane builds or runs the wasm target (proposed card 8). E18-S2's append still replays its group's list (R2-5); its limits are card words for E18-S3 (the lead's D row). The lead's fixes after the two picks, each its own commit (MBUILD_FIXES, each hash-checked): fix-m42-custody-words.patch fix-m42-private-names.patch fix-m42-card-seams.patch."
   }
  },
  "byte_checks": {
@@ -309,7 +314,7 @@
    "checks": []
   },
   "needs:larsal-window": {
-   "review": "m41",
+   "review": "m42",
    "why": "The app code, HiddenLaunch and ScreenProtection among it, how it starts hidden, and the app09 program that starts it. What decides whether key events are posted is pinned too: autotype.rs holds the post flag and autotype_typing.rs sets it and picks the real keyboard or the recorder; instance.rs and lib.rs answer hidden; typing.rs asks before each key; keyboard.rs calls CGEventPost; Cargo.toml holds the build profiles and .cargo/config.toml chooses where crates come from; a line added to either could turn debug assertions off, and hidden() is always false without them. The whole autotype crate is pinned, so a new key event caller there takes the line too. macos/Larsal holds the Swift call.",
    "pins": {
     "macos/Larsal": "185c382d78e6e205acc9d3b784d87c142fb3a56f",
@@ -322,8 +327,8 @@
     "crates/larsal-autotype/src/typing.rs": "bc8db468c3e5aa752f2b30c5784f41e63e7be7f8",
     "crates/larsal-autotype": "759dbd2676944c7b336c6cd577762063b5d70c96",
     "crates/larsal-platform/src/macos/keyboard.rs": "230c93621d0f09e4fd4e407df9129df37d709e80",
-    "Cargo.toml": "35e88ee523eab914ad73ad5a8f6aadbe25b0533c",
-    ".cargo/config.toml": "785b10eab773acbb46881e08aa60489dc2ebe860"
+    "Cargo.toml": "f36c171b26d49050d00692a70618d93d4dfac421",
+    ".cargo/config.toml": "4b80b81e042b74d953848543481d8db0cf57ad1f"
    },
    "checks": []
   },
@@ -449,7 +454,7 @@
    "checks": []
   },
   "needs:xctest-window": {
-   "review": "m41",
+   "review": "m42",
    "why": "The tests that make real windows, the app code they run, and the project that names them. N1b read these sources. What decides whether key events are posted is pinned too: autotype.rs holds the post flag and autotype_typing.rs sets it and picks the real keyboard or the recorder; instance.rs and lib.rs answer hidden; typing.rs asks before each key; keyboard.rs calls CGEventPost; Cargo.toml holds the build profiles and .cargo/config.toml chooses where crates come from; a line added to either could turn debug assertions off, and hidden() is always false without them. The whole autotype crate is pinned, so a new key event caller there takes the line too. macos/Larsal holds the Swift call.",
    "pins": {
     "macos/LarsalTests": "25c459929190002dcba523f19ab535d12d995559",
@@ -462,8 +467,8 @@
     "crates/larsal-autotype/src/typing.rs": "bc8db468c3e5aa752f2b30c5784f41e63e7be7f8",
     "crates/larsal-autotype": "759dbd2676944c7b336c6cd577762063b5d70c96",
     "crates/larsal-platform/src/macos/keyboard.rs": "230c93621d0f09e4fd4e407df9129df37d709e80",
-    "Cargo.toml": "35e88ee523eab914ad73ad5a8f6aadbe25b0533c",
-    ".cargo/config.toml": "785b10eab773acbb46881e08aa60489dc2ebe860"
+    "Cargo.toml": "f36c171b26d49050d00692a70618d93d4dfac421",
+    ".cargo/config.toml": "4b80b81e042b74d953848543481d8db0cf57ad1f"
    },
    "checks": []
   },
@@ -914,29 +919,29 @@
    ]
   },
   "workspace:larsal-sshagent/own_agent": {
-   "review": "m41",
+   "review": "m42",
    "why": "This row holds the sshd no-sandbox line. The test starts /usr/sbin/sshd itself with its private config, own_agent.rs line 1889; the crate tree is what it links. The blob pin names the file so a reader sees it; the tree pin moves with any file in the crate. Every workspace crate it links is pinned too: the five named in the manifests' normal dependencies, walked from larsal-sshagent, and crates/log, which the workspace lane links through larsal-platform's net feature, ureq and ureq-proto. Read from the Cargo.toml files and the proof run's build fingerprints. larsal-server and larsal-proto are in the lock's closure only through larsal-platform's dev-dependencies, so they are not linked. The root Cargo.toml, .cargo/config.toml, Cargo.lock, rust-toolchain.toml and vendor/ choose what those crates are and what third-party code they link: a dependency renamed with package =, a [patch] or a vendored crate's change takes this row to base too. The workspace lane also builds larsal-files, larsal-folders, larsal-hwkey, larsal-proto, larsal-qr, larsal-server, larsal-share and uniffi-bindgen, which no other row pins, and a build script in one can rewrite this program's bytes, so they are pinned here too.",
    "pins": {
     "crates/larsal-sshagent": "947c1f8e1db0e72b3ced187946c22a75740e9f4f",
     "crates/larsal-sshagent/tests/own_agent.rs": "79b5f31fac3e4439700f361d8472438464e57bdd",
     "crates/larsal-core": "9110ef888fa893583569e4da927a26b932afbe40",
-    "crates/larsal-crypto": "87839c0ddca091ceebcb5c2fc1493b5f18037829",
-    "crates/larsal-format": "3440a7dfa0cbc04b2daed1f04c155bb3955b5954",
+    "crates/larsal-crypto": "4ae325e7038dafe1a8c9480d98ff4e1b1740e299",
+    "crates/larsal-format": "9a1df564190e71c74362a4c1762b9d1a9362049d",
     "crates/larsal-model": "255b63b7309c34c9d5e3f49ed65bba0acfb6ce25",
     "crates/larsal-platform": "c176f8beeeae19fe52a46acac16eb08a10783f06",
     "crates/log": "efbf07781cc71f04015826a647fafc4e9dd11171",
-    "Cargo.toml": "35e88ee523eab914ad73ad5a8f6aadbe25b0533c",
-    ".cargo/config.toml": "785b10eab773acbb46881e08aa60489dc2ebe860",
-    "Cargo.lock": "83de78df50dafe32a196ef78e1a05380cbe2fe90",
+    "Cargo.toml": "f36c171b26d49050d00692a70618d93d4dfac421",
+    ".cargo/config.toml": "4b80b81e042b74d953848543481d8db0cf57ad1f",
+    "Cargo.lock": "529ef628c868bf5c0aa74b86baa6aa6320379068",
     "rust-toolchain.toml": "9ec55b3b621dbc75fc68817cd51b96e407d3c94c",
-    "vendor": "30df6ac8361344497cc492e2ef3290eb56dcc782",
+    "vendor": "97225f16c79db0fc89892f695eaa6ba37b567ebc",
     "crates/larsal-hwkey": "58738a1dcc610bc2e1accaa38930f1f89d47c92a",
-    "crates/larsal-proto": "c2fc424b140be2d3502c199de5422a7818ea0225",
-    "crates/larsal-server": "3d6dd5d7cc8aa9d082bc92c71234351b6aa2c573",
+    "crates/larsal-proto": "d33cf8745646086111e69c1dc4ba7089e02271e0",
+    "crates/larsal-server": "a02417b99ea2cdce086f349ca07ef1ef2efc3e4e",
     "crates/larsal-share": "36fcf52fec03f7c0fde66116ba73b1094caf029c",
     "crates/uniffi-bindgen": "de7bff401b51daadce5cad8254645c22e26701e6",
     "crates/larsal-files": "026b8fccc0f9daaa5a4aae3e0b91acd9225a46f6",
-    "crates/larsal-folders": "6e67ab081edeaa8dec898dcde1aa1d50976aa3b1",
+    "crates/larsal-folders": "aea953b6510d325012e04ca438cec0ef2621ff72",
     "crates/larsal-qr": "9870bba6ef1fe89fd2f5536069527054a90f70b7"
    },
    "checks": [
@@ -946,10 +951,10 @@
    ]
   },
   "workspace:larsal-sync/larsal_sync": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program. device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    },
    "checks": [
@@ -971,10 +976,10 @@
    ]
   },
   "workspace:larsal-sync/account_wipe": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/account_wipe.rs, CRY-05.17's wipe probe of the account calls). It makes a device key with DeviceKey::test_seam, as larsal_sync's tests do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    },
    "checks": [
@@ -982,13 +987,13 @@
    ]
   },
   "workspace:larsal-sync/approval_wipe": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/approval_wipe.rs, the wipe probe of the approval calls of SYN-06). Its clients make device keys with DeviceKey::test_seam, as larsal_sync's tests and account_wipe do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "checks": [
     "key-route"
    ],
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    }
   },
@@ -1013,7 +1018,7 @@
    }
   },
   "needs:xctest-loopback-in": {
-   "review": "m41",
+   "review": "m42",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
@@ -1023,12 +1028,12 @@
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
     "crates/larsal-sync/src/test_server.rs": "ca95a30cd09017fcd44a510cbf1eef3cd732fdd3",
-    "crates/larsal-server": "3d6dd5d7cc8aa9d082bc92c71234351b6aa2c573",
+    "crates/larsal-server": "a02417b99ea2cdce086f349ca07ef1ef2efc3e4e",
     "scripts/build-core.sh": "c5f4a0db51292d13a626df794b6a016b046be75a"
    }
   },
   "needs:xctest-loopback-out": {
-   "review": "m41",
+   "review": "m42",
    "why": "The tests that use it, the seams that only a test launch turns on, and the build that links them in the debug core only.",
    "checks": [],
    "pins": {
@@ -1038,7 +1043,7 @@
     "crates/larsal-ffi/src/sync_seam.rs": "7bb8368ce50a976145b84d64921f51ff49b890b1",
     "crates/larsal-ffi/src/sync.rs": "090cd54a1178345c958bdd1aceb9d6436c41b790",
     "crates/larsal-ffi/src/instance.rs": "2c0b489572b27f3d36080fa7f324368d8ec1bdf6",
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "scripts/build-core.sh": "c5f4a0db51292d13a626df794b6a016b046be75a"
    }
   },
@@ -1058,46 +1063,46 @@
    }
   },
   "workspace:larsal-sync/c2_sync_ours": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/c2_sync_ours.rs, E17-S3). Its clients make device keys with DeviceKey::test_seam, as approval_wipe's do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "checks": [
     "key-route"
    ],
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    }
   },
   "workspace:larsal-sync/c2_sync_relay": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/c2_sync_relay.rs, E17-S3). Its clients make device keys with DeviceKey::test_seam, as approval_wipe's do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "checks": [
     "key-route"
    ],
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    }
   },
   "workspace:larsal-sync/c2_wipe_zeroing": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/c2_wipe_zeroing.rs, E17-S3). Its clients make device keys with DeviceKey::test_seam, as approval_wipe's do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "checks": [
     "key-route"
    ],
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    }
   },
   "workspace:larsal-sync/drop_wipe": {
-   "review": "m36",
+   "review": "m42",
    "why": "The owner crate holds this program (tests/drop_wipe.rs, E17-S3). Its clients make device keys with DeviceKey::test_seam, as approval_wipe's do: device_key.rs in larsal-platform holds the key route the SecurityServer line stands for.",
    "checks": [
     "key-route"
    ],
    "pins": {
-    "crates/larsal-sync": "04736b2609192e1c070049046c7b5ed83c2f08bb",
+    "crates/larsal-sync": "93da41941d9bba5c9be406e0aa81f76af419e749",
     "crates/larsal-platform/src/device_key.rs": "9e07fdd046a3905414877c810a785f6fb1f930fc"
    }
   }

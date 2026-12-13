@@ -768,6 +768,18 @@
   "classes": [],
   "profile": "harness-runtime-key.sb"
  },
+ "workspace:larsal-web/deps": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-web/larsal_web": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
+ "workspace:larsal-web/web_open": {
+  "classes": [],
+  "profile": "harness-runtime-base.sb"
+ },
  "workspace:log/log": {
   "classes": [],
   "profile": "harness-runtime-base.sb"
