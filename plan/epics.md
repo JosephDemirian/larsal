@@ -718,7 +718,7 @@ Order: E22-S1 can start at once (research and spec only). E22-S2 waits for E22-S
 ## E23 Encrypted folders (larsal-folders, larsal-ffi, macos/), now (LD-336, LD-337)
 
 Goal: a folder anywhere (iCloud Drive, Dropbox, a USB stick) becomes an encrypted vault of files: each file and each name is encrypted on its own, so a cloud app uploads only what changed; it is fast on large files; with the format of LD-337 (4), the same folder also opens in Cryptomator on other systems.
-Order: E23-S1 waits for E22-S1 (they share their research). E23-S2 waits for E23-S1 and the owner's yes on its downloads (rule 7). E23-S3 waits for E23-S2 and E22-S3. E23-S4 waits for E23-S3. E23-S5 waits for E23-S4, D7 and W-02 (a signed build). E23-S6 waits for E23-S4.
+Order: E23-S1 waits for E22-S1 (they share their research). E23-S2 waits for E23-S1 and the owner's yes on its downloads (rule 7). E23-S3 waits for E23-S2 and E22-S3. E23-S4 waits for E23-S3. E23-S5 waits for E23-S4, D7 and W-02 (a signed build). E23-S6 waits for E23-S4. E23-S7 waits for E23-S6.
 
 **E23-S1 Research and spec cards for encrypted folders.** A Spec agent with web reads studies, with sources: Cryptomator's published vault formats (and its newer universal format, if published), its security reviews, and other public designs it finds; what an observer of the cloud folder still learns (file count, sizes, times, folder shape); two Macs changing one file at once; how macOS can show the files (Larsal's own window first; Apple's File Provider and FSKit later; no kernel extension); speed targets measured on this Mac. It writes `spec/research/encrypted-folders.md` and cards in `spec/files/` (FIL-04 the folder format, FIL-05 the screens, FIL-06 limits, errors and sync conflicts), with frames, attack rows and the crates to add (for Cryptomator's format: AES-SIV and AES key wrap) for the lead.
 - Checks: as E22-S1; the card says what an observer of the cloud folder still sees.
@@ -743,6 +743,10 @@ Order: E23-S1 waits for E22-S1 (they share their research). E23-S2 waits for E23
 
 **E23-S6 Red team run against encrypted folders.** The Red team attacks the folder format, the code and the window: changed, swapped, cut or replayed encrypted files, names that try to leave the folder, a hostile folder made by someone else, two Macs at once, leftovers on disk.
 - Checks: as E22-S6, against FIL-06.
+- Status: todo
+
+**E23-S7 Review Recovery in the folder window.** The folder window lists what a stopped change left in its staging folder and gives it back or discards it on the user's word.
+- Checks: FIL-05.13, FIL-05-T13, FIL-06.7, FIL-06.8, FIL-06.12 and FIL-06.14; F-1215, F-1268, F-1274, F-1276, F-1281 and F-1289 closed with proof.
 - Status: todo
 
 ## E24 Passkeys and SSH keys everywhere (larsal-crypto, larsal-sshagent, larsal-ffi, larsal-cli, macos/, extension/, web/), now (LD-338, LD-339)
