@@ -11,6 +11,9 @@ design/website/site.js	396	yes	no	no	"Nobody can reset it, not even the people w
 design/option-a/proposals.html	368	yes	no	no	"The server stores them encrypted and cannot open them": the promise without the word (finding)
 design/option-a/proposals.html	384	no	no	no	"nobody can change it": a shared vault's unlock cost
 design/option-a/proposals.html	412	yes	no	no	"It never leaves your Macs, and nobody can reset it": the promise without the word (finding, ruling R9)
+design/option-a/proposals.html	1219	no	no	no	"so it cannot open your vaults" (E20-S6, MSG-WEB-ADD-UNFINISHED): a browser whose adding did not finish, not the promise
+design/option-a/proposals.html	1263	no	no	no	"Larsal can't read this as a Recovery Kit" (E20-S6, MSG-WEB-KIT-UNREADABLE): a typed kit the page cannot parse, not the promise
+design/option-a/proposals.html	1301	yes	no	no	"We can't see your passwords, files or keys. Only you hold them." (E20-S6, MSG-WEB-SERVED-CODE): the promise without the word (finding), with the web vault's limit in the same message
 macos/Larsal/SavingSheets.swift	48	no	no	no	"Apps that only read the older format cannot open it": a format note
 macos/Larsal/SyncModel.swift	13	no	no	no	a doc comment, not a Swift string (E16-S9): "Only states, ids and words cross; the key-file part never leaves Rust" (lines 11 to 13): what crosses the app's bridge to the core, not the promise to the user (round 3)
 macos/Larsal/SyncPages.swift	101	yes	no	no	the string of lines 100 and 101 (E16-S9, Vault Settings' Sync help): "Puts this vault on your server, so your other Macs can sync it. The server keeps it encrypted and cannot open it.": the server's side of the promise without the word (finding, round 3)
