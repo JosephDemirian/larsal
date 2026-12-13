@@ -67,6 +67,10 @@ def main():
     event = dict(pid=os.getpid(), argv=sys.argv[1:], result='rejected', time_ns=time.time_ns())
     folder = None
     try:
+        # Tool round 4 (F-1009): this part runs outside every sandbox, with no DEVELOPER_DIR and the driver's tripwire as xcrun_db; the two reviewed values come back for the last exec alone.
+        restore = json.loads(os.environ.pop('LARSAL_HARNESS_EXEC_ENV'))
+        if not isinstance(restore, dict) or set(restore) - {'DEVELOPER_DIR', 'xcrun_db'} or 'DEVELOPER_DIR' in os.environ:
+            raise ValueError('exec environment mismatch')
         helper = owned(pathlib.Path(__file__).resolve(strict=True))
         event['helper_sha256'] = sha(helper)
         if event['helper_sha256'] != os.environ['LARSAL_HARNESS_RUNNER_SHA256']:
@@ -166,7 +170,7 @@ def main():
             if sha(pathlib.Path(guard['path'])) != guard['sha256']:
                 raise ValueError('guard library pin mismatch')
             argv = ['/usr/bin/env', 'DYLD_INSERT_LIBRARIES='+guard['path'], 'LARSAL_GUARD_LOG='+guard['log'], *argv]
-        os.execv(SANDBOX, [SANDBOX, '-f', str(profile), *argv])
+        os.execve(SANDBOX, [SANDBOX, '-f', str(profile), *argv], dict(os.environ, **restore))
     except Exception as error:
         event.update(result='rejected', error_type=type(error).__name__, error=str(error))
         if folder is not None and folder.is_dir():

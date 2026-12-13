@@ -20,8 +20,9 @@ STATES = {'ok', 'ignored', 'skipped', 'FAILED'}
 NATIVE_OUTPUTS = ('macos/LarsalCore/Generated', 'macos/LarsalCore/.swiftpm', 'macos/Larsal.xcodeproj/project.xcworkspace')
 # The baseline floor fires only past this gap: a small lane that doubles with a story's tests is honest. app09, the smallest lane a floor must catch missing, holds 18.
 FLOOR_GAP = 16
-# F-855: the steps that name tests a run of record's baseline must hold: a full run, part A (--only static,rust), part B (--part-of). Any other --only run is not one.
-NEEDS = dict(full=('rust', 'native', 'docs'), A=('rust',), B=('native', 'docs'))
+# F-855, R4-1: the steps that name tests a run of record's baseline must hold: a full run, and the three parts (--part N/3). Every part needs a baseline; part 1 names no tests,
+# so its baseline is read for its shape only. Any other --only run is not a part of a run of record.
+NEEDS = {'full': ('rust', 'native', 'docs'), 'part 1/3': (), 'part 2/3': ('rust',), 'part 3/3': ('native', 'docs')}
 
 
 def load(p):
@@ -369,7 +370,7 @@ def waiver_rows(path):
 
 
 def baseline_row(path, waivers, names, requested, role, commit=None):
-    """Returns the compare row and its failures. A run of record (a full run, part A, part B) without a baseline that covers each of its steps that name tests cannot pass: nothing would catch a lost test.
+    """Returns the compare row and its failures. A run of record (a full run or a part of the three-part form) without a baseline that covers each of its steps that name tests cannot pass: nothing would catch a lost test.
     Any other --only run needs none and is not a part of a run of record."""
     fails, base, w, made_from = [], {}, [], None
     need = NEEDS.get(role, ())
@@ -381,8 +382,8 @@ def baseline_row(path, waivers, names, requested, role, commit=None):
         except (OSError, ValueError) as e:
             fails.append('the baseline cannot be read: %s: %r' % (path, e))
             base = {}
-    elif need:
-        fails.append('a %s needs a baseline: none given, so a lost test would go unseen' % ('full run' if role == 'full' else 'part %s of a run of record' % role))
+    elif role in NEEDS:
+        fails.append('a %s needs a baseline: none given, so a lost test would go unseen' % ('full run' if role == 'full' else '%s of a run of record' % role.replace('/', ' of ')))
     fails += ['a waiver has no reason: %s' % x.get('test') for x in w if not x.get('why')]
     if need and path and base:
         # ponytail: half is a floor, not a count. A baseline half as long as the run passes this line, and the plain line shows the number compared. Over this run's own lanes only (F-855).
@@ -390,7 +391,7 @@ def baseline_row(path, waivers, names, requested, role, commit=None):
             was, now = sum(lane_of(k) == lane and v == 'ok' for k, v in base.items()), sum(lane_of(k) == lane for k in names)
             if was * 2 < now and now - was > FLOOR_GAP:
                 fails.append('the baseline holds %d passing tests of lane %s against %d in this run: too few to catch a lost test' % (was, lane, now))
-    row = dict(file=str(path) if path else None, made_from=made_from, waiver_file=str(waivers) if waivers else None, role=role, of_record=bool(need), sha256=file_sha(path), waivers_sha256=file_sha(waivers), waiver_rows=len(w), **compare_baseline(names, base, w, requested))
+    row = dict(file=str(path) if path else None, made_from=made_from, waiver_file=str(waivers) if waivers else None, role=role, of_record=role in NEEDS, sha256=file_sha(path), waivers_sha256=file_sha(waivers), waiver_rows=len(w), **compare_baseline(names, base, w, requested))
     fails += ['test lost: ' + k for k in row['lost']] + ['test newly ignored: ' + k for k in row['newly_ignored']]
     return row, fails
 
@@ -515,7 +516,8 @@ def summarize(R, baseline=None, waivers=None):
     # The commit's manifest against the tool the run took.
     drift = gc_pins.tool_drift(load(Path(R, 'manifest.json'))['rows'], run.get('tool_sha256') or {}) if Path(R, 'manifest.json').exists() else []
     overall = 'NEEDS_REVIEW' if withheld or drift else 'PASS' if not failures else 'FAIL'
-    out = dict(tool_drift=drift, grant_withheld=withheld, grants_read=(run.get('grants') or {}).get('rows'), overall=overall, partial=partial, requested=requested, commit=run['commit'], tree=run['tree'], root=R, steps=steps, counts=counts, baseline=base_row, failures=failures, total_seconds=end.get('total_seconds'), hold_wait_seconds=end.get('hold_wait_seconds'), custody=end.get('custody'), crash_listing=end.get('diagnostic_reports_new'), busy_marks=run.get('busy_marks') or [], part_of=run.get('part_of'), sentinels_ctime_only=ctime_only, role=role, native_copy_new_names=end.get('native_copy_new_names'), where=dict(summary_json=R + '/summary.json', summary_text=R + '/summary.txt', test_names=R + '/test-names.json', static_logs=R + '/g/logs', rust_programs=R + '/r/state/replay', rust_lanes=R + '/r/state/run-lanes', native_receipts=R + '/runs', native_logs=R + '/lane-out', fuzz_logs=R + '/g/logs/artifacts'))
+    devtools = L.developer_tools_changes(run.get('developer_tools_before'), end['developer_tools_after']) if end.get('developer_tools_after') else []  # R4-10: information, never a failure.
+    out = dict(tool_drift=drift, grant_withheld=withheld, grants_read=(run.get('grants') or {}).get('rows'), overall=overall, partial=partial, requested=requested, commit=run['commit'], tree=run['tree'], root=R, steps=steps, counts=counts, baseline=base_row, failures=failures, total_seconds=end.get('total_seconds'), hold_wait_seconds=end.get('hold_wait_seconds'), custody=end.get('custody'), crash_listing=end.get('diagnostic_reports_new'), busy_marks=run.get('busy_marks') or [], part_of=run.get('part_of'), sentinels_ctime_only=ctime_only, role=role, developer_tools_changed=devtools, native_copy_new_names=end.get('native_copy_new_names'), where=dict(summary_json=R + '/summary.json', summary_text=R + '/summary.txt', test_names=R + '/test-names.json', static_logs=R + '/g/logs', rust_programs=R + '/r/state/replay', rust_lanes=R + '/r/state/run-lanes', native_receipts=R + '/runs', native_logs=R + '/lane-out', fuzz_logs=R + '/g/logs/artifacts'))
     return out, names
 
 
@@ -531,10 +533,11 @@ def kernel_line(k, x):
 def plain(s):
     lines = ['Overall %s%s, commit %s, root %s' % (s['overall'], ' (only %s)' % ','.join(s['requested']) if s['partial'] else '', s['commit'], s['root'])]
     lines.append('grants: %s rows read, %d withheld' % (s.get('grants_read'), len(s['grant_withheld'])))
-    if s.get('part_of'):
-        a = s['part_of']
-        lines.append('part B of a two-part run; part A: root %s, %s s of the owner cap (hold wait %s s), its line: %s' % (a['root'], a['total_seconds'], a['hold_wait_seconds'], a['overall']))
-        lines += ['part A ' + x for x in a.get('lines', [])]
+    if str(s.get('role')).startswith('part '):  # R4-1: each part says what it is; parts 2 and 3 print the earlier parts' lines, times, hold waits, baseline and waiver lines.
+        lines.append('%s of a run of record (README, The 60-minute cap and the three-part form)' % s['role'].replace('/', ' of '))
+        for a in s.get('part_of') or []:
+            lines.append('part %s: root %s, %s s of the owner cap (hold wait %s s), its line: %s' % (a.get('part'), a.get('root'), a.get('total_seconds'), a.get('hold_wait_seconds'), a.get('overall')))
+            lines += ['part %s %s' % (a.get('part'), x) for x in a.get('lines', [])]
     if s['grant_withheld']:
         lines.append('grant withheld: needs review (%d). Each runs at base with no grant; a table change in a reviewed commit is the only way back:' % len(s['grant_withheld']))
         lines += ['  %s: %s' % (k, '; '.join(v)) for k, v in sorted(s['grant_withheld'].items())]
@@ -574,20 +577,27 @@ def plain(s):
     lines.append('baseline: %s, SHA-256 %s, made from %s: %d compared, %d lost, %d newly ignored, %d waived, %d new tests' % (b['file'] or 'none given', b.get('sha256'), b['made_from'] or 'no named commit', b['compared'], len(b['lost']), len(b['newly_ignored']), len(b['waived']), b['new_tests']))
     lines.append('waivers: %s, SHA-256 %s, %s rows' % (b.get('waiver_file') or 'none given', b.get('waivers_sha256'), b.get('waiver_rows')))
     if not b.get('of_record'):
-        lines.append('not a part of a run of record: --only %s is neither a full run, part A (--only static,rust) nor part B (--part-of)' % ','.join(s['requested']))
+        lines.append('not a part of a run of record: --only %s is neither a full run nor a part of the three-part form (--part N/3)' % ','.join(s['requested']))
     lines.append('time: %s s of the owner cap, hold wait %s s' % (s['total_seconds'], s['hold_wait_seconds']))
-    lines += ['busy mark %(event)s: %(why)s, mark %(mark)s, moved to %(moved_to)s' % dict(dict(why='', mark=None, moved_to=None), **m) for m in s.get('busy_marks', [])]
+    lines += [plain_marks(m) for m in s.get('busy_marks', [])]  # R4-12: only the fields an event has.
     on_purpose = (s['counts'].get('rust') or {}).get('crash_reports') or {}
     lines.append('crash reports new during the run: %s; on purpose: %s; own and not on purpose: %s. A report outside these belongs to another process on this Mac; a failing lane says so itself.' % (s.get('crash_listing'), ['%(child)s %(report)s' % x for x in on_purpose.get('on_purpose_children', [])], on_purpose.get('other_own_reports')))
     lines.append('larsal reports on purpose (F-851, the CLI\'s SIGQUIT re-raise inside its program\'s run window): %s' % ['%(report)s %(program)s pid %(pid)s parent %(parent)s window %(window)s %(path)s' % x for x in on_purpose.get('cli_on_purpose', [])])
     lines.append('larsal reports outside every CLI program\'s window, listed only (README, limit 18): %s' % on_purpose.get('larsal_outside_cli_windows'))
     lines += ['owner sentinel ctime only: %(path)s (%(before)s to %(after)s), %(where)s' % x for x in s.get('sentinels_ctime_only') or []]
     lines.append('native copy new names, the build\'s own: %s' % s.get('native_copy_new_names'))
+    if s.get('developer_tools_changed'):
+        lines.append('owner DeveloperTools cache changed during the run (information; the run\'s own sandboxes deny writes there; README limit 18): %s' % ', '.join(s['developer_tools_changed']))
     if s['failures']:
         lines.append('FAILURES (%d):' % len(s['failures']))
         lines += ['  ' + x for x in s['failures']]
     lines += ['%s: %s' % kv for kv in s['where'].items()]
     return '\n'.join(lines) + '\n'
+
+
+def plain_marks(m):
+    """R4-12 (F-1019): one busy mark event, with only the fields it has."""
+    return 'busy mark ' + m['event'] + (': %s' % m['why'] if 'why' in m else '') + (', mark %s' % m['mark'] if 'mark' in m else '') + (', moved to %s' % m['moved_to'] if 'moved_to' in m else '')
 
 
 def write(R, baseline=None, waivers=None):
@@ -630,7 +640,9 @@ def self_test():
     assert got['lost'] == [] and got['new_tests'] == 0 and got['compared'] == 1
     assert exit_code(dict(overall='PASS', partial=False)) == 0 and exit_code(dict(overall='PASS', partial=True)) == 4 and exit_code(dict(overall='FAIL', partial=False)) == 1 and exit_code(dict(overall='NEEDS_REVIEW', partial=False)) == 3
     assert baseline_row(None, None, {}, STEPS, 'full')[1] and not baseline_row(None, None, {}, ['fuzz'], 'other')[1]
-    assert baseline_row(None, None, {}, ['static', 'rust'], 'A')[1] and baseline_row(None, None, {}, ['native', 'docs', 'fuzz'], 'B')[1]
+    assert baseline_row(None, None, {}, ['static'], 'part 1/3')[1] and baseline_row(None, None, {}, ['rust'], 'part 2/3')[1] and baseline_row(None, None, {}, ['native', 'docs', 'fuzz'], 'part 3/3')[1]
+    assert baseline_row(None, None, {}, ['static'], 'part 1/3')[0]['of_record'] and not baseline_row(None, None, {}, ['static', 'rust'], 'other')[0]['of_record']
+    assert plain_marks(dict(event='taken', at=1)) == 'busy mark taken' and plain_marks(dict(event='taken over from words', why='w', mark='W', moved_to='/r/x', at=1)) == 'busy mark taken over from words: w, mark W, moved to /r/x'
     fn = gc_pins.functions('a() {\n  x\n}\nb() { y; }\nrest\n')
     assert fn == {'a': 'a() {\n  x\n}', 'b': 'b() { y; }'}
     seen = {}
@@ -666,7 +678,7 @@ def self_test():
     N.S = Path('/s')
     want = N.XCTEST_IMAGE
     app = '/s/target/xcode/Larsal'
-    tree = {1: dict(pid=1, parent=0, path=want, samples=9), 2: dict(pid=2, parent=1, path=want, later_images=[app, None], samples=5, first_reads=1), 3: dict(pid=3, parent=1, path=want, samples=1), 4: dict(pid=4, parent=1, path=want, samples=5), 5: dict(pid=5, parent=1, path=app, later_images=['/x/Larsal'], samples=5), 6: dict(pid=6, parent=1, path='/x/Larsal', later_images=[app], samples=5)}
+    tree = {1: dict(pid=1, parent=0, path=want, samples=9), 2: dict(pid=2, parent=1, path=want, later_images=[app, None], samples=5, first_reads=1), 3: dict(pid=3, parent=1, path=want, samples=1), 4: dict(pid=4, parent=1, path=want, samples=N.FORK_READS + 3), 5: dict(pid=5, parent=1, path=app, later_images=['/x/Larsal'], samples=5), 6: dict(pid=6, parent=1, path='/x/Larsal', later_images=[app], samples=5)}
     grant = lambda pid: [dict(process='Larsal', pid=pid, target='t')]
     assert not N.gate_identity(grant(2), tree) and not N.gate_identity(grant(3), tree) and all(N.gate_identity(grant(p), tree) for p in (4, 5, 6))
     assert N.xctest_pids(tree) == [1, 4] and [r['pid'] for r in tree.values() if N.forked_once(r, tree)] == [3]

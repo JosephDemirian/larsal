@@ -588,9 +588,10 @@ def images_of(row):
     return [p for p in [row.get('path')] + row.get('later_images', []) if p]
 
 
-# F-368, F-354: the parent's image is passed over for at most this many reads of a pid. The longest honest fork-to-exec stay read in kept attempts: 2 reads
-# (app09 to Larsal, B1 of /private/tmp/larsal-gc-d8d85a3-vH2C, 3 reads, one of them Larsal; README limit 28).
-FORK_READS = 2
+# F-368, F-354, R4-9 (F-1014): the parent's image is passed over for at most this many reads of a pid: the longest honest fork-to-exec stay (measured by first_reads, then exec'd) read in kept attempts.
+# 6 reads: pid 27898, env to bash, A1 of /private/tmp/larsal-gc-02d56d6-PIaY (kept by E24-S5 as native1-02d56d6, 9 samples); then 3 reads, env to bash: pid 70167, A1 of
+# /private/tmp/larsal-gc-d2077f1-W9hq, and round 3's pids 63953 and 34240. 54 attempts read, 23 honest stays; each in tool round 4's proof/fork-reads.txt; README limit 28.
+FORK_READS = 6
 
 
 def first_reads(row):
@@ -945,10 +946,19 @@ def attempt(name, stage):
         read = True
     finally:
         if not read:
-            ended_early(d, lane, before)
-            if streams and 'closed' not in live:
-                live.update(stop_streams(streams))
-            scrub_streams(d, set(), [s for s in (live.get('sentinel'), live.get('sentinel_end')) if s and 'pid' in s])
+            early = []
+            try:  # R4-3 (F-1008): both readers are stopped and their files scrubbed whatever ended_early does.
+                ended_early(d, lane, before)
+            except Exception as e:
+                early.append(e)
+            finally:
+                try:
+                    if streams and 'closed' not in live:
+                        live.update(stop_streams(streams))
+                finally:
+                    scrub_streams(d, set(), [s for s in (live.get('sentinel'), live.get('sentinel_end')) if s and 'pid' in s])
+            if early:  # Its exception is a safety reason of the attempt, one line (LD-1016): the run reads FAIL.
+                raise L.Custody('native attempt %s ended early and its clean-up raised %s: %s; both log readers were stopped and their files scrubbed' % (name, type(early[0]).__name__, ' '.join(str(early[0]).split())))
     rec['kernel_rows'] = dict({k: rec['log'][k] for k in ('stream_rows', 'show_rows', 'read_by_both', 'merged', 'kept', 'own', 'by_name_only', 'other_rows_removed')}, sentinel_row=live['sentinel_row'], end_sentinel_row=live['end_sentinel_row'], exits={k: v['exit'] for k, v in live['closed'].items()}, finished=bool(live['finished']), loss=len(live['loss']), dropped_notices=live['dropped_notices'], missed=len(live['missed']))
     rec['t_cleanup'] = t_cleanup(before, (rec['started'], rec['ended']), created, set(sampler.tree))
     after = t_listing()

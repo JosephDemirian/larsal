@@ -468,6 +468,17 @@ def guard_gate(plan, pid):
     return L.gate_guard(raw.decode('utf-8', 'replace'), [pid])
 
 
+EXEC_ONLY = ('DEVELOPER_DIR', 'xcrun_db')
+
+
+def helper_env(env):
+    """R4-4 (F-1009): the helper's own part runs outside every sandbox (its checks and llvm-nm), so it gets no DEVELOPER_DIR and the driver's tripwire as xcrun_db: an xcrun call there fails the run.
+    The two reviewed values ride in LARSAL_HARNESS_EXEC_ENV, and the helper puts them back for its last exec alone: the program under sandbox-exec gets the reviewed capture environment unchanged."""
+    out = {k: v for k, v in env.items() if k not in EXEC_ONLY}
+    out.update(xcrun_db=L.SMALL_ENV['xcrun_db'], LARSAL_HARNESS_EXEC_ENV=json.dumps({k: env[k] for k in EXEC_ONLY if k in env}, sort_keys=True))
+    return out
+
+
 def run_lane(r, lane, cap, B, rows, ignored=None):
     """Every program, one at a time. A failing test or a helper refusal is a result: the lane goes on. Only a safety reason stops it.
     After a program, each test its table row lists as ignored runs alone in the same lane and profile: --ignored --exact <name> --test-threads 1."""
@@ -498,7 +509,7 @@ def run_lane(r, lane, cap, B, rows, ignored=None):
             continue
         began = time.time()
         argv = plan['argv'] + (['--ignored', '--exact', test, '--test-threads', '1'] if test else [])
-        row = L.held(argv, plan['cwd'], plan['environment'], O / (t + '.stdout'), O / (t + '.stderr'), max(1, deadline - time.monotonic()), grace=2, on_start=lambda pid: L.save(O / (t + '-started.json'), dict(pid=pid, target=t, key=plan['binding']['key'], ignored_test=test)))
+        row = L.held(argv, plan['cwd'], helper_env(plan['environment']), O / (t + '.stdout'), O / (t + '.stderr'), max(1, deadline - time.monotonic()), grace=2, on_start=lambda pid: L.save(O / (t + '-started.json'), dict(pid=pid, target=t, key=plan['binding']['key'], ignored_test=test)))
         refused = refusal(B, row['pid'], since)
         seen = watch(B) if watched is not None else None
         result = dict(target=t, key=plan['binding']['key'], ignored_test=test, argv=argv[2:], pid=row['pid'], began=began, ended=time.time(), exit=row['exit'], seconds=row['seconds'], cap=row['cap'], stopped=row['stopped'], helper_refusal=refused, ssh_watch_before=watched, ssh_watch_after=seen, ssh_watch_unchanged=None if watched is None else watched == seen, timed_out=bool(row['stopped']), group_absent=row['group_absent'], survivors=row['survivors'], left_after_kill=row['left_after_kill'], surviving_descendants_cleaned=not row['stopped'] and row['survivor_signaled'], stdout_sha256=L.sha(O / (t + '.stdout')), stderr_sha256=L.sha(O / (t + '.stderr')), executable_identity_unchanged=L.identity(plan['executable']) == plan['identity'], executable_hash_unchanged=L.sha(plan['executable']) == plan['executable_sha256'])
@@ -694,53 +705,55 @@ def release_ignored(r, toolchain):
     env.pop('CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER')
     env.pop('LARSAL_CAPTURE_LAUNCH_DIR')
     out = dict(key=RELEASE_IGNORED['key'], test=RELEASE_IGNORED['test'], cap=RELEASE_IGNORED['cap'], runs=[], reasons=[])
-    L.stop_on_configs(r / 'source', r / 'cargo-home', 'release ignored build')
-    L.check_sealed()
-    argv = [L.OWNER + '/.cargo/bin/cargo'] + OT + ['--release', '-p', 'larsal-crypto', '--lib'] + sum((['--test', x] for x in RELEASE_WHOLE), []) + ['--no-run', '--message-format=json']
-    b = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/build-cargo.sb')] + argv, r / 'source', env, P / 'build.stdout', P / 'build.stderr', max(1, deadline - time.monotonic()))
-    out['build'] = dict(exit=b['exit'], seconds=b['seconds'], stopped=b['stopped'])
-    if not L.row_clean(b):
-        out['reasons'].append('release ignored build failed: exit %s' % b['exit'])
-        return out
-    exes = {}
-    for x in (P / 'build.stdout').read_text().splitlines():
-        x = json.loads(x) if x.startswith('{') else {}
-        if x.get('reason') == 'compiler-artifact' and x.get('executable') and x['profile']['test'] and x['package_id'].split('#')[0].endswith('/larsal-crypto'):
-            exes[x['target']['name']] = x['executable']
-    want = ['larsal_crypto'] + list(RELEASE_WHOLE)
-    if sorted(exes) != sorted(want) or not all(e.startswith(str(t) + '/release/') for e in exes.values()):
-        out['reasons'].append('release ignored build made %s, not %s' % (sorted(exes), want))
-        return out
-    parser_check()
-    profile = L.sealed(r / 'profiles' / RELEASE_IGNORED['profile'])
-    run_env = {k: v for k, v in env.items() if not k.startswith('CARGO_')}
-    run_env.update(CARGO_MANIFEST_DIR=str(r / 'source/crates/larsal-crypto'), CARGO_PKG_NAME='larsal-crypto')
-    for name in want:
-        exe = exes[name]
-        pinned = L.pin(exe)
-        nm = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/import-admit.sb'), L.NM, '-u', exe], r, dict(PATH='/usr/bin:/bin', LC_ALL='C', HOME=str(r / 'home'), TMPDIR=str(r / 'tmp') + '/', xcrun_db=str(r / 'tmp/xcrun_db')), P / (name + '.nm.stdout'), P / (name + '.nm.stderr'), max(1, min(NM_CAP, deadline - time.monotonic())))
-        try:
-            symbols((P / (name + '.nm.stdout')).read_bytes())
-            clean = L.row_clean(nm) and not (P / (name + '.nm.stderr')).stat().st_size
-        except (AssertionError, UnicodeError):
-            clean = False
-        if not clean or L.pin(exe) != pinned:
-            out['reasons'].append('release ignored: import screen refused %s' % name)
+    try:  # R4-6 (F-1011): result.json on every return and every exception, with the exit and seconds of what ran.
+        L.stop_on_configs(r / 'source', r / 'cargo-home', 'release ignored build')
+        L.check_sealed()
+        argv = [L.OWNER + '/.cargo/bin/cargo'] + OT + ['--release', '-p', 'larsal-crypto', '--lib'] + sum((['--test', x] for x in RELEASE_WHOLE), []) + ['--no-run', '--message-format=json']
+        b = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/build-cargo.sb')] + argv, r / 'source', env, P / 'build.stdout', P / 'build.stderr', max(1, deadline - time.monotonic()))
+        out['build'] = dict(exit=b['exit'], seconds=b['seconds'], stopped=b['stopped'])
+        if not L.row_clean(b):
+            out['reasons'].append('release ignored build failed: exit %s' % b['exit'])
             return out
-        tail = ['--ignored', '--exact', RELEASE_IGNORED['test'], '--test-threads', '1'] if name == 'larsal_crypto' else []
-        began = time.time()
-        row = L.held([L.SANDBOX, '-f', profile, exe] + tail, r / 'source/crates/larsal-crypto', run_env, P / (name + '.stdout'), P / (name + '.stderr'), max(1, deadline - time.monotonic()), grace=2)
-        text = L.read_regular(P / (name + '.stdout')).decode('utf-8', 'replace')
-        done = re.search(r'^test result: ok\. (\d+) passed; 0 failed', text, re.M)
-        run = dict(program=name, ignored_test=tail[2] if tail else None, pid=row['pid'], began=began, ended=time.time(), exit=row['exit'], seconds=row['seconds'], stopped=row['stopped'], group_absent=row['group_absent'], survivors=row['survivors'], passed=int(done[1]) if done else 0, unchanged=L.pin(exe) == pinned)
-        out['runs'].append(run)
-        if row['exit'] != 0 or row['stopped'] or not done or (tail and done[1] != '1'):
-            out['reasons'].append('release ignored: %s exit %s' % (name, row['exit']))
-        if not row['group_absent'] or row['survivors'] or not run['unchanged']:
-            out['safety'] = 'release ignored: group or executable after %s' % name
-            break
-    out['seconds'] = round(RELEASE_IGNORED['cap'] - (deadline - time.monotonic()), 1)
-    L.save(P / 'result.json', out)
+        exes = {}
+        for x in (P / 'build.stdout').read_text().splitlines():
+            x = json.loads(x) if x.startswith('{') else {}
+            if x.get('reason') == 'compiler-artifact' and x.get('executable') and x['profile']['test'] and x['package_id'].split('#')[0].endswith('/larsal-crypto'):
+                exes[x['target']['name']] = x['executable']
+        want = ['larsal_crypto'] + list(RELEASE_WHOLE)
+        if sorted(exes) != sorted(want) or not all(e.startswith(str(t) + '/release/') for e in exes.values()):
+            out['reasons'].append('release ignored build made %s, not %s' % (sorted(exes), want))
+            return out
+        parser_check()
+        profile = L.sealed(r / 'profiles' / RELEASE_IGNORED['profile'])
+        run_env = {k: v for k, v in env.items() if not k.startswith('CARGO_')}
+        run_env.update(CARGO_MANIFEST_DIR=str(r / 'source/crates/larsal-crypto'), CARGO_PKG_NAME='larsal-crypto')
+        for name in want:
+            exe = exes[name]
+            pinned = L.pin(exe)
+            nm = L.held([L.SANDBOX, '-f', L.sealed(r / 'profiles/import-admit.sb'), L.NM, '-u', exe], r, dict(PATH='/usr/bin:/bin', LC_ALL='C', HOME=str(r / 'home'), TMPDIR=str(r / 'tmp') + '/', xcrun_db=str(r / 'tmp/xcrun_db')), P / (name + '.nm.stdout'), P / (name + '.nm.stderr'), max(1, min(NM_CAP, deadline - time.monotonic())))
+            try:
+                symbols((P / (name + '.nm.stdout')).read_bytes())
+                clean = L.row_clean(nm) and not (P / (name + '.nm.stderr')).stat().st_size
+            except (AssertionError, UnicodeError):
+                clean = False
+            if not clean or L.pin(exe) != pinned:
+                out['reasons'].append('release ignored: import screen refused %s' % name)
+                return out
+            tail = ['--ignored', '--exact', RELEASE_IGNORED['test'], '--test-threads', '1'] if name == 'larsal_crypto' else []
+            began = time.time()
+            row = L.held([L.SANDBOX, '-f', profile, exe] + tail, r / 'source/crates/larsal-crypto', run_env, P / (name + '.stdout'), P / (name + '.stderr'), max(1, deadline - time.monotonic()), grace=2)
+            text = L.read_regular(P / (name + '.stdout')).decode('utf-8', 'replace')
+            done = re.search(r'^test result: ok\. (\d+) passed; 0 failed', text, re.M)
+            run = dict(program=name, ignored_test=tail[2] if tail else None, pid=row['pid'], began=began, ended=time.time(), exit=row['exit'], seconds=row['seconds'], stopped=row['stopped'], group_absent=row['group_absent'], survivors=row['survivors'], passed=int(done[1]) if done else 0, unchanged=L.pin(exe) == pinned)
+            out['runs'].append(run)
+            if row['exit'] != 0 or row['stopped'] or not done or (tail and done[1] != '1'):
+                out['reasons'].append('release ignored: %s exit %s' % (name, row['exit']))
+            if not row['group_absent'] or row['survivors'] or not run['unchanged']:
+                out['safety'] = 'release ignored: group or executable after %s' % name
+                break
+    finally:
+        out['seconds'] = round(RELEASE_IGNORED['cap'] - (deadline - time.monotonic()), 1)
+        L.save(P / 'result.json', out)
     return out
 
 

@@ -1,6 +1,6 @@
 #!/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python -B -I
-"""One guarded check of one commit: guarded_check.py <git-commit-or-tree-path> [--only static,rust,native,docs,fuzz]
-    [--repo PATH] [--baseline FILE] [--waivers FILE] [--hold FILE] [--busy FILE [--busy-from WORDS] [--busy-to WORDS]] [--part-of ROOT]
+"""One guarded check of one commit: guarded_check.py <git-commit-or-tree-path> [--only static,rust,native,docs,fuzz] [--part N/3 [--part-of ROOT]]
+    [--repo PATH] [--baseline FILE] [--waivers FILE] [--hold FILE] [--busy FILE [--busy-from WORDS] [--busy-to WORDS]]
 See README.md. Exit 0 only for a full run where every step passed and every grant held; 1 FAIL, 3 NEEDS_REVIEW, 4 a part passed."""
 import argparse, contextlib, fcntl, hashlib, json, os, shutil, stat, subprocess, sys, time, traceback
 from pathlib import Path
@@ -11,6 +11,8 @@ import gc_lib as L
 import gc_pins, gc_profiles
 
 ORDER = ['static', 'rust', 'native', 'docs', 'fuzz']
+# R4-1: the three parts of a run of record, each its own run under the cap (README, The 60-minute cap and the three-part form). One line: the lead's levers read it.
+PARTS = {1: ['static'], 2: ['rust'], 3: ['native', 'docs', 'fuzz']}
 SKIP_EMPTY = {'.git', 'target', '.serena', '.impeccable'}
 HOLD_POLL, HOLD_MAX = 30, 1800
 # Replace refs and grafts off: a local ref or file must not change what a commit's hash reads as, in no diff. The variable wins over the repository's own core.useReplaceRefs.
@@ -343,8 +345,29 @@ class Run:
                 got = self.create(b, data)
                 self.marks.append(dict(event='this run\'s mark was gone on the way out: ' + ('--busy-to words made' if got else 'the path was taken again, left alone'), mark=words if got else None, at=time.time()))
             elif got:
-                os.unlink(got[1])  # This run's own mark, swapped out.
+                try:
+                    os.unlink(got[1])  # This run's own mark, swapped out.
+                except OSError as e:
+                    self.unlink_failed(b, data, got, e)
+                    raise
                 self.marks.append(dict(event='left as words', why='--busy-to', mark=words, at=time.time()))
+
+    def unlink_failed(self, b, data, got, e):
+        """R4-8 (F-1013), still under the lock: the swapped-out mark could not be removed. The words just placed go, only while the mark holds exactly them by inode and bytes, and the unlink is tried once more.
+        Both events are recorded and the caller re-raises, so finish records the mark crash, Overall reads FAIL and no words stay. A .new still left is named in its event, so in summary.txt (README rule 13)."""
+        try:
+            st = os.lstat(b)
+            placed = (st.st_dev, st.st_ino) == (got[0].st_dev, got[0].st_ino) and L.read_regular(b) == data
+        except OSError:
+            placed = False
+        if placed:
+            os.unlink(b)
+        self.marks.append(dict(event='the swapped-out mark could not be removed: ' + ('the words just placed removed' if placed else 'the mark no longer held exactly the words placed: left alone'), why=repr(e), at=time.time()))
+        try:
+            os.unlink(got[1])
+            self.marks.append(dict(event='the swapped-out mark removed on the second try', at=time.time()))
+        except OSError as again:
+            self.marks.append(dict(event='the swapped-out mark could not be removed on the second try: %s left' % got[1], why=repr(again), at=time.time()))
 
     def acquire(self):
         """Ruling (9): the busy mark names this run in one JSON line from before its first heavy step to its end, one mark with no gap. Taken by take() after the hold wait, before the step's first command;
@@ -376,11 +399,23 @@ class Run:
             raise Held('stopped by a signal as the busy mark was taken: removed')
 
     def release(self, words_allowed):
-        """On every way out. The --busy-to words only for a run that was not stopped and, for part A, reads PASS (ruling 9); else the mark is removed."""
+        """On every way out. The --busy-to words only for a run that was not stopped and, for parts 1 and 2 of the three-part form, reads PASS (ruling 9, R4-1); else the mark is removed."""
         if not self.made:
             return
         made, self.made = self.made, None
         self.leave(self.args.busy, self.mine, made, self.args.busy_to if words_allowed and not L.stop_signal else None)
+
+    def mark_read(self):
+        """R4-5 (F-1010): the mark read once as a step begins, after acquire() and before the step's first command: this run's own line by inode and bytes, which inode, and when."""
+        if not self.args.busy:
+            return None
+        try:
+            st = os.lstat(self.args.busy)
+            ours = bool(self.made) and (st.st_dev, st.st_ino) == (self.made.st_dev, self.made.st_ino) and L.read_regular(self.args.busy) == self.mine
+            inode = [st.st_dev, st.st_ino]
+        except OSError:
+            ours, inode = False, None
+        return dict(ours=ours, inode=inode, at=time.time())
 
 
 class Held(Exception):
@@ -402,42 +437,73 @@ def file_sha(p):
     return L.sha(p) if p else None
 
 
-def part_of(path, commit, tool, steps, baseline, waivers):
-    """Ruling 6: part B names part A's root. Part A ran this commit with this very tool copy (the tool's own file hashes), steps static and rust only, and reads PASS; part B runs native, docs and fuzz.
-    F-855: part A ran with the same baseline file and the same waiver file (or none both), by the SHA-256 its run.json holds. Returns what part B prints, part A's baseline and waiver lines with it, or raises ValueError naming each mismatch."""
-    if steps != ['native', 'docs', 'fuzz']:
-        raise ValueError('part B runs --only native,docs,fuzz, not %s' % ','.join(steps))
+def earlier(path, n, commit, tool, baseline, waivers):
+    """R4-1: part n of this commit's run of record, read at path. Five conditions: the same commit in its run.json and summary.json; this very tool copy (the tool's own file hashes);
+    steps exactly PARTS[n], requested the same, role 'part n/3'; Overall PASS in summary.json and summary.txt; the same baseline file and the same waiver file (or none both), by the SHA-256 its run.json holds (F-855).
+    Each file is read once, so what is hashed is what is judged. Returns (its entry, the conditions it fails, its run.json)."""
     A = Path(path).resolve()
-    run, s = L.load(A / 'run.json'), L.load(A / 'summary.json')
-    bad = []
+    raw_run, raw_s = L.read_regular(A / 'run.json'), L.read_regular(A / 'summary.json')
+    run, s = json.loads(raw_run), json.loads(raw_s)
+    text = L.read_regular(A / 'summary.txt').decode('utf-8', 'replace').splitlines()
+    bad, want = [], 'part %d/3' % n
     if run.get('commit') != commit or s.get('commit') != commit:
-        bad.append('part A ran commit %s, not %s' % (run.get('commit'), commit))
+        bad.append('part %d ran commit %s, not %s' % (n, run.get('commit'), commit))
     theirs = run.get('tool_sha256') or {}
     if theirs != tool:
-        bad.append('part A ran another tool copy: %s differ' % sorted(n for n in set(tool) | set(theirs) if tool.get(n) != theirs.get(n))[:10])
-    if run.get('steps') != ['static', 'rust'] or s.get('requested') != ['static', 'rust']:
-        bad.append('part A ran steps %s, not static,rust' % run.get('steps'))
-    if s.get('overall') != 'PASS':
-        bad.append('part A reads %s, not PASS' % s.get('overall'))
+        bad.append('part %d ran another tool copy: %s differ' % (n, sorted(k for k in set(tool) | set(theirs) if tool.get(k) != theirs.get(k))[:10]))
+    if run.get('steps') != PARTS[n] or s.get('requested') != PARTS[n] or run.get('role') != want:
+        bad.append('the root at %s ran steps %s as %s, not %s as %s' % (A, ','.join(run.get('steps') or []), run.get('role'), ','.join(PARTS[n]), want))
+    if s.get('overall') != 'PASS' or not text or not text[0].startswith('Overall PASS'):
+        bad.append('part %d reads %s, not PASS' % (n, s.get('overall') if s.get('overall') != 'PASS' else repr(text[0] if text else '')))
     for what, mine in (('baseline', baseline), ('waivers', waivers)):
         if run.get(what + '_sha256', 'none recorded') != file_sha(mine):
-            bad.append('part A ran with another %s file: SHA-256 %s, this part %s' % (what, run.get(what + '_sha256', 'none recorded'), file_sha(mine)))
+            bad.append('part %d ran with another %s file: SHA-256 %s, this part %s' % (n, what, run.get(what + '_sha256', 'none recorded'), file_sha(mine)))
+    entry = dict(part=n, root=str(A), overall=text[0] if text else None, total_seconds=s.get('total_seconds'), hold_wait_seconds=s.get('hold_wait_seconds'),
+                 lines=[x for x in text if x.startswith(('baseline:', 'waivers:'))], run_sha256=hashlib.sha256(raw_run).hexdigest(), summary_sha256=hashlib.sha256(raw_s).hexdigest())
+    return entry, bad, run
+
+
+def part_of(path, part, commit, tool, baseline, waivers):
+    """R4-1 (amends ruling 6 and F-855): part N names part N-1's root, which must hold the five conditions of earlier(). Part 3 also reads part 1 through part 2's run.json:
+    part 1's root as part 2 recorded it, its run.json and summary.json by the SHA-256 part 2 recorded, and the five conditions again; a part 1 gone or changed is refused.
+    Returns the entries this part records (part 1's, then part 2's), or raises ValueError naming every failed condition."""
+    entry, bad, run = earlier(path, part - 1, commit, tool, baseline, waivers)
+    entries = [entry]
+    if part == 3:
+        one = [x for x in (run.get('part_of') or []) if isinstance(x, dict) and x.get('part') == 1]
+        if len(one) != 1:
+            bad.append('part 2 at %s records no part 1' % entry['root'])
+        else:
+            try:
+                first, bad1, _ = earlier(one[0].get('root'), 1, commit, tool, baseline, waivers)
+                bad += bad1
+                if (first['run_sha256'], first['summary_sha256']) != (one[0].get('run_sha256'), one[0].get('summary_sha256')):
+                    bad.append('part 1 at %s changed since part 2 read it: run.json and summary.json SHA-256 %s and %s, part 2 recorded %s and %s' % (first['root'], first['run_sha256'], first['summary_sha256'], one[0].get('run_sha256'), one[0].get('summary_sha256')))
+                entries = [first, entry]
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                bad.append('part 1 at %s, as part 2 recorded it, cannot be read: %s' % (one[0].get('root'), e))
     if bad:
         raise ValueError('; '.join(bad))
-    text = L.read_regular(A / 'summary.txt').decode('utf-8', 'replace').splitlines()
-    return dict(root=str(A), overall=text[0], total_seconds=s.get('total_seconds'), hold_wait_seconds=s.get('hold_wait_seconds'), baseline=(s.get('baseline') or {}).get('file'),
-                lines=[x for x in text if x.startswith(('baseline:', 'waivers:'))])
+    return entries
+
+
+def part_arg(v):
+    """--part: exactly 1/3, 2/3 or 3/3 (R4-1); anything else is a usage error, exit 2, before any root."""
+    if v not in ('1/3', '2/3', '3/3'):
+        raise argparse.ArgumentTypeError('the parts are 1/3, 2/3 and 3/3, not %r' % v)
+    return int(v[0])
 
 
 def role_of(steps, part):
-    """F-855: a run of record is a full run, part A (--only static,rust) or part B (--part-of). Any other --only run is not one."""
-    return 'full' if steps == ORDER else 'B' if part is not None else 'A' if steps == ['static', 'rust'] else 'other'
+    """R4-1: a run of record is a full run or one of the three parts (--part N/3). Any other --only run is not one. Native's stages and attempts (G1, A1, B1) are not parts."""
+    return 'part %d/3' % part if part else 'full' if steps == ORDER else 'other'
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target')
-    ap.add_argument('--only', default=','.join(ORDER))
+    ap.add_argument('--only')
+    ap.add_argument('--part', type=part_arg)
     ap.add_argument('--repo')
     ap.add_argument('--baseline')
     ap.add_argument('--waivers')
@@ -449,37 +515,47 @@ def main():
     a = ap.parse_args()
     if (a.busy_from or a.busy_to) and not a.busy:
         ap.error('--busy-from and --busy-to need --busy')
-    steps = a.only.split(',')
+    steps = (a.only or ','.join(PARTS[a.part] if a.part else ORDER)).split(',')
     assert steps and set(steps) <= set(ORDER), 'steps are ' + ','.join(ORDER)
     steps = [s for s in ORDER if s in steps]
+    # R4-1: the part's own refusals, before any root and before any step.
+    if a.part and steps != PARTS[a.part]:
+        sys.exit('refused: --part %d/3 runs --only %s, not %s' % (a.part, ','.join(PARTS[a.part]), ','.join(steps)))
+    if a.part_of and not a.part:
+        sys.exit('refused: --part-of without --part: the two-part form ended with tool round 4: use --part N/3')
+    if a.part == 1 and a.part_of:
+        sys.exit('refused: part 1/3 names no earlier part, so it takes no --part-of')
+    if a.part in (2, 3) and not a.part_of:
+        sys.exit('refused: part %d/3 needs --part-of naming the root of part %d/3' % (a.part, a.part - 1))
     os.umask(0o077)
     import gc_summary
     started, wall = time.monotonic(), time.time()
     given, commit, tree = resolve(a.target, a.repo)
-    role = role_of(steps, a.part_of)
+    role = role_of(steps, a.part)
     try:  # Before any run time is spent: the summary would refuse the same files at the end.
-        if role in ('A', 'B') and not a.baseline:
-            raise ValueError('part %s of a run of record needs --baseline' % role)
+        if a.part and not a.baseline:
+            raise ValueError('%s of a run of record needs --baseline' % role.replace('/', ' of '))
         if a.baseline:
             gc_summary.baseline_tests(a.baseline, gc_summary.NEEDS.get(role, ()), commit)
-            if a.waivers:
-                gc_summary.waiver_rows(a.waivers)
+        if a.waivers:  # R4-2 (F-1007): with or without a baseline, a regular file of the waivers' shape.
+            gc_summary.waiver_rows(a.waivers)
     except (OSError, ValueError) as e:
         sys.exit('refused: the baseline %s or its waivers %s: %s' % (a.baseline, a.waivers, e))
     part = None
-    if a.part_of:  # Ruling 6: before the root and before any step.
+    if a.part_of:  # R4-1: before the root and before any step.
         try:
-            part = part_of(a.part_of, commit, tool_hashes(HERE), steps, a.baseline, a.waivers)
-        except (OSError, ValueError, KeyError, IndexError, AttributeError) as e:
+            part = part_of(a.part_of, a.part, commit, tool_hashes(HERE), a.baseline, a.waivers)
+        except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError) as e:
             sys.exit('refused: --part-of %s: %s' % (a.part_of, e))
     R = Path(subprocess.run(['/usr/bin/mktemp', '-d', '/private/tmp/larsal-gc-%s-XXXX' % commit[:7]], env=L.SMALL_ENV, capture_output=True, check=True).stdout.decode().strip())
-    os.chmod(R, 0o700)
     # Ruling (2), F-854: from here every way out writes run.json and the summary and ends FAIL (or NEEDS_REVIEW), never 0 or 4.
-    GIT_ENV['xcrun_db'] = L.set_tripwire(R)
     run = Run(a, R, commit)
-    row = dict(commit=commit, tree=tree, given=str(given), steps=steps, role=role, argv=sys.argv, baseline=a.baseline, waivers=a.waivers, baseline_sha256=file_sha(a.baseline), waivers_sha256=file_sha(a.waivers), started=wall, part_of=part, xcrun_tripwire=GIT_ENV['xcrun_db'])
+    row = dict(commit=commit, tree=tree, given=str(given), steps=steps, role=role, argv=sys.argv, baseline=a.baseline, waivers=a.waivers, started=wall, part_of=part)
     crash = None
-    try:
+    try:  # R4-2 (F-1007): the files are hashed inside, so a baseline gone since the check ends as a crash with its text, not as an exception past the root.
+        os.chmod(R, 0o700)
+        GIT_ENV['xcrun_db'] = row['xcrun_tripwire'] = L.set_tripwire(R)
+        row.update(baseline_sha256=file_sha(a.baseline), waivers_sha256=file_sha(a.waivers))
         steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree)
     except Exception:
         crash = traceback.format_exc(limit=6)
@@ -493,7 +569,7 @@ def save_row(R, row):
 
 
 def finish(R, run, row, role, crash):
-    """The way out of every run that made a root. The mark goes last, after the summary: its words only for a run that was not stopped and, for part A, reads PASS."""
+    """The way out of every run that made a root. The mark goes last, after the summary: its words only for a run that was not stopped and, for parts 1 and 2 of the three-part form, reads PASS (R4-1)."""
     import gc_summary
     end = row.setdefault('end', {})
     if crash:
@@ -505,8 +581,9 @@ def finish(R, run, row, role, crash):
         s = gc_summary.write(R)
     except Exception:
         end['summary_crash'] = traceback.format_exc(limit=6)
+    end['developer_tools_after'] = L.developer_tools()  # R4-10 (F-1015): after the summary; the summary written below prints a change as information.
     try:
-        run.release(bool(s) and s['overall'] == 'PASS' if role == 'A' else bool(s) or not crash)
+        run.release(bool(s) and s['overall'] == 'PASS' if role in ('part 1/3', 'part 2/3') else bool(s) or not crash)
     except Exception:
         end['mark_crash'] = traceback.format_exc(limit=6)
     try:
@@ -543,6 +620,7 @@ def steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree):
     ctx = dict(R=R, tool=R / 'tool', T=L.user_temp(), hold=run.hold)
     row['T'] = ctx['T']
     L.say('root', R, 'commit', commit, 'steps', ','.join(steps))
+    row['developer_tools_before'] = L.developer_tools()  # R4-10 (F-1015): information only.
     # 1. Source.
     source_row = dict(step='source', reasons=[])
     route_red, diag_before = [], None
@@ -572,6 +650,7 @@ def steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree):
     for s in steps:
         why = safety or L.stopping()
         result = dict(step=s, reasons=[], safety=None)
+        mark_read = None
         if why:
             result['reasons'].append('not run: ' + str(why))
         else:
@@ -579,6 +658,7 @@ def steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree):
             try:
                 run.hold()
                 run.acquire()  # Ruling (9): after the hold wait, before the first heavy command; kept to the end.
+                mark_read = run.mark_read()  # R4-5 (F-1010): the step's own read of the mark, judged after the run.
                 L.check_sealed()
                 os.umask(0o022 if s == 'native' else 0o077)
                 result = runners[s](ctx)
@@ -603,6 +683,8 @@ def steps_and_end(a, R, run, row, steps, started, wall, given, commit, tree):
             os.umask(0o077)
         if isinstance(result.get('safety'), (list, tuple)):  # F-854: a safety reason is one line of text, whatever a step hands back.
             result['safety'] = '; '.join(str(x) for x in result['safety'])
+        if mark_read is not None:
+            result['busy_mark_read'] = mark_read
         L.save(R / 'results' / (s + '.json'), result)
         safety = safety or result.get('safety')
         L.say(s, 'done,', len(result['reasons']), 'reasons', result.get('step_seconds'))

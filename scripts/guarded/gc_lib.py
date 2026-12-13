@@ -79,7 +79,7 @@ def extend_deadline(seconds):
 
 # ---- Files. Every read of a path a lane could write goes through here: no link is followed and no FIFO can block past the alarm.
 class Custody(Exception):
-    """A sealed file changed, or the commit under test tried something the export refuses. A safety reason: the steps left do not start."""
+    """A sealed file changed, the commit under test tried something the export refuses, or a native attempt's clean-up after an early end raised (R4-3). A safety reason: the steps left do not start."""
 
 
 def _open_regular(p):
@@ -340,24 +340,40 @@ def row_clean(row):
 SENTINELS = ['Library/Preferences/com.apple.dt.Xcode.plist', 'Library/Preferences/com.apple.dt.xcodebuild.plist', 'Library/Developer/Xcode/DerivedData', 'Library/Developer/Xcode/UserData', 'Library/Caches/org.swift.swiftpm', 'Library/org.swift.swiftpm', '.cargo/config.toml', '.swiftpm']
 
 
+HASH_MAX = 4194304  # R4-7: a sentinel file larger than 4 MiB is not hashed; its size and mtime are still compared.
+
+
 def sentinels(owner=None):
-    """Ruling (16): each path's errno when absent, else mode, inode, links, uid, gid, mtime and ctime, and a file's size. Read by lstat only."""
+    """Ruling (16): each path's errno when absent, else by lstat its mode, inode, links, uid, gid, mtime and ctime, and a file's size. R4-7 (F-1012) adds what a write with its times put back still changes:
+    a regular file's SHA-256, opened without following a link (above 4 MiB 'over 4 MiB, not hashed'); a folder's count of names and the SHA-256 of its sorted names, one level, never the names themselves;
+    a link's text. A path that cannot be read records why, so a change in that reads as a change too."""
     out = {}
     for p in SENTINELS:
+        q = (owner or OWNER) + '/' + p
         try:
-            s = os.lstat((owner or OWNER) + '/' + p)
+            s = os.lstat(q)
         except OSError as e:
             out[p] = e.errno
             continue
-        out[p] = dict(mode=s.st_mode, inode=s.st_ino, nlink=s.st_nlink, uid=s.st_uid, gid=s.st_gid, mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns)
-        if not stat.S_ISDIR(s.st_mode):
-            out[p]['size'] = s.st_size
+        out[p] = row = dict(mode=s.st_mode, inode=s.st_ino, nlink=s.st_nlink, uid=s.st_uid, gid=s.st_gid, mtime_ns=s.st_mtime_ns, ctime_ns=s.st_ctime_ns)
+        try:
+            if stat.S_ISDIR(s.st_mode):
+                names = sorted(os.listdir(os.fsencode(q)))
+                row.update(names=len(names), names_sha256=hashlib.sha256(b'\0'.join(names)).hexdigest())
+                continue
+            row['size'] = s.st_size
+            if stat.S_ISLNK(s.st_mode):
+                row['link'] = os.readlink(q)
+            elif stat.S_ISREG(s.st_mode):
+                row['sha256'] = sha(q) if s.st_size <= HASH_MAX else 'over 4 MiB, not hashed'
+        except OSError as e:
+            row['unread'] = 'cannot be read: errno %d' % e.errno
     return out
 
 
 def sentinel_changes(before, after):
-    """The one compare of every caller (ruling 16): (changed, ctime_only). A change of anything but ctime, appearing or vanishing included, is changed and stops the run.
-    A change of ctime alone is listed as {path, before, after}: an attribute, flag or ACL write, or a rewrite of the same mode or owner (a common file-integrity checker's read-only mask without hashes)."""
+    """The one compare of every caller (ruling 16): (changed, ctime_only). A change of anything but ctime, appearing or vanishing included, is changed and stops the run: content, names, link text, mode, owner, size, mtime, inode or links.
+    A change of ctime alone is listed as {path, before, after}: only a write that left nothing lasting (R4-7, README limit 17): an extended attribute, an ACL or a flag; a mode changed and changed back; a name made and removed."""
     changed, ctime = [], []
     for p in sorted(set(before) | set(after)):
         x, y = before.get(p), after.get(p)
@@ -368,6 +384,36 @@ def sentinel_changes(before, after):
         else:
             changed.append(p)
     return changed, ctime
+
+
+DEVTOOLS = None  # R4-10: the owner's DeveloperTools cache is read from getconf; a control alone sets a stand-in folder here.
+
+
+def developer_tools():
+    """R4-10 (F-1015): inode, size and mtime of each file under (getconf DARWIN_USER_CACHE_DIR)/com.apple.DeveloperTools, by lstat, at most 500 files (more: the count only). Information, never a gate; never raises."""
+    try:
+        top = DEVTOOLS or os.path.join(subprocess.run(['/usr/bin/getconf', 'DARWIN_USER_CACHE_DIR'], env=SMALL_ENV, capture_output=True, check=True).stdout.decode().strip(), 'com.apple.DeveloperTools')
+        files = {}
+        for d, _, fs in os.walk(top):
+            for f in fs:
+                p = os.path.join(d, f)
+                try:
+                    s = os.lstat(p)
+                    files[os.path.relpath(p, top)] = [s.st_ino, s.st_size, s.st_mtime_ns]
+                except OSError as e:
+                    files[os.path.relpath(p, top)] = e.errno
+        return dict(path=top, count=len(files), files=files if len(files) <= 500 else None)
+    except (OSError, subprocess.SubprocessError) as e:
+        return dict(unread=repr(e))
+
+
+def developer_tools_changes(before, after):
+    """The names whose inode, size or mtime changed, appeared or went; past 500 files, the count."""
+    if not isinstance(before, dict) or not isinstance(after, dict) or 'unread' in before or 'unread' in after:
+        return ['not read: %s' % ((before or {}).get('unread') or (after or {}).get('unread') or 'no record')] if before != after else []
+    if before.get('files') is None or after.get('files') is None:
+        return [] if before.get('count') == after.get('count') else ['%s files, then %s' % (before.get('count'), after.get('count'))]
+    return sorted(k for k in set(before['files']) | set(after['files']) if before['files'].get(k) != after['files'].get(k))
 
 
 LIB = ctypes.CDLL('/usr/lib/libproc.dylib')
