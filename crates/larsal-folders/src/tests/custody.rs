@@ -1597,7 +1597,7 @@ fn fil06_t07_c1r9_07_r9b_a_stop_before_done_puts_the_duplicate_back() {
 }
 
 /// X, another writer's version, with its plaintext. Its digest begins ff, so it lies above a
-/// new version's random digest all but about one time in 512.
+/// new version's random digest all but at most one time in 256.
 fn x_above() -> (Vec<u8>, Vec<u8>) {
     for seed in 0u8..=255 {
         for len in 1..=2048usize {
@@ -1632,11 +1632,13 @@ fn journal_asks(setup: impl Fn(&Fx), call: impl Fn(&Fx) -> Result<(), Error>) ->
 }
 
 /// FIL-06.10, FIL-06.7 (C1R10-02; S4, round 11): a Keep Both whose stop at its Done record
-/// is cut by a crash right after the seal (k = 0): an update over another writer's X above
-/// the new version (P8), with the swap call and without it (P10), and an admit of a version
-/// below the user's (P8). The resume moves nothing the record does not prove: the new
-/// version stays at the name and the other version at its conflict name (the Keep Both
-/// state, both read), the record stays Aborted, and the unlock says Uncertain.
+/// is cut by a crash right after the seal (k = 0): an update over another writer's X, above
+/// the new version all but at most one time in 256 (P8), with the swap call and without it
+/// (P10), and an admit of a version below the user's (P8). The resume moves nothing the
+/// record does not prove: the lower digest stays at the name (the new version, all but at
+/// most one update in 256 and one admit in 65,536) and the other version at its conflict
+/// name (the Keep Both state, both read), the record stays Aborted, and the unlock says
+/// Uncertain.
 #[test]
 fn fil06_t10_fil06_t07_c1r10_02_s4_a_keep_both_cut_after_its_seal_stays_kept_both() {
     let user = demo_bytes(5_000, 51);
@@ -1739,10 +1741,12 @@ fn fil06_t10_fil06_t07_c1r10_02_s4_a_keep_both_cut_after_its_seal_stays_kept_bot
             (below_plain.clone(), user.clone())
         };
         assert_eq!(names.len(), 2, "{case}: the name and one conflict name");
-        // Keep Both puts the lower digest at the name (FIL-06.10). The new version is sealed
-        // with a fresh content key, so its digest is random: X lies above it all but about
-        // one time in 512, and the user's version lies above `below` (it begins 0000) all
-        // but about one time in 131,072. So the order comes from the two stored digests.
+        // Keep Both puts the lower digest at the name (FIL-06.10). The store seals the
+        // update's new version, and in setup the user's version, with a fresh content key,
+        // so their digests are random, while X and `below` are the test's own ciphertexts,
+        // stored as they are: X (it begins ff) lies above the new version all but at most
+        // one time in 256, and the user's version lies above `below` (it begins 0000) all but
+        // at most one time in 65,536. So the order comes from the two stored digests.
         let digests: Vec<_> = names
             .iter()
             .map(|(n, _)| fx.digest(&fx.find(&root, n).node))
