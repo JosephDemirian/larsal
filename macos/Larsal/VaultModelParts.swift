@@ -46,3 +46,26 @@ extension VaultModel {
         if searchClearer.running { searchClearer.focus(false, self) }
     }
 }
+
+// MARK: APP-02.15 step 7 (F-122): editor edits ask before a manual lock or a quit
+
+extension VaultModel {
+    /// The editor is open with a change in its draft or an open copy that
+    /// another app changed (F-122).
+    var editorEdits: Bool {
+        guard let editor else { return false }
+        return !untouched(editor) || (try? session.changedAttachments(vault: vault.id).isEmpty) == false
+    }
+
+    /// APP-02.15 step 7 (F-122, LD-227 (2)): a manual lock or a quit with
+    /// `editorEdits` asks `MSG-LOCK-DISCARD-EDIT`; Discard drops them and
+    /// `then` goes on (`answerLeave(save: false)`), Cancel keeps the vault
+    /// unlocked. True when it asked. An automatic lock never asks
+    /// (APP-02.16).
+    func askLock(then: @escaping () -> Void) -> Bool {
+        guard editorEdits else { return false }
+        afterLeave = then
+        dialog = .lockDiscardEdit
+        return true
+    }
+}

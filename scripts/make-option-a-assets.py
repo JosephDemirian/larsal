@@ -66,6 +66,7 @@ pause pause-circle
 file-arrow-up file-image files lock users
 plugs-connected
 cloud-check cloud-slash sign-out
+folder folder-lock folder-plus file-arrow-down vault
 """.split()
 
 

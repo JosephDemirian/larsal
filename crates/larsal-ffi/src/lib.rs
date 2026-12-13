@@ -16,6 +16,7 @@ pub mod copies;
 pub mod edit;
 pub mod export;
 pub mod files;
+pub mod folders;
 pub mod generator;
 pub mod hwkey;
 pub mod icon_fetch;

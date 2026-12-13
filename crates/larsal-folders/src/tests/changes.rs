@@ -23,6 +23,14 @@ fn top_raw(fx: &Fx, name: &str) -> PathBuf {
     raw_path(fx, b"", name)
 }
 
+/// Every staging folder's tree, by path relative to the vault folder (U1's snapshot).
+fn staging_tree(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    raw_tree(path)
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(".larsal-staging-"))
+        .collect()
+}
+
 fn staging_dirs(path: &std::path::Path) -> Vec<PathBuf> {
     fs::read_dir(path)
         .unwrap()
@@ -320,15 +328,18 @@ fn fil06_t06_write_faults_keep_their_cause_and_the_old_version() {
             .iter()
             .any(|i| i.state == Some(OpState::Aborted) && i.new.is_some())
     );
-    // Published but not confirmed: never a success, and nothing is lost.
+    // Published but not Done: never a success, and nothing is lost. A failure there is a
+    // stop with its own cause (S3, round 11): sealed Aborted, then the swap back puts the
+    // old version back at its name.
     let base = fx.digest(&node);
     seam::fail_at("update.after_old_removed", Error::Io);
     let got = fx
         .vault
         .update_file(&node, &base, &mut &b"new"[..], 3, &mut |_, _| true);
     seam::clear();
-    assert_eq!(got.err(), Some(Error::Uncertain));
-    assert_eq!(fx.read(&node), b"new");
+    assert_eq!(got.err(), Some(Error::Io));
+    assert_eq!(fx.read(&node), b"old");
+    assert!(fx.no_staging_left());
     seam::fail_at("create.after_publish", Error::Io);
     let got = fx
         .vault
@@ -1351,7 +1362,8 @@ fn fil06_t12_the_outside_walk_sees_every_twin_and_skips_only_the_deleted_node() 
 /// finished at the next unlock as the live path finishes it: an item that arrived in the
 /// meantime keeps the folder, its node comes back, and the deletion is pending. With
 /// nothing arrived, the delete finishes. A node aside that holds another ID (FIL-06.8) goes
-/// back to its place, and nothing is removed.
+/// back to its place, and nothing is removed. A Pending or Aborted end is held with its
+/// staging folder, and the unlock says Uncertain (U1, round 12).
 #[test]
 fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
     let mut fx = fx("rmdir-resume");
@@ -1383,7 +1395,13 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
             .iter()
             .any(|i| { i.kind == Some(OpKind::Rmdir) && i.state == Some(OpState::Pending) })
     );
-    assert!(fx.no_staging_left());
+    let held = staging_dirs(&fx.path);
+    assert_eq!(
+        held.len(),
+        1,
+        "U1: the Pending record's staging folder stays"
+    );
+    assert!(fx.vault.records_stopped(), "U1: the unlock says Uncertain");
 
     let f = fx.vault.make_dir(&root, "f").unwrap();
     let f_id = id_of(&f);
@@ -1397,7 +1415,11 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
         !content_of(&fx, &f_id).exists(),
         "nothing arrived: the content goes"
     );
-    assert!(fx.no_staging_left());
+    assert_eq!(
+        staging_dirs(&fx.path),
+        held,
+        "f's staging folder goes; e's stays"
+    );
 
     // The node aside holds another folder's ID when the unlock comes: it goes back to its
     // place as it is, the record ends Aborted, and g's own content is not removed.
@@ -1407,15 +1429,10 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
     seam::crash_at("rmdir.after_aside");
     assert!(fx.vault.delete_dir(&g).is_err());
     seam::clear();
-    let staging = fs::read_dir(&fx.path)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".larsal-staging-")
-        })
+    // g's staging folder: the one that is not e's held one.
+    let staging = staging_dirs(&fx.path)
+        .into_iter()
+        .find(|p| !held.contains(p))
         .unwrap();
     fs::write(staging.join("node").join("dir.c9r"), &other).unwrap();
     fx.reopen();
@@ -1433,7 +1450,12 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
             .iter()
             .any(|i| { i.kind == Some(OpKind::Rmdir) && i.state == Some(OpState::Aborted) })
     );
-    assert!(fx.no_staging_left());
+    assert_eq!(
+        staging_dirs(&fx.path).len(),
+        2,
+        "U1: g's staging folder stays too"
+    );
+    assert!(fx.vault.records_stopped(), "U1: the unlock says Uncertain");
 }
 
 /// FIL-06.12, C1R2-F6: deleting an empty folder whose ID another live folder uses removes
@@ -1503,9 +1525,12 @@ fn has_new_dir(fx: &Fx) {
     assert_eq!(dir.kind, crate::Kind::Dir);
     assert!(fx.rows(&dir.node).is_empty());
 }
-fn long_at_new_name(fx: &Fx) {
+fn long_at_new_name_old_node_held(fx: &Fx) {
     assert_eq!(fx.read(&fx.find(&fx.root(), "moved.bin").node), b"long");
-    assert!(fx.vault.lookup(&fx.root(), &long_name()).unwrap().is_none());
+}
+fn long_at_old_name(fx: &Fx) {
+    assert_eq!(fx.read(&fx.find(&fx.root(), &long_name()).node), b"long");
+    assert!(fx.vault.lookup(&fx.root(), "moved.bin").unwrap().is_none());
 }
 fn top_gone(fx: &Fx) {
     assert!(fx.vault.lookup(&fx.root(), "top.txt").unwrap().is_none());
@@ -1713,18 +1738,23 @@ fn crash_cases() -> Vec<Case> {
             K::Mkdir,
         ),
         case("mkdir.after_link", do_mkdir, has_new_dir, S::Done, K::Mkdir),
+        // V1 (round 13): a one-file move to a plain name had made nothing at its target
+        // here, so the resume moves nothing (no late start): Aborted, the file at its name.
         case(
             "rename.after_partial",
             do_rename,
-            long_at_new_name,
-            S::Done,
+            long_at_old_name,
+            S::Aborted,
             K::Rename,
         ),
+        // W1b (round 14): the three-step move cut after its object moved leaves its old
+        // shortened node holding only its name.c9s, which no unique byte proves: the record
+        // is held (Pending), the node stays, the file reads at its new name.
         case(
             "rename.after_switch",
             do_rename,
-            long_at_new_name,
-            S::Done,
+            long_at_new_name_old_node_held,
+            S::Pending,
             K::Rename,
         ),
         case(
@@ -1780,14 +1810,38 @@ fn crash_then_unlock(case: &Case, plant: impl FnOnce(&Fx)) -> Fx {
 }
 
 /// FIL-06.7, FIL-04-T10: at every step of every change, a crash then an unlock finds a
-/// whole folder, in the state the step says, with a finished record for it, no staging
-/// left, and the versions the record names durable here. A second unlock changes nothing.
+/// whole folder, in the state the step says, with a finished record for it, and the
+/// versions the record names durable here. A second unlock changes nothing. U1 (round 12):
+/// no byte in staging is rewritten, a Done record leaves nothing new there, and a staging
+/// folder stays exactly when the unlock says Uncertain.
 #[test]
 fn fil06_t07_a_crash_at_every_step_recovers_whole() {
     for case in crash_cases() {
-        let mut fx = crash_then_unlock(&case, |_| {});
+        let before = std::cell::RefCell::new(None);
+        let mut fx = crash_then_unlock(&case, |fx| {
+            *before.borrow_mut() = Some(staging_tree(&fx.path));
+        });
+        let before = before.into_inner().unwrap();
         (case.expect)(&fx);
-        assert!(fx.no_staging_left(), "{}: staging left", case.point);
+        let now = staging_tree(&fx.path);
+        for (path, sha) in &now {
+            if let Some(was) = before.get(path) {
+                assert_eq!(sha, was, "{}: {path} rewritten in staging", case.point);
+            }
+        }
+        if case.state == OpState::Done {
+            assert!(
+                now.keys().all(|k| before.contains_key(k)),
+                "{}: a Done record left something new in staging",
+                case.point
+            );
+        }
+        assert_eq!(
+            !now.is_empty(),
+            fx.vault.records_stopped(),
+            "{}: staging left exactly when the unlock says Uncertain",
+            case.point
+        );
         let items = fx.vault.recovery_items().unwrap();
         // The crashed record: the one in the state the step says, of the step's own kind.
         let item = items
@@ -1832,8 +1886,8 @@ fn fil06_t07_a_crash_at_every_step_recovers_whole() {
 }
 
 /// FIL-06.7: after a crash, a replacement at any name the record knows, or an unknown file
-/// in its staging, is another writer's. It is not deleted or overwritten: it stays, or it
-/// is kept by the rule, byte for byte.
+/// in its staging, is another writer's. It is not deleted or overwritten: it stays where
+/// it is, byte for byte (U1, round 12: in staging too, and the unlock says Uncertain).
 #[test]
 fn fil06_t07_a_planted_replacement_is_never_removed() {
     let at = |point: &str| {
@@ -1872,13 +1926,21 @@ fn fil06_t07_a_planted_replacement_is_never_removed() {
             holders.push(row.name.unwrap().expose().to_owned());
         }
     }
-    assert_eq!(
-        holders.len(),
-        1,
-        "its bytes are still there, by the rule: {holders:?}"
+    assert!(
+        holders.is_empty(),
+        "U1 (round 12): never published or kept in the folder: {holders:?}"
     );
+    let staging = staging_dirs(&fx2.path)
+        .pop()
+        .expect("U1: its staging folder stays");
+    assert_eq!(
+        fs::read(staging.join("new")).unwrap(),
+        foreign,
+        "U1: it stays at staging/new, byte for byte"
+    );
+    assert!(fx2.vault.records_stopped(), "U1: the unlock says Uncertain");
 
-    // The aside node after a delete: not the version kept. It goes back.
+    // The aside node after a delete: not the version kept. It stays in staging (U1).
     let foreign = seal_plain(&ENC, b"foreign version");
     let raw = foreign.clone();
     let fx3 = crash_then_unlock(&at("delete.after_aside"), move |fx| {
@@ -1886,7 +1948,19 @@ fn fil06_t07_a_planted_replacement_is_never_removed() {
         fs::remove_file(staging.join("node")).unwrap();
         fs::write(staging.join("node"), &raw).unwrap();
     });
-    assert_eq!(fs::read(top_raw(&fx3, "top.txt")).unwrap(), foreign);
+    assert!(
+        !top_raw(&fx3, "top.txt").exists(),
+        "U1: nothing moved to the name"
+    );
+    let staging = staging_dirs(&fx3.path)
+        .pop()
+        .expect("U1: its staging folder stays");
+    assert_eq!(
+        fs::read(staging.join("node")).unwrap(),
+        foreign,
+        "U1: it stays at staging/node, byte for byte"
+    );
+    assert!(fx3.vault.records_stopped(), "U1: the unlock says Uncertain");
     let item = fx3
         .vault
         .recovery_items()
@@ -1981,6 +2055,8 @@ fn fil06_t07_failure_cleanup_is_bound_to_what_was_made() {
         &mut |_, _| false,
     );
     assert_eq!(got.err(), Some(Error::Cancelled));
+    // Answered first; the copies go when the caller tidies (F-436).
+    fx_c.vault.tidy().unwrap();
     assert_eq!(raw_tree(&fx_c.path), before);
     assert!(
         record_dirs(&fx_c).is_empty(),
@@ -2420,4 +2496,722 @@ fn fil06_t14_a_store_not_private_stops_and_foreign_things_stay() {
     let link = fx.top.join("link-stores");
     symlink(&fx.stores_path, &link).unwrap();
     assert_eq!(crate::Stores::open(&link).err(), Some(Error::Input));
+}
+
+/// The raw tree with no staging folder in it: what an operation leaves once it is done.
+fn tree_without_staging(path: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    raw_tree(path)
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with(".larsal-staging-"))
+        .collect()
+}
+
+/// FIL-06.7, FIL-06.8, F-432: a move reads what it moved. C1's plant: p/a is empty and
+/// p/b/c holds f.txt; during the move turn a's node goes and b's node takes a's name. A
+/// move of the old a into c would take b below itself, and the whole subtree would leave
+/// the tree; the move reads the node where it landed, finds b's ID, puts it back, and says
+/// the item changed. Both ways a move goes: one rename, and the three steps of a long name.
+#[test]
+fn fil06_t07_a_move_puts_back_a_node_swapped_in_during_its_turn() {
+    let long = format!("{}-moved", "m".repeat(200));
+    for (tag, name) in [("move-swap", "moved"), ("move-swap-long", long.as_str())] {
+        let fx = fx(tag);
+        let root = fx.root();
+        let p = fx.vault.make_dir(&root, "p").unwrap();
+        let a = fx.vault.make_dir(&p, "a").unwrap();
+        let b = fx.vault.make_dir(&p, "b").unwrap();
+        let c = fx.vault.make_dir(&b, "c").unwrap();
+        fx.write(&c, "f.txt", b"below b");
+        let (p_id, b_id) = (id_of(&p), id_of(&b));
+        let a_node = raw_path(&fx, &p_id, "a");
+        let b_node = raw_path(&fx, &p_id, "b");
+        let planted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = planted.clone();
+        let path = fx.path.clone();
+        seam::at_every_point(move |point| {
+            if point != "rename.before_switch" || seen.borrow().is_some() {
+                return;
+            }
+            fs::remove_file(a_node.join(crate::names::DIR_FILE)).unwrap();
+            fs::remove_dir(&a_node).unwrap();
+            fs::rename(&b_node, &a_node).unwrap();
+            *seen.borrow_mut() = Some(tree_without_staging(&path));
+        });
+        let got = fx.vault.rename(&a, &c, name);
+        seam::clear();
+        assert_eq!(got.err(), Some(Error::Changed), "{tag}");
+        let planted = planted.borrow_mut().take().expect("the plant ran");
+        assert_eq!(
+            tree_without_staging(&fx.path),
+            planted,
+            "{tag}: as the plant left it"
+        );
+        let at_a = fx.find(&p, "a").node;
+        assert_eq!(at_a.dir_id.as_deref(), Some(&b_id[..]), "{tag}: b is back");
+        let c_again = fx.find(&at_a, "c").node;
+        assert_eq!(fx.read(&fx.find(&c_again, "f.txt").node), b"below b");
+        assert_eq!(fx.names(&c_again).len(), 1, "{tag}: nothing went into c");
+        assert!(fx.no_staging_left(), "{tag}");
+    }
+}
+
+/// FIL-06.12, F-433: a resumed folder delete reads the node it set aside before it removes
+/// it. C1's plant: a crash after z's node went aside, then a file arrives in z and another
+/// folder's node takes z's name. The resume finds z's own ID aside, cannot put it back, and
+/// keeps it, the item that arrived and z's content for review: pending, nothing removed.
+#[test]
+fn fil06_t12_a_resumed_delete_reads_the_node_it_set_aside() {
+    let mut fx = fx("rmdir-resume-read");
+    let root = fx.root();
+    let z = fx.vault.make_dir(&root, "z").unwrap();
+    let w = fx.vault.make_dir(&root, "w").unwrap();
+    let (z_id, w_id) = (id_of(&z), id_of(&w));
+    seam::crash_at("rmdir.after_aside");
+    assert!(fx.vault.delete_dir(&z).is_err());
+    seam::clear();
+    fs::write(
+        raw_path(&fx, &z_id, "late.txt"),
+        seal_plain(&ENC, b"arrived late"),
+    )
+    .unwrap();
+    plant_node(&fx, b"", "z", &w_id);
+    let content = content_of(&fx, &z_id);
+    let content_before = raw_tree(&content);
+    assert_eq!(
+        content_before.len(),
+        2,
+        "the backup and the item that arrived"
+    );
+    fx.reopen();
+    assert_eq!(
+        raw_tree(&content),
+        content_before,
+        "z's content stays whole"
+    );
+    let staging = staging_dirs(&fx.path);
+    assert_eq!(staging.len(), 1, "what was set aside stays for review");
+    let aside = staging[0].join("node").join(crate::names::DIR_FILE);
+    assert_eq!(fs::read(aside).unwrap(), z_id, "z's own node, kept");
+    assert!(
+        fx.vault
+            .recovery_items()
+            .unwrap()
+            .iter()
+            .any(|i| i.kind == Some(OpKind::Rmdir) && i.state == Some(OpState::Pending)),
+        "pending, not aborted"
+    );
+    let at_z = fx.find(&fx.root(), "z").node;
+    assert_eq!(
+        at_z.dir_id.as_deref(),
+        Some(&w_id[..]),
+        "the planted node is untouched"
+    );
+}
+
+/// FIL-06.12, C1R3-F3 (Z13): a folder delete of a node whose ID another live folder uses,
+/// and whose content holds an item, is refused before the walk: nothing changes.
+#[test]
+fn fil06_t12_delete_dir_of_a_shared_folder_that_holds_items_is_refused() {
+    let fx = fx("shared-full");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let q = fx.vault.make_dir(&root, "q").unwrap();
+    let x = fx.vault.make_dir(&q, "x").unwrap();
+    fx.write(&x, "kept.txt", b"kept");
+    plant_node(&fx, &id_of(&p), "y", &id_of(&x));
+    let y = fx.find(&p, "y").node;
+    let before = raw_tree(&fx.path);
+    assert_eq!(fx.vault.delete_dir(&y).err(), Some(Error::DeleteConflict));
+    assert_eq!(raw_tree(&fx.path), before);
+    assert_eq!(fx.read(&fx.find(&y, "kept.txt").node), b"kept");
+}
+
+/// FIL-06.8, F-436: a cancelled write is answered first. Its incomplete copies, the staged
+/// one in its own folder and the one in its record, are still there when the cancel comes
+/// back, and nothing in the folder changed; they go when the caller tidies, before the next
+/// change, and at lock.
+#[test]
+fn fil06_t08_a_cancelled_write_is_answered_before_its_copies_go() {
+    let fx = fx("cancel-first");
+    let root = fx.root();
+    let before = raw_tree(&fx.path);
+    let plain = demo_bytes(CHUNK * 5, 2);
+    let cancel = |fx: &Fx, root: &Node, name: &str| {
+        fx.vault.create_file(
+            root,
+            name,
+            &mut &plain[..],
+            plain.len() as u64,
+            &mut |_, done| done < (CHUNK * 2) as u64,
+        )
+    };
+    assert_eq!(cancel(&fx, &root, "a.bin").err(), Some(Error::Cancelled));
+    assert_eq!(
+        staging_dirs(&fx.path).len(),
+        1,
+        "answered before the copies go"
+    );
+    assert_eq!(record_dirs(&fx).len(), 1);
+    assert!(fx.rows(&root).is_empty(), "nothing in the folder changed");
+    fx.vault.tidy().unwrap();
+    assert_eq!(raw_tree(&fx.path), before);
+    assert!(record_dirs(&fx).is_empty());
+
+    // The next change tidies first.
+    assert_eq!(cancel(&fx, &root, "b.bin").err(), Some(Error::Cancelled));
+    let left = record_dirs(&fx);
+    assert_eq!(left.len(), 1);
+    fx.vault.make_dir(&root, "d").unwrap();
+    assert!(!left[0].exists(), "the cancelled record went first");
+    assert!(fx.no_staging_left());
+
+    // A lock tidies too.
+    assert_eq!(cancel(&fx, &root, "c.bin").err(), Some(Error::Cancelled));
+    assert!(!fx.no_staging_left());
+    fx.vault.lock();
+    assert!(fx.no_staging_left());
+}
+
+/// Every content folder on disk, as `d/XX/YYYY` (C1's plant helpers, F-432).
+fn content_dirs(fx: &Fx) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for a in fs::read_dir(fx.path.join("d")).unwrap() {
+        let a = a.unwrap();
+        if !a.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for b in fs::read_dir(a.path()).unwrap() {
+            let b = b.unwrap();
+            out.insert(format!(
+                "d/{}/{}",
+                a.file_name().to_string_lossy(),
+                b.file_name().to_string_lossy()
+            ));
+        }
+    }
+    out
+}
+
+/// The content folders the tree reaches from the top.
+fn reached(fx: &Fx) -> std::collections::BTreeSet<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![fx.root()];
+    seen.insert(dir_path(&ENC, &MAC, b""));
+    while let Some(dir) = todo.pop() {
+        for row in fx.rows(&dir) {
+            if row.kind == crate::Kind::Dir
+                && let Some(id) = row.node.dir_id.clone()
+                && seen.insert(dir_path(&ENC, &MAC, &id))
+            {
+                todo.push(row.node.clone());
+            }
+        }
+    }
+    seen
+}
+
+/// Content folders on disk no listed folder reaches, but `gone`'s: data out of the tree.
+fn orphans_but(fx: &Fx, gone: &[u8]) -> Vec<String> {
+    let seen = reached(fx);
+    let gone = dir_path(&ENC, &MAC, gone);
+    content_dirs(fx)
+        .into_iter()
+        .filter(|d| !seen.contains(d) && *d != gone)
+        .collect()
+}
+
+/// The states of the move records.
+fn rename_states(fx: &Fx) -> Vec<Option<OpState>> {
+    fx.vault
+        .recovery_items()
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == Some(OpKind::Rename))
+        .map(|i| i.state)
+        .collect()
+}
+
+/// b's node takes a's name; a's node goes (C1's swap).
+fn swap_b_into_a(a_node: &std::path::Path, b_node: &std::path::Path) {
+    fs::remove_file(a_node.join(crate::names::DIR_FILE)).unwrap();
+    fs::remove_dir(a_node).unwrap();
+    fs::rename(b_node, a_node).unwrap();
+}
+
+/// FIL-06.7, F-432 (C1-02): a three-step move stopped by a crash after its first step;
+/// before the restart b's node takes a's name. V1 (round 13): the resume proves the node at
+/// the source by the record's ID before it moves it, finds b's, and moves nothing: b never
+/// goes below itself, the tree stays as the crash left it (the home the first step made
+/// with it, U1), the record waits for review (Pending) and is held with its staging folder,
+/// and the unlock says Uncertain. Red when the resume moves a node it has not proven.
+#[test]
+fn fil06_t07_a_resumed_move_leaves_a_folder_swapped_in_before_restart() {
+    let long = format!("{}-moved", "m".repeat(200));
+    let mut fx = fx("resume-move-swap");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let a = fx.vault.make_dir(&p, "a").unwrap();
+    let b = fx.vault.make_dir(&p, "b").unwrap();
+    let c = fx.vault.make_dir(&b, "c").unwrap();
+    fx.write(&c, "f.txt", b"below b");
+    let (p_id, a_id, b_id) = (id_of(&p), id_of(&a), id_of(&b));
+    let (a_node, b_node) = (raw_path(&fx, &p_id, "a"), raw_path(&fx, &p_id, "b"));
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&a, &c, &long).is_err());
+    seam::clear();
+    swap_b_into_a(&a_node, &b_node);
+    let before = tree_without_staging(&fx.path);
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert_eq!(
+        tree_without_staging(&fx.path),
+        before,
+        "V1: nothing moved, nothing went"
+    );
+    assert!(
+        orphans_but(&fx, &a_id).is_empty(),
+        "every content folder in the tree"
+    );
+    let p = fx.find(&fx.root(), "p").node;
+    let at_a = fx.find(&p, "a").node;
+    assert_eq!(
+        at_a.dir_id.as_deref(),
+        Some(&b_id[..]),
+        "b is back at a's name"
+    );
+    let c = fx.find(&at_a, "c").node;
+    assert_eq!(fx.read(&fx.find(&c, "f.txt").node), b"below b");
+    // U1 (round 12), V1 (round 13): the record is held as it is, its staging folder with
+    // it, and the unlock says Uncertain.
+    assert!(!fx.no_staging_left() && fx.vault.records_stopped());
+}
+
+/// FIL-06.7, F-432 (C1-02), the file arm: a file's three-step move (to a long name) stopped
+/// after its first step; before the restart a folder's node takes the file's name. V1, V2
+/// (round 13): the resume proves the node at the source by the digest the record holds of
+/// the file, finds a folder, and moves nothing: the tree stays as the crash left it, the
+/// record waits for review (Pending), and the unlock says Uncertain.
+#[test]
+fn fil06_t07_a_resumed_file_move_leaves_a_folder_swapped_in_before_restart() {
+    let long = format!("{}-moved.txt", "g".repeat(200));
+    let mut fx = fx("resume-file-swap");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let f = fx.write(&p, "f.txt", b"a file");
+    let b = fx.vault.make_dir(&p, "b").unwrap();
+    let c = fx.vault.make_dir(&b, "c").unwrap();
+    fx.write(&c, "deep.txt", b"below b");
+    let (p_id, b_id) = (id_of(&p), id_of(&b));
+    let (f_node, b_node) = (raw_path(&fx, &p_id, "f.txt"), raw_path(&fx, &p_id, "b"));
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&f, &c, &long).is_err());
+    seam::clear();
+    fs::remove_file(&f_node).unwrap();
+    fs::rename(&b_node, &f_node).unwrap();
+    let before = tree_without_staging(&fx.path);
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert_eq!(
+        tree_without_staging(&fx.path),
+        before,
+        "V1: nothing moved, nothing went"
+    );
+    assert!(
+        orphans_but(&fx, b"-").is_empty(),
+        "every content folder in the tree"
+    );
+    let p = fx.find(&fx.root(), "p").node;
+    let at_f = fx.find(&p, "f.txt").node;
+    assert_eq!(
+        at_f.dir_id.as_deref(),
+        Some(&b_id[..]),
+        "b is back at f's name"
+    );
+    let c = fx.find(&at_f, "c").node;
+    assert_eq!(fx.read(&fx.find(&c, "deep.txt").node), b"below b");
+    // U1 (round 12), V1 (round 13): the record is held as it is, its staging folder with
+    // it, and the unlock says Uncertain.
+    assert!(!fx.no_staging_left() && fx.vault.records_stopped());
+}
+
+/// FIL-06.7, F-432 (C1-02): a folder move whose one atomic step landed just before a crash,
+/// its record not yet done; before the restart another folder's node takes the moved node's
+/// new place. The resume finds no source left, reads what landed against the record's ID,
+/// finds another, and moves and removes nothing: it never calls that move done; the record
+/// waits for review (Pending, V1 round 13). Red when a resume with no source left skips the
+/// read-back.
+#[test]
+fn fil06_t07_a_resume_with_no_source_left_reads_what_landed() {
+    let mut fx = fx("resume-landed-swap");
+    let root = fx.root();
+    let a = fx.vault.make_dir(&root, "a").unwrap();
+    let t = fx.vault.make_dir(&root, "t").unwrap();
+    let x = fx.vault.make_dir(&root, "x").unwrap();
+    fx.write(&x, "f.txt", b"in x");
+    let (a_id, t_id, x_id) = (id_of(&a), id_of(&t), id_of(&x));
+    seam::crash_at("rename.before_switch");
+    assert!(fx.vault.rename(&a, &t, "moved").is_err());
+    seam::clear();
+    let landed = raw_path(&fx, &t_id, "moved");
+    fs::rename(top_raw(&fx, "a"), &landed).unwrap();
+    swap_b_into_a(&landed, &top_raw(&fx, "x"));
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert!(
+        orphans_but(&fx, &a_id).is_empty(),
+        "every other content folder in the tree"
+    );
+    let t = fx.find(&fx.root(), "t").node;
+    let at = fx.find(&t, "moved").node;
+    assert_eq!(
+        at.dir_id.as_deref(),
+        Some(&x_id[..]),
+        "x stays where it was put"
+    );
+    assert_eq!(fx.read(&fx.find(&at, "f.txt").node), b"in x");
+    // U1 (round 12), V1 (round 13): the record is held as it is, its staging folder with
+    // it, and the unlock says Uncertain.
+    assert!(!fx.no_staging_left() && fx.vault.records_stopped());
+}
+
+/// FIL-06.7, F-432 (C1-02): a three-step move stopped by a crash just after its switch, its
+/// record not yet done; before the restart another folder's node takes the new place. The
+/// resume finds the moved object gone from the old home, reads what landed against the
+/// record's ID, finds another, and moves nothing more; the record waits for review
+/// (Pending, V1 round 13). Red when a resume that finds the object gone takes whatever is
+/// at the new place.
+#[test]
+fn fil06_t07_a_resume_after_the_switch_reads_what_landed() {
+    let long = format!("{}-a", "a".repeat(200));
+    let mut fx = fx("resume-after-switch-swap");
+    let root = fx.root();
+    let a = fx.vault.make_dir(&root, &long).unwrap();
+    let t = fx.vault.make_dir(&root, "t").unwrap();
+    let x = fx.vault.make_dir(&root, "x").unwrap();
+    fx.write(&x, "f.txt", b"in x");
+    let (a_id, t_id, x_id) = (id_of(&a), id_of(&t), id_of(&x));
+    seam::crash_at("rename.after_switch");
+    assert!(fx.vault.rename(&a, &t, "moved").is_err());
+    seam::clear();
+    swap_b_into_a(&raw_path(&fx, &t_id, "moved"), &top_raw(&fx, "x"));
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert!(
+        orphans_but(&fx, &a_id).is_empty(),
+        "every other content folder in the tree"
+    );
+    let t = fx.find(&fx.root(), "t").node;
+    let at = fx.find(&t, "moved").node;
+    assert_eq!(
+        at.dir_id.as_deref(),
+        Some(&x_id[..]),
+        "x stays where it was put"
+    );
+    assert_eq!(fx.read(&fx.find(&at, "f.txt").node), b"in x");
+    // U1 (round 12), V1 (round 13): the record is held as it is, its staging folder with
+    // it, and the unlock says Uncertain.
+    assert!(!fx.no_staging_left() && fx.vault.records_stopped());
+}
+
+/// FIL-06.8, F-432 (C1-05, A1), the file arm live: in a file's move turn a folder's node
+/// takes the file's name. The move reads a folder where it moved a file, puts it back and
+/// says the item changed; the tree stays whole.
+#[test]
+fn fil06_t07_a_file_move_puts_back_a_folder_swapped_in_during_its_turn() {
+    let fx = fx("file-move-swap");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let f = fx.write(&p, "f.txt", b"a file");
+    let b = fx.vault.make_dir(&p, "b").unwrap();
+    let c = fx.vault.make_dir(&b, "c").unwrap();
+    fx.write(&c, "deep.txt", b"below b");
+    let p_id = id_of(&p);
+    let (f_node, b_node) = (raw_path(&fx, &p_id, "f.txt"), raw_path(&fx, &p_id, "b"));
+    let mut done = false;
+    seam::at_every_point(move |point| {
+        if point == "rename.before_switch" && !done {
+            done = true;
+            fs::remove_file(&f_node).unwrap();
+            fs::rename(&b_node, &f_node).unwrap();
+        }
+    });
+    let got = fx.vault.rename(&f, &c, "g.txt");
+    seam::clear();
+    assert_eq!(got.err(), Some(Error::Changed));
+    assert!(
+        orphans_but(&fx, b"-").is_empty(),
+        "every content folder in the tree"
+    );
+    let at_f = fx.find(&p, "f.txt").node;
+    assert_eq!(at_f.dir_id, b.dir_id, "b is back at f's name");
+}
+
+/// F-432 (C1-02): a folder move record with no ID, as moves wrote them before, never
+/// completes on resume: nothing moves and nothing goes, the record waits for review
+/// (Pending), and the tree stays as the crash left it, whole.
+#[test]
+fn fil06_t07_a_folder_move_record_without_an_id_moves_nothing_on_resume() {
+    let long = format!("{}-moved", "m".repeat(200));
+    let mut fx = fx("resume-no-id");
+    let root = fx.root();
+    let a = fx.vault.make_dir(&root, "a").unwrap();
+    let t = fx.vault.make_dir(&root, "t").unwrap();
+    fx.write(&a, "f.txt", b"in a");
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&a, &t, &long).is_err());
+    seam::clear();
+    let id = fx
+        .vault
+        .recovery_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == Some(OpKind::Rename))
+        .unwrap()
+        .id;
+    {
+        let turn = fx.vault.reading().unwrap();
+        let keys = turn.keys().unwrap();
+        let mut record = fx.vault.open_record(keys, &id).unwrap();
+        assert!(
+            record.journal.dir_id.is_some(),
+            "a move names its folder's ID now"
+        );
+        record.journal.dir_id = None;
+        record.save(keys, crate::store::Fwd::setup()).unwrap();
+    }
+    let before = tree_without_staging(&fx.path);
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert_eq!(
+        tree_without_staging(&fx.path),
+        before,
+        "nothing moved, nothing went"
+    );
+    let a = fx.find(&fx.root(), "a").node;
+    assert_eq!(fx.read(&fx.find(&a, "f.txt").node), b"in a");
+}
+
+/// F-436 (C1-05, A8, A9): a cancelled update and a cancelled admit answer first too: their
+/// copies wait for the next change, a lock or the caller's tidy. Red when either removes
+/// them before it answers.
+#[test]
+fn fil06_t08_a_cancelled_update_or_admit_is_answered_before_its_copies_go() {
+    let fx = fx("cancel-first-update");
+    let root = fx.root();
+    let plain = demo_bytes(CHUNK * 5, 2);
+    let stop = |_: crate::Phase, done: u64| done < (CHUNK * 2) as u64;
+    let node = fx.write(&root, "u.bin", b"version one");
+    let base = fx.digest(&node);
+    let got = fx
+        .vault
+        .update_file(&node, &base, &mut &plain[..], plain.len() as u64, &mut {
+            stop
+        });
+    assert_eq!(got.err(), Some(Error::Cancelled));
+    assert_eq!(staging_dirs(&fx.path).len(), 1, "update: answered first");
+    fx.vault.tidy().unwrap();
+    assert!(fx.no_staging_left());
+    let sealed = seal_plain(&ENC, &plain);
+    let got = fx.vault.admit_version(
+        &root,
+        "v.bin",
+        &mut &sealed[..],
+        sealed.len() as u64,
+        &mut { stop },
+    );
+    assert_eq!(got.err(), Some(Error::Cancelled));
+    assert_eq!(staging_dirs(&fx.path).len(), 1, "admit: answered first");
+    fx.vault.lock();
+    assert!(fx.no_staging_left());
+}
+
+/// F-436 (C1-05, A5): what a cancel left goes when the session ends, with no change and
+/// no lock after it.
+#[test]
+fn fil06_t08_a_cancel_left_alone_goes_when_the_session_ends() {
+    let fx = fx("cancel-drop");
+    let root = fx.root();
+    let plain = demo_bytes(CHUNK * 5, 2);
+    let got = fx.vault.create_file(
+        &root,
+        "a.bin",
+        &mut &plain[..],
+        plain.len() as u64,
+        &mut |_, done| done < (CHUNK * 2) as u64,
+    );
+    assert_eq!(got.err(), Some(Error::Cancelled));
+    assert_eq!(staging_dirs(&fx.path).len(), 1);
+    let left = record_dirs(&fx);
+    assert_eq!(left.len(), 1);
+    let Fx { vault, path, .. } = fx;
+    drop(vault);
+    assert!(
+        staging_dirs(&path).is_empty(),
+        "the session's end removed the copy"
+    );
+    assert!(!left[0].exists(), "and its record");
+}
+
+/// F-432, FIL-06.7 (C1R2-05, Checker 1 plant c2p_resumed_folder_move_with_a_file_swapped_
+/// into_its_name): a three-step folder move (a long target name) crashes after its new
+/// home was made; before the restart the folder goes and a file takes its name. The
+/// resume moves nothing, the record is not Done, and the file stays. U1 (round 12), V1
+/// (round 13): the resume never rolls back, so the home the move made stays as the crash
+/// left it, the record waits for review (Pending) and the unlock says Uncertain (round
+/// 12's drop_made_home, which emptied that home by a look, C1R12-02, is gone).
+#[test]
+fn fil06_t07_a_resumed_folder_move_with_a_file_in_its_place_keeps_its_made_home() {
+    let long = format!("{}-moved", "m".repeat(200));
+    let mut fx = fx("resume-file-in");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let a = fx.vault.make_dir(&p, "a").unwrap();
+    fx.write(&a, "in-a.txt", b"inside a");
+    let b = fx.vault.make_dir(&p, "b").unwrap();
+    let c = fx.vault.make_dir(&b, "c").unwrap();
+    fx.write(&p, "g.txt", b"a file g");
+    let (p_id, a_id) = (id_of(&p), id_of(&a));
+    let (a_node, g_node) = (raw_path(&fx, &p_id, "a"), raw_path(&fx, &p_id, "g.txt"));
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&a, &c, &long).is_err());
+    seam::clear();
+    assert!(
+        fx.names(&c).iter().any(|(n, _)| *n == long || n == "?"),
+        "the crash left the home it made"
+    );
+    fs::remove_file(a_node.join(crate::names::DIR_FILE)).unwrap();
+    fs::remove_dir(&a_node).unwrap();
+    fs::rename(&g_node, &a_node).unwrap();
+    let before = tree_without_staging(&fx.path);
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert!(fx.vault.records_stopped(), "Uncertain");
+    assert_eq!(
+        tree_without_staging(&fx.path),
+        before,
+        "V1: nothing moved, nothing went"
+    );
+    assert!(
+        orphans_but(&fx, &a_id).is_empty(),
+        "nothing out of the tree"
+    );
+    let p = fx.find(&fx.root(), "p").node;
+    let at_a = fx.find(&p, "a");
+    assert_eq!(at_a.kind, crate::Kind::File, "the file stays at a's name");
+    assert_eq!(fx.read(&at_a.node), b"a file g");
+    let b = fx.find(&p, "b").node;
+    let c = fx.find(&b, "c").node;
+    assert!(
+        fx.names(&c).iter().any(|(n, _)| *n == long || n == "?"),
+        "U1: the home the move made stays for review: {:?}",
+        fx.names(&c)
+    );
+}
+
+/// F-432, FIL-06.7 (C1R2-05, the other arm): a three-step folder move (a long target
+/// name) crashes after its new home was made; before the restart the folder's own object
+/// goes from its old home, which stays. The resume finds nothing to move and nothing of
+/// its own where the move would land: it moves nothing and the record is not Done. U1
+/// (round 12), V1 (round 13): the home the move made stays as the crash left it, the
+/// record waits for review (Pending) and the unlock says Uncertain.
+#[test]
+fn fil06_t07_a_resumed_folder_move_with_its_object_gone_keeps_its_made_home() {
+    let long = format!("{}-moved", "m".repeat(200));
+    let mut fx = fx("resume-object-gone");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let a = fx.vault.make_dir(&p, "a").unwrap();
+    let b = fx.vault.make_dir(&p, "b").unwrap();
+    let c = fx.vault.make_dir(&b, "c").unwrap();
+    let a_node = raw_path(&fx, &id_of(&p), "a");
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&a, &c, &long).is_err());
+    seam::clear();
+    assert!(
+        fx.names(&c).iter().any(|(n, _)| *n == long || n == "?"),
+        "the crash left the home it made"
+    );
+    fs::remove_file(a_node.join(crate::names::DIR_FILE)).unwrap();
+    assert!(a_node.is_dir(), "the old home stays");
+    let before = tree_without_staging(&fx.path);
+    fx.reopen();
+    assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)]);
+    assert!(fx.vault.records_stopped(), "Uncertain");
+    assert_eq!(
+        tree_without_staging(&fx.path),
+        before,
+        "V1: nothing moved, nothing went"
+    );
+    let p = fx.find(&fx.root(), "p").node;
+    let b = fx.find(&p, "b").node;
+    let c = fx.find(&b, "c").node;
+    assert!(
+        fx.names(&c).iter().any(|(n, _)| *n == long || n == "?"),
+        "U1: the home the move made stays for review: {:?}",
+        fx.names(&c)
+    );
+}
+
+/// FIL-06.7 (C1R2-08): a folder move record with no ID stops, and the folder says so at
+/// every unlock (the bridge answers MSG-FOLDER-UNCERTAIN), never silently Pending.
+#[test]
+fn fil06_t07_a_stopped_folder_move_record_is_said_at_every_unlock() {
+    let long = format!("{}-moved", "m".repeat(200));
+    let mut fx = fx("resume-no-id-said");
+    let root = fx.root();
+    let a = fx.vault.make_dir(&root, "a").unwrap();
+    let t = fx.vault.make_dir(&root, "t").unwrap();
+    assert!(!fx.vault.records_stopped(), "nothing stopped yet");
+    seam::crash_at("rename.after_partial");
+    assert!(fx.vault.rename(&a, &t, &long).is_err());
+    seam::clear();
+    let id = fx
+        .vault
+        .recovery_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == Some(OpKind::Rename))
+        .unwrap()
+        .id;
+    {
+        let turn = fx.vault.reading().unwrap();
+        let keys = turn.keys().unwrap();
+        let mut record = fx.vault.open_record(keys, &id).unwrap();
+        record.journal.dir_id = None;
+        record.save(keys, crate::store::Fwd::setup()).unwrap();
+    }
+    for unlock in ["first", "second"] {
+        fx.reopen();
+        assert_eq!(rename_states(&fx), vec![Some(OpState::Pending)], "{unlock}");
+        assert!(fx.vault.records_stopped(), "{unlock} unlock: said");
+    }
+}
+
+/// FIL-06.7, F-436, C1R2-03: a removal another caller ran (here the next change) that
+/// could not prove a cancelled copy ours is said by the next tidy, the one the window
+/// asks, and only once; what is not ours stays.
+#[test]
+fn fil06_t08_an_unproven_removal_by_another_caller_is_said_by_the_next_tidy() {
+    let fx = fx("unproven-other");
+    let root = fx.root();
+    let plain = demo_bytes(CHUNK * 5, 2);
+    let cancelled = fx.vault.create_file(
+        &root,
+        "a.bin",
+        &mut &plain[..],
+        plain.len() as u64,
+        &mut |_, done| done < (CHUNK * 2) as u64,
+    );
+    assert_eq!(cancelled.err(), Some(Error::Cancelled));
+    let staged = staging_dirs(&fx.path);
+    assert_eq!(staged.len(), 1);
+    fs::write(staged[0].join("planted"), b"not ours").unwrap();
+    fx.vault.make_dir(&root, "d").unwrap();
+    assert!(staged[0].join("planted").exists(), "what is not ours stays");
+    assert_eq!(
+        fx.vault.tidy().err(),
+        Some(Error::Uncertain),
+        "the next tidy says it"
+    );
+    assert_eq!(fx.vault.tidy(), Ok(()), "once");
 }

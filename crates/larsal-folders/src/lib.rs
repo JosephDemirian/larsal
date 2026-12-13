@@ -56,6 +56,7 @@
 
 mod budget;
 mod content;
+mod custody;
 mod error;
 mod format;
 #[cfg(feature = "fuzz-door")]
@@ -66,16 +67,21 @@ mod names;
 mod read;
 mod recovery;
 mod seam;
+mod store;
 mod stores;
+#[cfg(any(test, feature = "test-counts"))]
+pub mod test_counts;
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 mod tests;
+#[cfg(feature = "test-tidy-gate")]
+pub mod tidy_gate;
 mod vault;
 mod write;
 
 pub use budget::BudgetReport;
 pub use error::{Error, Refused};
-pub use read::{Snapshot, Validated};
+pub use read::{MAX_RANGE, Opened, Snapshot, Validated};
 pub use recovery::{Kept, OpKind, OpState, RecoveryItem};
 pub use stores::Stores;
 pub use vault::{Digest, Entry, Kind, Listing, Node, Vault};

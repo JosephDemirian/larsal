@@ -674,3 +674,65 @@ fn fil06_t03_root_swap_and_links_on_the_way_stop() {
     let got = crate::Vault::unlock(&via, &secret(PASSWORD), &stores, &mut |_, _| true);
     assert_eq!(got.err(), Some(Error::Input));
 }
+
+/// FIL-05.6, FIL-06.2 (C1R2-01, C1R2-04): the add's preflight reads the folder's names
+/// once, however many it checks, and a name is taken by an item there or by an earlier
+/// name of the same batch, as the disk may see it (case and normal form folded). A name
+/// that is not safe is said for that name alone.
+#[test]
+fn fil05_t06_the_preflight_reads_once_and_sees_a_name_twice_in_a_batch() {
+    let fx = fx("batch-names");
+    let root = fx.root();
+    fx.write(&root, "Notes.txt", b"there");
+    let before = crate::test_counts::name_reads();
+    let got = fx
+        .vault
+        .names_free(
+            &root,
+            &[
+                "notes.TXT",
+                "same.txt",
+                "Same.txt",
+                "e\u{301}.txt",
+                "\u{e9}.txt",
+                "a/b",
+                "new.txt",
+            ],
+        )
+        .unwrap();
+    assert_eq!(crate::test_counts::name_reads() - before, 1, "one read");
+    assert_eq!(
+        got,
+        vec![
+            Ok(false),
+            Ok(true),
+            Ok(false),
+            Ok(true),
+            Ok(false),
+            Err(Error::Name),
+            Ok(true)
+        ]
+    );
+    assert_eq!(fx.names(&root), vec![("Notes.txt".to_owned(), Kind::File)]);
+}
+
+/// FIL-05.6 (C1R2-09, C1R2-13): Keep Both numbers the stem, never a leading dot's name,
+/// and cuts the stem at a whole character so the name fits 255 bytes.
+#[test]
+fn fil05_t06_keep_both_names_fit_the_limit_and_keep_a_dot_name() {
+    let fx = fx("keep-both-names");
+    let root = fx.root();
+    let long = format!("{}.txt", "k".repeat(251));
+    let wide = format!("{}.txt", "\u{e9}".repeat(125));
+    for name in [".env", "notes.txt", long.as_str(), wide.as_str()] {
+        fx.write(&root, name, b"there");
+    }
+    let kept = |name: &str| fx.vault.kept_name(&root, name).unwrap().expose().to_owned();
+    assert_eq!(kept(".env"), ".env 2");
+    assert_eq!(kept("notes.txt"), "notes 2.txt");
+    assert_eq!(kept("free.txt"), "free.txt");
+    assert_eq!(kept(&long), format!("{} 2.txt", "k".repeat(249)));
+    assert_eq!(kept(&long).len(), 255);
+    assert_eq!(kept(&wide), format!("{} 2.txt", "\u{e9}".repeat(124)));
+    assert!(kept(&wide).len() <= 255);
+}

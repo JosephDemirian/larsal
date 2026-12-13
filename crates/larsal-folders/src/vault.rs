@@ -17,6 +17,7 @@ use crate::limits::{
 use crate::names::{
     self, BACKUP, CONTENTS, DIR_FILE, INFLATED, LINK_FILE, PLAIN_EXT, SHORT_EXT, Stored,
 };
+use crate::store::{Fwd, refused, setup};
 use crate::stores::{Stores, private_child};
 use larsal_crypto::keywrap;
 use larsal_crypto::mac;
@@ -24,13 +25,10 @@ use larsal_crypto::random;
 #[cfg(feature = "fuzz-door")]
 use larsal_crypto::secret::SecretBytes;
 use larsal_crypto::secret::SecretString;
-use larsal_platform::macos::{
-    NodeType, create_in, info_in, info_of, make_dir_in, names_in, open_dir, open_dir_in,
-    open_regular_in,
-};
+use larsal_platform::macos::{NodeType, info_in, info_of, open_dir, open_dir_in, open_regular_in};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
@@ -136,6 +134,12 @@ impl Turn<'_> {
     }
 }
 
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.tidy_now();
+    }
+}
+
 /// One unlocked folder. See the module docs for how a lock works.
 pub struct Vault {
     pub(crate) root: File,
@@ -147,9 +151,18 @@ pub struct Vault {
     pub(crate) threshold: usize,
     scratch: File,
     pub(crate) recovery: File,
+    /// The recovery store's path, for its checked read of names (C1R5-01).
+    pub(crate) recovery_path: PathBuf,
     pub(crate) budget: Budget,
     pub(crate) recovery_used: AtomicU64,
     busy: Mutex<()>,
+    /// Cancelled writes' copies, removed after the answer (F-436).
+    pub(crate) leftovers: Mutex<Vec<crate::write::Leftover>>,
+    /// A removal of those copies, by any caller, could not prove them ours; the next
+    /// [`Vault::tidy`] says so (C1R2-03).
+    pub(crate) unproven: AtomicBool,
+    /// Resume stopped a record it cannot prove (C1R2-08).
+    pub(crate) stopped: AtomicBool,
     workers: AtomicUsize,
     weak: bool,
     #[cfg(test)]
@@ -186,7 +199,8 @@ impl Listing<'_> {
         self.names.len()
     }
 
-    /// The next rows, at most `max` and at most 256; empty at the end.
+    /// The next rows, at most `max` and at most 256; empty at the end. A lock stops the
+    /// page at the next row, and the listing stays where it was (C1R4-01).
     ///
     /// # Errors
     /// [`Error::Locked`] once the session is locked.
@@ -196,10 +210,12 @@ impl Listing<'_> {
         let take = max.min(MAX_PAGE);
         let end = self.at.saturating_add(take).min(self.names.len());
         let rows = self.names.get(self.at..end).ok_or(Error::Io)?;
-        let page = rows
-            .iter()
-            .map(|raw| self.vault.classify(keys, &self.dir, &self.parent, raw))
-            .collect();
+        let mut page = Vec::with_capacity(rows.len());
+        for raw in rows {
+            self.vault.entry_allowed()?;
+            crate::seam::hit("page.work")?;
+            page.push(self.vault.classify(keys, &self.dir, &self.parent, raw)?);
+        }
         self.at = end;
         Ok(page)
     }
@@ -220,31 +236,77 @@ fn read_metadata(root: &File, name: &str) -> Result<Option<Vec<u8>>, Error> {
     };
     let limit = u64::try_from(crate::limits::MAX_METADATA).map_err(|_| Error::Open)?;
     let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
+    Fwd::setup()
+        .read_all(&mut file.take(limit.saturating_add(1)), &mut bytes)
         .map_err(|e| io(&e))?;
     Ok(Some(bytes))
 }
 
 /// A small object of known bound. Too long is hostile.
-pub(crate) fn read_small(dir: &File, name: &str, max: usize) -> Result<Vec<u8>, Error> {
+#[track_caller]
+pub(crate) fn read_small(
+    fwd: Fwd<'_>,
+    dir: &File,
+    name: &str,
+    max: usize,
+) -> Result<Vec<u8>, Error> {
+    read_small_id(fwd, dir, name, max).map(|(bytes, _)| bytes)
+}
+
+/// [`read_small`], with the identity of the file it read, from the same handle: what a
+/// cleanup may later remove by that proof (C1R8-01, C1).
+#[track_caller]
+pub(crate) fn read_small_id(
+    fwd: Fwd<'_>,
+    dir: &File,
+    name: &str,
+    max: usize,
+) -> Result<(Vec<u8>, (u64, u64)), Error> {
     let file = open_regular_in(dir, OsStr::new(name)).map_err(|_| Error::Open)?;
+    let id = node_id(&file)?;
     let limit = u64::try_from(max).map_err(|_| Error::Open)?;
     let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
+    fwd.read_all(&mut file.take(limit.saturating_add(1)), &mut bytes)
         .map_err(|e| io(&e))?;
     if bytes.len() > max {
         return Err(Error::Open);
     }
-    Ok(bytes)
+    Ok((bytes, id))
 }
 
-/// A new small file, exclusive, durable.
-pub(crate) fn write_new(dir: &File, name: &str, bytes: &[u8]) -> Result<(), Error> {
-    let mut file = create_in(dir, OsStr::new(name), 0o600).map_err(|e| io(&e))?;
-    file.write_all(bytes).map_err(|e| io(&e))?;
-    file.sync_all().map_err(|e| io(&e))
+/// A new small file, exclusive, durable: three forward store calls, each asked. Its
+/// identity, from the handle that wrote it, proves it the caller's own (C1R8-01, C1); it
+/// is in `made` from its create on, so a stop at its write or sync proves it too (R1).
+#[track_caller]
+pub(crate) fn write_new(
+    fwd: Fwd<'_>,
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+    made: &mut Option<(u64, u64)>,
+) -> Result<(u64, u64), Error> {
+    let mut file = fwd
+        .create(dir, OsStr::new(name), 0o600)
+        .map_err(|e| io(&e))?;
+    *made = Some(node_id(&file)?);
+    fwd.write(&mut file, bytes).map_err(|e| io(&e))?;
+    fwd.sync(&file).map_err(|e| io(&e))?;
+    node_id(&file)
+}
+
+/// What [`Vault::make_content_dir`] made, each with the identity it had when made: what a
+/// stopped new folder's cleanup proves before it removes it (R1, round 10).
+#[derive(Debug, Default)]
+pub(crate) struct MadeContent {
+    pub(crate) first: Option<(u64, u64)>,
+    pub(crate) content: Option<(u64, u64)>,
+    pub(crate) backup: Option<(u64, u64)>,
+}
+
+/// A node's identity (device, inode), read on its own handle.
+fn node_id(file: &File) -> Result<(u64, u64), Error> {
+    let info = info_of(file).map_err(|e| io(&e))?;
+    Ok((info.dev, info.ino))
 }
 
 /// A directory ID is at most 36 printable ASCII bytes, none of them empty.
@@ -266,6 +328,7 @@ impl Vault {
         let recovery_root = private_child(stores.root(), "recovery")?;
         let ledger_root = private_child(stores.root(), "ledger")?;
         let recovery = private_child(&recovery_root, &store_id)?;
+        let recovery_path = stores.path().join("recovery").join(&store_id);
         let ledger = private_child(&ledger_root, &store_id)?;
         let root_id = {
             let info = info_of(&root).map_err(|e| io(&e))?;
@@ -281,9 +344,13 @@ impl Vault {
             threshold,
             scratch,
             recovery,
+            recovery_path,
             budget: Budget::new(ledger),
             recovery_used: AtomicU64::new(0),
             busy: Mutex::new(()),
+            leftovers: Mutex::new(Vec::new()),
+            unproven: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             workers: AtomicUsize::new(
                 std::thread::available_parallelism()
                     .map_or(1, usize::from)
@@ -325,25 +392,20 @@ impl Vault {
             return Err(Error::Input);
         }
         let normal = keys::normalized_password(password).map_err(|_| Error::Input)?;
-        let made = match std::fs::create_dir(path) {
-            Ok(()) => {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| io(&e))?;
-                true
-            }
+        let made = match setup::make_private(path, 0o700) {
+            Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(io(&e)),
         };
         if let Err(e) = Self::check_apart(path, stores) {
             // Only the empty folder this call made goes, as on a cancel.
             if made {
-                let _ = std::fs::remove_dir(path);
+                let _ = setup::remove_made(path);
             }
             return Err(e);
         }
         let root = open_dir(path).map_err(|_| Error::Input)?;
-        if !names_in(&root, 0).map_err(|e| io(&e))?.is_empty() {
+        if !Fwd::setup().names(&root, 0).map_err(|e| io(&e))?.is_empty() {
             return Err(Error::Input);
         }
         let mut salt = vec![0u8; CREATE_SALT];
@@ -352,7 +414,7 @@ impl Vault {
         let mac_key = random::bytes(keywrap::KEY).map_err(|_| Error::Io)?;
         if !control(Phase::Kdf, 0) {
             if made {
-                let _ = std::fs::remove_dir(path);
+                let _ = setup::remove_made(path);
             }
             return Err(Error::Cancelled);
         }
@@ -360,7 +422,7 @@ impl Vault {
         drop(normal);
         if !control(Phase::Kdf, 1) {
             if made {
-                let _ = std::fs::remove_dir(path);
+                let _ = setup::remove_made(path);
             }
             return Err(Error::Cancelled);
         }
@@ -400,11 +462,13 @@ impl Vault {
     fn fill_new_folder(&self, key_file: &str, config: &str) -> Result<(), Error> {
         let turn = self.reading()?;
         let keys = turn.keys()?;
-        make_dir_in(&self.root, OsStr::new("d"), 0o700).map_err(|e| io(&e))?;
-        self.make_content_dir(keys, b"")?;
-        write_new(&self.root, KEY_FILE, key_file.as_bytes())?;
-        write_new(&self.root, CONFIG_FILE, config.as_bytes())?;
-        self.root.sync_all().map_err(|e| io(&e))
+        let fwd = self.fwd();
+        fwd.mkdir(&self.root, OsStr::new("d"), 0o700)
+            .map_err(|e| io(&e))?;
+        self.make_content_dir(keys, b"", &mut MadeContent::default())?;
+        write_new(fwd, &self.root, KEY_FILE, key_file.as_bytes(), &mut None)?;
+        write_new(fwd, &self.root, CONFIG_FILE, config.as_bytes(), &mut None)?;
+        fwd.sync(&self.root).map_err(|e| io(&e))
     }
 
     /// Opens a folder: every check in the order FIL-04.2 and FIL-04.3 ask, with no key
@@ -491,7 +555,8 @@ impl Vault {
     }
 
     /// Locks: revokes at once, waits until no operation holds the keys, and drops them.
-    /// When it returns, every key of this session has been wiped.
+    /// When it returns, every key of this session has been wiped, and what cancelled
+    /// writes left is gone (F-436).
     pub fn lock(&self) {
         self.revoke();
         let mut keys = self
@@ -499,17 +564,68 @@ impl Vault {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *keys = None;
+        drop(keys);
+        #[cfg(any(test, feature = "test-counts"))]
+        crate::test_counts::note_wipe();
+        self.tidy_now();
+    }
+
+    /// This session's forward store calls: each asks the revoked flag first (C1R7-01).
+    pub(crate) fn fwd(&self) -> Fwd<'_> {
+        Fwd::of(&self.revoked)
     }
 
     /// Asked right before each change takes effect: a revoke between two steps stops the
     /// next one, and a long sync does not carry a change past it (FIL-06.8). `lock` then
     /// waits for the turn, so an effect that began before the revoke is the only one left.
+    #[track_caller]
     pub(crate) fn still_allowed(&self) -> Result<(), Error> {
+        self.allowed_at("still", std::panic::Location::caller())
+    }
+
+    /// The one read of the flag behind every lock check, with where it was asked (a
+    /// test revokes there, C1R7-01).
+    pub(crate) fn allowed_at(
+        &self,
+        what: &'static str,
+        at: &'static std::panic::Location<'static>,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if crate::seam::point(crate::seam::Point::Check(what), at) {
+            self.revoked.store(true, Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        let _ = (what, at);
         if self.revoked.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            crate::seam::lock_seen(at);
             Err(Error::Locked)
         } else {
             Ok(())
         }
+    }
+
+    /// Asked before each entry a loop reads under one turn: of a folder's names, of a
+    /// listing page, of the recovery store's names and records, and of a batch of chosen
+    /// names. A lock stops it there, so a key wipe waits at most for the entry in hand
+    /// (C1R4-01, C1R5-01). Each such loop runs before its call changes anything. Its
+    /// tests revoke from a seam inside each entry's work, never from this check (C1R5-02).
+    #[track_caller]
+    pub(crate) fn entry_allowed(&self) -> Result<(), Error> {
+        self.allowed_at("entry", std::panic::Location::caller())
+    }
+
+    /// Test-only: the revoked flag's address, which names this session's passes for the
+    /// pipeline's test seam (C1R7-01 (A)(3)).
+    #[cfg(test)]
+    pub(crate) fn revoked_addr(&self) -> usize {
+        std::ptr::from_ref(&self.revoked).addr()
+    }
+
+    /// Test-only: whether a turn on the keys is held now (C1R5-01).
+    #[cfg(test)]
+    pub(crate) fn turn_held(&self) -> bool {
+        self.keys.try_write().is_err()
     }
 
     #[cfg(test)]
@@ -521,12 +637,15 @@ impl Vault {
         &self.scratch
     }
 
+    #[track_caller]
     pub(crate) fn gate<'a>(&'a self, control: Control<'a>, phase: Phase) -> Gate<'a> {
         Gate {
             revoked: &self.revoked,
             control,
             phase,
             done: 0,
+            #[cfg(test)]
+            at: std::panic::Location::caller(),
         }
     }
 
@@ -563,7 +682,14 @@ impl Vault {
             return Err(Error::Locked);
         }
         let busy = self.busy.try_lock().map_err(|_| Error::Busy)?;
+        // What a cancelled write left goes before the next change and before its turn, so
+        // a key wipe never waits for it (F-436, C1R8-08).
+        self.tidy_now();
         self.turn(Some(busy))
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn check_node(&self, node: &Node) -> Result<(), Error> {
@@ -597,23 +723,33 @@ impl Vault {
 
     /// Makes directory `id`'s folder and its encrypted backup. Takes a header from the
     /// shared budget: a backup is an invocation like any other (FIL-06.16).
-    pub(crate) fn make_content_dir(&self, keys: &MasterKeys, id: &[u8]) -> Result<(), Error> {
+    pub(crate) fn make_content_dir(
+        &self,
+        keys: &MasterKeys,
+        id: &[u8],
+        made: &mut MadeContent,
+    ) -> Result<(), Error> {
         let (first, second) = names::dir_path(keys, id)?;
+        let fwd = self.fwd();
         let d = self.child_dir(&self.root, "d")?;
-        match make_dir_in(&d, OsStr::new(&first), 0o700) {
-            Ok(()) => {}
+        // Decision 8: whether this call's own mkdir made the first-level folder, so a
+        // stopped new folder removes it only then (an emptied one stays, holding nothing).
+        match fwd.mkdir(&d, OsStr::new(&first), 0o700) {
+            Ok(()) => made.first = Some(node_id(&self.child_dir(&d, &first)?)?),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(io(&e)),
         }
         let first_dir = self.child_dir(&d, &first)?;
-        make_dir_in(&first_dir, OsStr::new(&second), 0o700).map_err(|e| io(&e))?;
+        fwd.mkdir(&first_dir, OsStr::new(&second), 0o700)
+            .map_err(|e| io(&e))?;
         let content = self.child_dir(&first_dir, &second)?;
-        self.budget.take(keys)?;
+        made.content = Some(node_id(&content)?);
+        self.budget.take(keys, fwd)?;
         let backup = content::seal_small(keys, id)?;
-        write_new(&content, BACKUP, &backup)?;
-        content.sync_all().map_err(|e| io(&e))?;
-        first_dir.sync_all().map_err(|e| io(&e))?;
-        d.sync_all().map_err(|e| io(&e))
+        write_new(fwd, &content, BACKUP, &backup, &mut made.backup)?;
+        fwd.sync(&content).map_err(|e| io(&e))?;
+        fwd.sync(&first_dir).map_err(|e| io(&e))?;
+        fwd.sync(&d).map_err(|e| io(&e))
     }
 
     /// The handle of the top folder.
@@ -649,7 +785,10 @@ impl Vault {
         let keys = turn.keys()?;
         let id = self.dir_id_of(dir)?.to_vec();
         let folder = self.content_dir(keys, &id)?;
-        let mut names = names_in(&folder, MAX_CHILDREN.saturating_add(1)).map_err(|e| io(&e))?;
+        let mut names = self
+            .fwd()
+            .names(&folder, MAX_CHILDREN.saturating_add(1))
+            .map_err(|e| io(&e))?;
         names.retain(|n| n != BACKUP);
         if names.len() > MAX_CHILDREN {
             return Err(Error::Open);
@@ -676,7 +815,7 @@ impl Vault {
         let stored = Stored::of(keys, id, normal.expose(), self.threshold)?;
         let entry = OsStr::new(stored.entry());
         match info_in(&folder, entry) {
-            Ok(_) => Ok(Some(self.classify(keys, &folder, id, entry))),
+            Ok(_) => Ok(Some(self.classify(keys, &folder, id, entry)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io(&e)),
         }
@@ -708,10 +847,17 @@ impl Vault {
     }
 
     /// What the marker files in a node's folder say. A folder holding anything else is
-    /// of a type this crate does not know, and is left alone (FIL-04.10, FIL-04.11).
-    fn node_kind(&self, node_dir: &File, shortened: bool) -> (Kind, Option<Vec<u8>>) {
-        let Ok(found) = names_in(node_dir, 8) else {
-            return (Kind::Invalid, None);
+    /// of a type this crate does not know, and is left alone (FIL-04.10, FIL-04.11). Fails
+    /// only for a lock, so a stopped look keeps the lock's words (C1R7-01).
+    fn node_kind(
+        &self,
+        node_dir: &File,
+        shortened: bool,
+    ) -> Result<(Kind, Option<Vec<u8>>), Error> {
+        let found = match self.fwd().names(node_dir, 8) {
+            Ok(found) => found,
+            Err(e) if refused(&e) => return Err(Error::Locked),
+            Err(_) => return Ok((Kind::Invalid, None)),
         };
         let (mut files, mut dirs, mut links, mut other) = (0u8, 0u8, 0u8, 0u8);
         for name in &found {
@@ -724,12 +870,12 @@ impl Vault {
             }
         }
         if other > 0 {
-            return (Kind::Unsupported, None);
+            return Ok((Kind::Unsupported, None));
         }
         match files.saturating_add(dirs).saturating_add(links) {
-            0 => return (Kind::Invalid, None),
+            0 => return Ok((Kind::Invalid, None)),
             1 => {}
-            _ => return (Kind::Ambiguous, None),
+            _ => return Ok((Kind::Ambiguous, None)),
         }
         let marker = if files == 1 {
             CONTENTS
@@ -740,47 +886,49 @@ impl Vault {
         };
         match info_in(node_dir, OsStr::new(marker)) {
             Ok(i) if i.kind == NodeType::File && i.nlink == 1 => {}
-            Ok(_) => return (Kind::Unsupported, None),
-            Err(_) => return (Kind::Invalid, None),
+            Ok(_) => return Ok((Kind::Unsupported, None)),
+            Err(_) => return Ok((Kind::Invalid, None)),
         }
         if files == 1 {
-            return (Kind::File, None);
+            return Ok((Kind::File, None));
         }
         if links == 1 {
-            return (Kind::Link, None);
+            return Ok((Kind::Link, None));
         }
-        match read_small(node_dir, DIR_FILE, MAX_DIR_ID) {
-            Ok(id) if valid_dir_id(&id) => (Kind::Dir, Some(id)),
-            _ => (Kind::Invalid, None),
+        match read_small(self.fwd(), node_dir, DIR_FILE, MAX_DIR_ID) {
+            Ok(id) if valid_dir_id(&id) => Ok((Kind::Dir, Some(id))),
+            Err(Error::Locked) => Err(Error::Locked),
+            _ => Ok((Kind::Invalid, None)),
         }
     }
 
-    /// One raw name in a folder, as a row. Never fails, and never repairs: whatever is
-    /// wrong with a node is a visible row, and the node stays on disk (FIL-04.10).
+    /// One raw name in a folder, as a row. Never repairs: whatever is wrong with a node
+    /// is a visible row, and the node stays on disk (FIL-04.10). Fails only for a lock
+    /// that refused one of its reads, so the caller stops with the lock's words.
     pub(crate) fn classify(
         &self,
         keys: &MasterKeys,
         folder: &File,
         parent: &[u8],
         raw: &OsStr,
-    ) -> Entry {
+    ) -> Result<Entry, Error> {
         let Some(text) = raw.to_str() else {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         };
         let Ok(info) = info_in(folder, raw) else {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         };
         if text.ends_with(SHORT_EXT) {
             return self.classify_short(keys, folder, parent, text, info.kind);
         }
         if !text.ends_with(PLAIN_EXT) || text.len() > self.threshold {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         }
         let Ok(name) = names::open_name(keys, parent, text) else {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         };
         let stored = Some(Stored::Plain(text.to_owned()));
-        match info.kind {
+        Ok(match info.kind {
             NodeType::File if info.nlink == 1 => {
                 let mut row = self.row(parent, stored, Kind::File, Some(name));
                 row.size = content::plan(info.size).ok().map(|p| p.plain);
@@ -788,15 +936,15 @@ impl Vault {
             }
             NodeType::Dir => {
                 let Ok(node_dir) = self.child_dir(folder, text) else {
-                    return self.row(parent, None, Kind::Invalid, Some(name));
+                    return Ok(self.row(parent, None, Kind::Invalid, Some(name)));
                 };
-                let (kind, id) = self.node_kind(&node_dir, false);
+                let (kind, id) = self.node_kind(&node_dir, false)?;
                 let mut row = self.row(parent, stored, kind, Some(name));
                 row.node.dir_id = id;
                 row
             }
             _ => self.row(parent, stored, Kind::Unsupported, Some(name)),
-        }
+        })
     }
 
     fn classify_short(
@@ -806,26 +954,28 @@ impl Vault {
         parent: &[u8],
         text: &str,
         kind: NodeType,
-    ) -> Entry {
+    ) -> Result<Entry, Error> {
         if kind != NodeType::Dir {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         }
         let Ok(node_dir) = self.child_dir(folder, text) else {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         };
-        let inflated = read_small(&node_dir, INFLATED, MAX_INFLATED)
+        let inflated = read_small(self.fwd(), &node_dir, INFLATED, MAX_INFLATED)
             .and_then(|bytes| names::check_mapping(text, &bytes, self.threshold));
-        let Ok(inflated) = inflated else {
-            return self.row(parent, None, Kind::Invalid, None);
+        let inflated = match inflated {
+            Ok(inflated) => inflated,
+            Err(Error::Locked) => return Err(Error::Locked),
+            Err(_) => return Ok(self.row(parent, None, Kind::Invalid, None)),
         };
         let Ok(name) = names::open_name(keys, parent, &inflated) else {
-            return self.row(parent, None, Kind::Invalid, None);
+            return Ok(self.row(parent, None, Kind::Invalid, None));
         };
         let stored = Stored::Short {
             deflated: text.to_owned(),
             inflated,
         };
-        let (node, id) = self.node_kind(&node_dir, true);
+        let (node, id) = self.node_kind(&node_dir, true)?;
         let mut row = self.row(parent, Some(stored), node, Some(name));
         row.node.dir_id = id;
         if node == Kind::File {
@@ -834,7 +984,7 @@ impl Vault {
                 .and_then(|i| content::plan(i.size).ok())
                 .map(|p| p.plain);
         }
-        row
+        Ok(row)
     }
 
     /// Where a node's one object is: its folder and its name there.
@@ -862,6 +1012,17 @@ impl Vault {
         }
     }
 
+    /// When storage says a node's object last changed, in seconds since 1970 (FIL-05.5):
+    /// an untrusted observation, never authenticated; `None` when unknown or locked.
+    #[must_use]
+    pub fn storage_modified(&self, node: &Node) -> Option<i64> {
+        let turn = self.reading().ok()?;
+        let keys = turn.keys().ok()?;
+        self.check_node(node).ok()?;
+        let (dir, name) = self.place(keys, node).ok()?;
+        info_in(&dir, &name).ok().map(|i| i.modified.0)
+    }
+
     pub(crate) fn place(&self, keys: &MasterKeys, node: &Node) -> Result<(File, OsString), Error> {
         let stored = node.stored.as_ref().ok_or(Error::Open)?;
         let folder = self.content_dir(keys, &node.parent)?;
@@ -874,7 +1035,7 @@ impl Vault {
     /// [`Error::Budget`] when the ledger does not prove itself; [`Error::Locked`].
     pub fn budget_report(&self) -> Result<BudgetReport, Error> {
         let turn = self.reading()?;
-        self.budget.report(turn.keys()?)
+        self.budget.report(turn.keys()?, self.fwd())
     }
 
     pub(crate) fn node(

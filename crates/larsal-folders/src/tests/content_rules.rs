@@ -1,7 +1,7 @@
 //! FIL-04-T05 to T08, T12 and FIL-06-T04, T05, T16: content, custody and budgets.
 
 use super::common::*;
-use super::{SLOW_FIRST_MS, fx};
+use super::{fx, hold_first};
 use crate::content::{self, Gate, Plan};
 use crate::error::Error;
 use crate::keys::MasterKeys;
@@ -12,7 +12,7 @@ use larsal_crypto::secret::SecretBytes;
 use larsal_crypto::{gcm, hash};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 fn demo_keys() -> MasterKeys {
     MasterKeys::new(
@@ -158,9 +158,10 @@ fn bits_apart(a: &[u8], b: &[u8]) -> u32 {
 /// FIL-04.5, C2-01, C2R2-01: within one file every chunk has its own nonce, and every
 /// write, of the same content too, has its own content key, never all zero, and its own
 /// header nonce. Each pair of content keys differs in at least 64 of 256 bits and each
-/// pair of header nonces in at least 16 of 96, so a counter or another guessable source
-/// fails; two random draws fail this less than once in 10^9. Read from the stored bytes,
-/// by opening each header with the vault's key here.
+/// pair of header nonces in at least 16 of 96, so a counter, or a source that repeats
+/// within one run, fails; two random draws fail this less than once in 10^9. A generator
+/// that repeats only after a restart is not seen here (C2R3-01). Read from the stored
+/// bytes, by opening each header with the vault's key here.
 #[test]
 fn fil04_t05_every_chunk_nonce_and_every_content_key_is_fresh() {
     let fx = fx("fresh-keys");
@@ -299,8 +300,16 @@ fn fil04_t12_and_t15_the_crate_imports_no_primitive_and_no_network() {
 /// larsal-crypto's constant-time verify, and the code that checks one holds no ordinary
 /// equality, as larsal-crypto's own `no_ordinary_equality_in_the_mac_code` scan. Every
 /// verify call of the crate is in one of these functions, so a new one cannot go unseen.
+/// A comment is neither a call nor a comparison; an ordering that tests equality
+/// (`.cmp(..).is_eq()`) counts as ordinary equality (C2R3-02).
 #[test]
 fn fil04_t12_no_mac_or_tag_is_compared_with_ordinary_equality() {
+    fn code(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().filter(|l| !l.trim_start().starts_with("//"))
+    }
+    fn calls(text: &str) -> usize {
+        code(text).map(|l| l.matches("mac::verify_").count()).sum()
+    }
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let checks = [
         ("budget.rs", "fn read_copy("),
@@ -319,16 +328,22 @@ fn fil04_t12_no_mac_or_tag_is_compared_with_ordinary_equality() {
             .collect();
         let end = at + text[at..].find(&format!("\n{indent}}}\n")).unwrap();
         let body = &text[at..end];
-        assert!(
-            body.contains("mac::verify_"),
-            "{file} {start} verifies nothing"
-        );
-        for line in body.lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for op in ["==", "!=", ".eq(", ".ne("] {
+        assert!(calls(body) > 0, "{file} {start} verifies nothing");
+        for line in code(body) {
+            for op in [
+                "==",
+                "!=",
+                ".eq(",
+                ".ne(",
+                ".cmp(",
+                ".partial_cmp(",
+                ".is_eq(",
+                ".is_ne(",
+            ] {
                 assert!(!line.contains(op), "{file} {start} uses {op}: {line}");
             }
         }
-        *scanned.entry(file).or_insert(0) += body.matches("mac::verify_").count();
+        *scanned.entry(file).or_insert(0) += calls(body);
     }
     for entry in fs::read_dir(&src).unwrap() {
         let path = entry.unwrap().path();
@@ -336,12 +351,9 @@ fn fil04_t12_no_mac_or_tag_is_compared_with_ordinary_equality() {
             continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let calls = fs::read_to_string(&path)
-            .unwrap()
-            .matches("mac::verify_")
-            .count();
+        let found = calls(&fs::read_to_string(&path).unwrap());
         assert_eq!(
-            calls,
+            found,
             scanned.get(name.as_str()).copied().unwrap_or(0),
             "a MAC check outside the scan in {name}"
         );
@@ -500,12 +512,15 @@ fn fil04_t06_the_queue_stays_bounded_under_a_slow_first_worker() {
         control: &mut go,
         phase: Phase::Validate,
         done: 0,
+        at: std::panic::Location::caller(),
     };
     let read_at = std::cell::Cell::new(0u64);
     let peak = std::cell::Cell::new(0u64);
     let taken = std::cell::Cell::new(0u64);
     let mut got = Vec::new();
-    SLOW_FIRST_MS.store(120, Ordering::SeqCst);
+    // F-686: the first chunk's worker is held until the line is full, an event, not a
+    // sleep.
+    hold_first(&revoked, true);
     let result = content::open_chunks(
         &key,
         &nonce,
@@ -515,6 +530,9 @@ fn fil04_t06_the_queue_stays_bounded_under_a_slow_first_worker() {
             room.copy_from_slice(&raw[at as usize..at as usize + room.len()]);
             read_at.set(read_at.get() + 1);
             peak.set(peak.get().max(read_at.get() - taken.get()));
+            if read_at.get() == QUEUE as u64 {
+                hold_first(&revoked, false);
+            }
             Ok(())
         },
         &mut gate,
@@ -524,7 +542,7 @@ fn fil04_t06_the_queue_stays_bounded_under_a_slow_first_worker() {
             Ok(())
         },
     );
-    SLOW_FIRST_MS.store(0, Ordering::SeqCst);
+    hold_first(&revoked, false);
     result.unwrap();
     assert_eq!(got, plain, "in order, whatever the workers did");
     assert_eq!(
@@ -548,6 +566,7 @@ fn fil06_t16_the_seal_pipeline_keeps_order_with_1_and_4_workers() {
             control: &mut go,
             phase: Phase::Encrypt,
             done: 0,
+            at: std::panic::Location::caller(),
         };
         let mut raw = header.to_vec();
         let n = content::seal_chunks(
@@ -588,6 +607,7 @@ fn fil06_t16_a_content_key_stops_at_its_limit() {
             control: &mut go,
             phase: Phase::Encrypt,
             done: 0,
+            at: std::panic::Location::caller(),
         };
         let mut written = 0usize;
         let got = content::seal_chunks(
@@ -919,7 +939,7 @@ fn fil06_t16_concurrent_instances_reserve_different_blocks() {
             s.spawn(move || {
                 let keys = demo_keys();
                 for _ in 0..(RESERVE_BLOCK as usize + 10) {
-                    v.budget.take(&keys).unwrap();
+                    v.budget.take(&keys, v.fwd()).unwrap();
                 }
             });
         }

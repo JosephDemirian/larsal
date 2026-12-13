@@ -74,6 +74,7 @@ final class MainWindowModel {
         let before = Set(vaults.filter { !$0.locked }.map(\.id))
         vaults = session.vaults()
         AuxWindows.sessionChanged(self)
+        FolderWindow.sessionChanged()  // FIL-05.14: a lock in Rust locked its folders
         refreshAsks()
         if let text = session.takeBanner() {
             banner = text
@@ -165,6 +166,7 @@ final class MainWindowModel {
 
     func switchTo(_ id: UInt64) {
         vaultMenu = false
+        if let main, main.vault.id != id { lockFolders(of: main.vault.id) }  // FIL-05.14
         // LD-199 (2): an open editor with changes asks first.
         if let main, main.vault.id != id, main.askLeave(then: { [weak self] in self?.switchTo(id) }) { return }
         if main?.vault.id != id { files?.revoke() }  // FIL-02.14
@@ -175,6 +177,7 @@ final class MainWindowModel {
     func lock(_ id: UInt64) {
         opened[id]?.qrPopup?.revoke()  // FEA-10.15: before any wait or question
         files?.revoke()  // FIL-02.14
+        lockFolders(of: id)  // FIL-05.14
         vaultMenu = false
         // APP-02.15 step 7 (F-122): editor edits or a changed open copy ask
         // MSG-LOCK-DISCARD-EDIT first.
@@ -194,6 +197,7 @@ final class MainWindowModel {
     func lockNow(_ id: UInt64, then: @escaping () -> Void = {}) {
         opened[id]?.qrPopup?.revoke()
         files?.revoke()
+        lockFolders(of: id)
         if askEditor(id, then: { [weak self] in self?.lockNow(id, then: then) }) { return }
         try? session.lock(vault: id)
         refresh()
@@ -211,6 +215,7 @@ final class MainWindowModel {
     func lockAll(asks: Bool = false) {
         for model in opened.values { model.qrPopup?.revoke() }
         files?.revoke()
+        lockFolders(of: nil)  // FIL-05.14
         vaultMenu = false
         guard asks else {
             saveBeforeLock(within: .seconds(1))
@@ -239,6 +244,7 @@ final class MainWindowModel {
     func close(_ id: UInt64) {
         opened[id]?.qrPopup?.revoke()
         files?.revoke()
+        lockFolders(of: id)  // FIL-05.14
         if let main, main.vault.id == id, main.askLeave(then: { [weak self] in self?.close(id) }) { return }
         // APP-02.15 step 8 (E5-S10): unsaved changes save or ask first.
         if let main, main.vault.id == id, main.askUnsaved(then: { [weak self] in self?.closeNow(id) }) { return }
@@ -248,6 +254,7 @@ final class MainWindowModel {
     func closeNow(_ id: UInt64) {
         opened[id]?.qrPopup?.revoke()
         files?.revoke()
+        lockFolders(of: id)
         // As lockNow (F-122, LD-199 (2)): an editor opened during the save
         // asks; after its Save or Discard the close starts again.
         if let main, main.vault.id == id, main.askLeave(then: { [weak self] in self?.close(id) }) { return }
@@ -315,6 +322,9 @@ final class MainWindowModel {
         // APP-01.17: the open vaults are kept for the next start (APP-09.20).
         session.rememberOpenVaults()
         session.lockAll()
+        // FIL-05.14 (C1R3-01, C2R3-G): folder keys go once the block or entry in hand ends, on
+        // their own thread or Lock Folder's; quit waits on this thread at most 2 s more.
+        _ = foldersWaitWiped(ms: 2_000)
         session.clearClipboard()
         // INT-06.25, INT-06.32: Larsal's SSH agent and its socket go.
         session.stopSshAgent()
@@ -333,6 +343,7 @@ extension MainWindowModel {
     /// live window meanwhile asks too.
     func quitReply(asks: Bool, reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
         for model in opened.values { model.qrPopup?.revoke() }
+        lockFolders(of: nil)  // FIL-05.14
         if quitAfterFiles(asks: asks, reply: reply) { return .terminateLater }
         files?.revoke()
         if asks, askEditors(then: { NSApp?.terminate(nil) }) { return .terminateCancel }
@@ -348,6 +359,14 @@ extension MainWindowModel {
             }
         }
         return .terminateLater
+    }
+
+    /// FIL-05.14 (C1-03): before any save or unlock question, every folder vault
+    /// `id` owns (with nil, every folder of the session) locks: its work stops,
+    /// its views close, its names hide. A Cancel at the question leaves them locked.
+    func lockFolders(of id: UInt64?) {
+        if let id { session.foldersLockVault(vault: id) } else { session.foldersLockAll() }
+        FolderWindow.sessionChanged()
     }
 
     /// An unlocked vault has changes not saved yet.
@@ -375,26 +394,5 @@ extension MainWindowModel {
     func askEditors(then: @escaping () -> Void) -> Bool {
         guard let id = opened.first(where: { $0.value.editorEdits })?.key else { return false }
         return askEditor(id, then: then)
-    }
-}
-
-extension VaultModel {
-    /// The editor is open with a change in its draft or an open copy that
-    /// another app changed (F-122).
-    var editorEdits: Bool {
-        guard let editor else { return false }
-        return !untouched(editor) || (try? session.changedAttachments(vault: vault.id).isEmpty) == false
-    }
-
-    /// APP-02.15 step 7 (F-122, LD-227 (2)): a manual lock or a quit with
-    /// `editorEdits` asks `MSG-LOCK-DISCARD-EDIT`; Discard drops them and
-    /// `then` goes on (`answerLeave(save: false)`), Cancel keeps the vault
-    /// unlocked. True when it asked. An automatic lock never asks
-    /// (APP-02.16).
-    func askLock(then: @escaping () -> Void) -> Bool {
-        guard editorEdits else { return false }
-        afterLeave = then
-        dialog = .lockDiscardEdit
-        return true
     }
 }

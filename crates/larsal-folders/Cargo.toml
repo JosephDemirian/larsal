@@ -23,6 +23,14 @@ larsal-platform = { workspace = true, features = ["test-memory"] }
 # The fuzz target's way to the readers in memory. Never on in a product build: a
 # user's file goes through capture (FIL-06.4).
 fuzz-door = []
+# larsal-ffi's tests: Vault::tidy waits at a gate the test holds, so a test reads a
+# cancel's answer while what the write left still waits (F-436, E23-S4). Never on in a
+# product build.
+test-tidy-gate = []
+# larsal-ffi's tests: how many times a collision check read a folder's every name, so a
+# test sees the add's preflight read its folder once (C1R2-04, E23-S4). Never on in a
+# product build.
+test-counts = []
 
 [lints]
 workspace = true

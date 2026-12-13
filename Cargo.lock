@@ -1055,6 +1055,7 @@ dependencies = [
  "larsal-core",
  "larsal-crypto",
  "larsal-files",
+ "larsal-folders",
  "larsal-format",
  "larsal-hwkey",
  "larsal-model",

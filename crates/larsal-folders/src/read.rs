@@ -5,21 +5,19 @@
 use crate::Control;
 use crate::Phase;
 use crate::content::{self, Gate, HEADER, Plan};
+use crate::custody::{self, Known, Step};
 use crate::error::{Error, io};
 use crate::keys::MasterKeys;
 use crate::names::hex;
 use crate::recovery::Kept;
+use crate::store::{self, Fwd, Undo};
 use crate::vault::{Digest, Kind, Node, Vault};
 use larsal_crypto::hash::{Algorithm, Hasher};
 use larsal_crypto::random;
-use larsal_platform::macos::{
-    NodeInfo, create_in, info_of, make_dir_in, open_dir_in, open_regular_in, remove_dir_in,
-    remove_in,
-};
+use larsal_platform::macos::{NodeInfo, info_of, open_dir_in, open_regular_in};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::fs::FileExt;
+use std::io::Write;
 
 const COPY_BLOCK: usize = 1 << 20;
 
@@ -61,11 +59,12 @@ pub(crate) fn copy_verified(
 ) -> Result<Copied, Error> {
     let (mut src, before) = open_object(dir, name)?;
     crate::seam::hit("capture.after_open")?;
+    let fwd = gate.fwd();
     let mut hasher = Hasher::new(Algorithm::Sha256);
     let mut block = vec![0u8; COPY_BLOCK];
     let mut copied = 0u64;
     loop {
-        let got = match src.read(&mut block) {
+        let got = match fwd.read_into(&mut src, &mut block) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(io(&e)),
@@ -75,7 +74,7 @@ pub(crate) fn copy_verified(
         }
         let part = block.get(..got).ok_or(Error::Io)?;
         crate::seam::hit("capture.write")?;
-        dest.write_all(part).map_err(|e| io(&e))?;
+        fwd.write(dest, part).map_err(|e| io(&e))?;
         hasher.update(part);
         let n = u64::try_from(got).map_err(|_| Error::Io)?;
         copied = copied.checked_add(n).ok_or(Error::Io)?;
@@ -89,7 +88,7 @@ pub(crate) fn copy_verified(
     if copied != before.size || !same_source(&before, &after) {
         return Err(Error::Io);
     }
-    dest.sync_all().map_err(|e| io(&e))?;
+    fwd.sync(dest).map_err(|e| io(&e))?;
     let digest = Digest::from_hash(hasher.finalize().expose())?;
     Ok(Copied {
         digest,
@@ -120,10 +119,10 @@ pub struct Validated<'v> {
 }
 
 /// Reads a whole file's header from custody.
-fn header_of(file: &File) -> Result<[u8; HEADER], Error> {
+fn header_of(fwd: Fwd<'_>, file: &File) -> Result<[u8; HEADER], Error> {
     let mut header = [0u8; HEADER];
-    file.read_exact_at(&mut header, 0)
-        .map_err(|_| Error::Open)?;
+    fwd.read_exact(file, &mut header, 0)
+        .map_err(|e| store::or(&e, Error::Open))?;
     Ok(header)
 }
 
@@ -137,13 +136,17 @@ fn pass(
     gate: &mut Gate<'_>,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (key, nonce) = content::open_header(keys, &header_of(file)?)?;
+    let fwd = gate.fwd();
+    let (key, nonce) = content::open_header(keys, &header_of(fwd, file)?)?;
     content::open_chunks(
         &key,
         &nonce,
         plan,
         vault.workers_for(plan.chunks),
-        &mut |at, room| file.read_exact_at(room, at).map_err(|_| Error::Open),
+        &mut |at, room| {
+            fwd.read_exact(file, room, at)
+                .map_err(|e| store::or(&e, Error::Open))
+        },
         gate,
         sink,
     )
@@ -198,7 +201,31 @@ impl Validated<'_> {
     /// [`Error::Io`] if `out` did, [`Error::Cancelled`].
     pub fn write_to(self, out: &mut dyn Write, control: Control<'_>) -> Result<u64, Error> {
         let turn = self.vault.exclusive()?;
-        let keys = turn.keys()?;
+        self.give(turn.keys()?, out, control)?;
+        Ok(self.plan.plain)
+    }
+
+    /// Gives the plaintext to the new file `out` and makes it durable, both under this
+    /// call's turn (C1R8-09). The sync is the copy's commit, a store call: a lock before
+    /// its ask stops it, and once asked it is the call in hand, and its end is the call's.
+    ///
+    /// # Errors
+    /// As [`Validated::write_to`], with [`Error::Io`] when the sync fails.
+    pub fn save_to(self, out: &mut File, control: Control<'_>) -> Result<u64, Error> {
+        let turn = self.vault.exclusive()?;
+        self.give(turn.keys()?, out, control)?;
+        self.vault.fwd().sync(out).map_err(|e| io(&e))?;
+        Ok(self.plan.plain)
+    }
+
+    /// The release: every chunk checked again and given to `out` in order, each only once
+    /// the lock is asked for it (C1R8-02).
+    fn give(
+        &self,
+        keys: &MasterKeys,
+        out: &mut dyn Write,
+        control: Control<'_>,
+    ) -> Result<(), Error> {
         let mut gate = self.vault.gate(control, Phase::Write);
         pass(
             self.vault,
@@ -207,12 +234,87 @@ impl Validated<'_> {
             self.plan,
             &mut gate,
             &mut |plain| out.write_all(plain).map_err(|e| io(&e)),
-        )?;
-        Ok(self.plan.plain)
+        )
+    }
+}
+
+/// The most bytes one [`Vault::read_range`] gives: one view page (FIL-05.7).
+pub const MAX_RANGE: usize = 1 << 20;
+
+/// A proven file kept for a first-party view (FIL-05.7, FIL-06.15): its sealed
+/// ciphertext handle and its shape, bound to the session that proved it. It holds no key
+/// and no plaintext: only [`Vault::read_range`] of that session gives bytes from it, so a
+/// lock leaves it unable to release anything. Dropping it closes the handle, and the
+/// nameless ciphertext copy goes with it.
+#[derive(Debug)]
+pub struct Opened {
+    generation: u64,
+    file: File,
+    digest: Digest,
+    plan: Plan,
+}
+
+impl Validated<'_> {
+    /// Keeps this proven file for a view (FIL-05.7).
+    #[must_use]
+    pub fn keep_open(self) -> Opened {
+        Opened {
+            generation: self.vault.generation(),
+            file: self.file,
+            digest: self.digest,
+            plan: self.plan,
+        }
+    }
+}
+
+impl Opened {
+    /// The plaintext size.
+    #[must_use]
+    pub fn plain_len(&self) -> u64 {
+        self.plan.plain
+    }
+
+    /// The SHA-256 of the proven ciphertext: the version an edit names as its base.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        self.digest
     }
 }
 
 impl Vault {
+    /// Up to `len` bytes of an opened file's plaintext from `offset` (FIL-05.7): at most
+    /// [`MAX_RANGE`], fewer at the end, none past it. Only the chunks that hold them are
+    /// opened, each tag checked again, into a wiping buffer.
+    ///
+    /// # Errors
+    /// [`Error::Locked`] once this session is locked, or for a file another session
+    /// opened; [`Error::Open`] if custody failed.
+    pub fn read_range(
+        &self,
+        opened: &Opened,
+        offset: u64,
+        len: usize,
+    ) -> Result<larsal_crypto::secret::SecretBytes, Error> {
+        if opened.generation != self.generation() {
+            return Err(Error::Locked);
+        }
+        let turn = self.reading()?;
+        let keys = turn.keys()?;
+        let fwd = self.fwd();
+        let (key, nonce) = content::open_header(keys, &header_of(fwd, &opened.file)?)?;
+        content::open_range(
+            &key,
+            &nonce,
+            opened.plan,
+            &mut |at, room| {
+                fwd.read_exact(&opened.file, room, at)
+                    .map_err(|e| store::or(&e, Error::Open))
+            },
+            offset,
+            len.min(MAX_RANGE),
+        )
+    }
+
     /// Captures a file's ciphertext into private scratch and seals it (FIL-06.4). A link's
     /// target is stored the same way, and comes back as bytes: it is never followed.
     ///
@@ -282,22 +384,47 @@ impl Vault {
         random::fill(&mut id).map_err(|_| Error::Io)?;
         let op = format!("op-{}", hex(&id));
         let op = OsStr::new(&op);
-        make_dir_in(self.scratch(), op, 0o700).map_err(|e| io(&e))?;
+        let fwd = self.fwd();
+        fwd.mkdir(self.scratch(), op, 0o700).map_err(|e| io(&e))?;
         let place = open_dir_in(self.scratch(), op).map_err(|e| io(&e))?;
+        let place_id = info_of(&place)
+            .map(|i| (i.dev, i.ino))
+            .map_err(|e| io(&e))?;
         let file_name = OsStr::new("ciphertext");
+        let mut made = None;
         let done = (|| {
-            let mut writer = create_in(&place, file_name, 0o600).map_err(|e| io(&e))?;
+            let mut writer = fwd.create(&place, file_name, 0o600).map_err(|e| io(&e))?;
+            made = Some(
+                info_of(&writer)
+                    .map(|i| (i.dev, i.ino))
+                    .map_err(|e| io(&e))?,
+            );
             let copied = copy_verified(dir, name, &mut writer, gate)?;
             let reader = open_regular_in(&place, file_name).map_err(|e| io(&e))?;
             drop(writer);
             Ok::<_, Error>((reader, copied))
         })();
         // Whatever happened, the name goes: scratch is ours, and holds only ciphertext.
-        let unlinked = remove_in(&place, file_name);
-        let removed = remove_dir_in(self.scratch(), op);
-        let (reader, copied) = done?;
-        unlinked.map_err(|e| io(&e))?;
-        removed.map_err(|e| io(&e))?;
+        // Cleanup (b) of C1R7-01: asked nothing, also after a lock; each by the identity
+        // this call recorded (R1). A cleanup that fails is the answer: Uncertain.
+        let unlinked = match made {
+            Some(id) => custody::step(Undo, &place, file_name, Known::node(id), Step::Remove),
+            None => Ok(()),
+        };
+        let cleaned = unlinked.and_then(|()| {
+            custody::step(
+                Undo,
+                self.scratch(),
+                op,
+                Known::folder(place_id, &[]),
+                Step::Rmdir,
+            )
+        });
+        let (reader, copied) = match (done, cleaned) {
+            (Ok(done), Ok(())) => done,
+            (Err(e), Ok(())) => return Err(e),
+            (_, Err(_)) => return Err(Error::Uncertain),
+        };
         if info_of(&reader).map_err(|e| io(&e))?.nlink != 0 {
             return Err(Error::Io);
         }

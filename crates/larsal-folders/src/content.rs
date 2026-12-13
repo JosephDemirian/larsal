@@ -166,11 +166,33 @@ pub(crate) struct Gate<'a> {
     pub(crate) control: crate::Control<'a>,
     pub(crate) phase: Phase,
     pub(crate) done: u64,
+    /// Test-only: where the gate was made, the lock point its checks count for.
+    #[cfg(test)]
+    pub(crate) at: &'static std::panic::Location<'static>,
 }
 
-impl Gate<'_> {
+impl<'a> Gate<'a> {
+    /// The pass's forward store calls: each asks the same flag (C1R7-01).
+    pub(crate) fn fwd(&self) -> crate::store::Fwd<'a> {
+        crate::store::Fwd::of(self.revoked)
+    }
+
+    /// Asked after each chunk or block: a lock stops the pass there. Test-only, the point
+    /// names both the pass's call site and where the gate was made.
+    #[track_caller]
     pub(crate) fn pass(&mut self, bytes: u64) -> Result<(), Error> {
+        #[cfg(test)]
+        let here = std::panic::Location::caller();
+        #[cfg(test)]
+        if seam::point(seam::Point::Gate(self.at), here) {
+            self.revoked.store(true, Ordering::SeqCst);
+        }
+        // Test-only: a ticket from one counter, taken before the flag is read (C1R8-02).
+        #[cfg(test)]
+        seam::take_ticket();
         if self.revoked.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            seam::lock_seen(here);
             return Err(Error::Locked);
         }
         self.done = self.done.saturating_add(bytes);
@@ -190,8 +212,17 @@ struct Job {
 }
 
 /// The one loop of both directions: `fill` gives the next job on this thread, `work`
-/// runs on up to 4 threads, `take` gets results strictly in order on this thread.
-fn pipeline<W, F, T>(workers: usize, work: W, mut fill: F, mut take: T) -> Result<(), Error>
+/// runs on up to 4 threads, `take` gets results strictly in order on this thread. A
+/// worker reads `revoked` before each job's work and leaves the job undone once it is
+/// set, so a stop does no more work on the jobs still queued (C1R7-01): they come back
+/// undone and are freed. Every store call stays on this thread.
+fn pipeline<W, F, T>(
+    workers: usize,
+    revoked: &AtomicBool,
+    work: W,
+    mut fill: F,
+    mut take: T,
+) -> Result<(), Error>
 where
     W: Fn(&mut Job) -> bool + Sync,
     F: FnMut(u64, &mut SecretBytes) -> Result<Option<usize>, Error>,
@@ -207,12 +238,18 @@ where
         for _ in 0..workers {
             let (done_tx, job_rx, work) = (done_tx.clone(), &job_rx, &work);
             scope.spawn(move || {
+                #[cfg(test)]
+                seam::in_worker();
                 loop {
                     let got = job_rx.lock().map(|rx| rx.recv());
                     let Ok(Ok(mut job)) = got else { return };
                     #[cfg(test)]
-                    crate::tests::slow_first_chunk(job.index);
-                    job.done = work(&mut job);
+                    crate::tests::slow_first_chunk(job.index, revoked);
+                    job.done = !revoked.load(Ordering::SeqCst) && {
+                        #[cfg(test)]
+                        crate::tests::count_work(revoked);
+                        work(&mut job)
+                    };
                     if done_tx.send(job).is_err() {
                         return;
                     }
@@ -259,7 +296,13 @@ where
                 *held.get_mut(at).ok_or(Error::Io)? = Some(job);
             };
             if !job.done {
-                return Err(Error::Open);
+                // A job a revoke left undone says the lock; one that did not prove itself
+                // says Open.
+                return Err(if revoked.load(Ordering::SeqCst) {
+                    Error::Locked
+                } else {
+                    Error::Open
+                });
             }
             take(&job)?;
             job.done = false;
@@ -273,7 +316,9 @@ where
 pub(crate) type ReadAt<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), Error> + 'a;
 
 /// Checks and opens every chunk of a file of the shape `plan`, in order. `read` fills a
-/// chunk from storage; `sink` gets each plaintext in order, in its buffer only.
+/// chunk from storage; `sink` gets each plaintext in order, in its buffer only, and only
+/// once the gate's check for that chunk has passed (C1R8-02); after a revoke, at most the
+/// chunk already handed over.
 pub(crate) fn open_chunks(
     key: &SecretBytes,
     header_nonce: &[u8; NONCE],
@@ -286,8 +331,10 @@ pub(crate) fn open_chunks(
     let header = HEADER as u64;
     let plain = plan.plain;
     let chunks = plan.chunks;
+    let revoked = gate.revoked;
     pipeline(
         workers,
+        revoked,
         |job: &mut Job| {
             let total = job.payload.saturating_add(OVERHEAD);
             let aad = aad(job.index, header_nonce);
@@ -334,18 +381,78 @@ pub(crate) fn open_chunks(
                 .expose()
                 .get(NONCE..NONCE.saturating_add(job.payload))
                 .ok_or(Error::Open)?;
-            sink(plaintext)?;
-            gate.pass(u64::try_from(job.payload).map_err(|_| Error::Open)?)
+            // C1R8-02: the check first, so no chunk reaches the sink after the check that
+            // saw the revoke.
+            gate.pass(u64::try_from(job.payload).map_err(|_| Error::Open)?)?;
+            sink(plaintext)
         },
     )
 }
 
-/// Fills `room` from `input` as far as it goes.
-fn fill_from(input: &mut dyn std::io::Read, room: &mut [u8]) -> Result<usize, Error> {
+/// Opens only the chunks that hold `[offset, offset + len)` of a file of the shape `plan`
+/// whose every chunk was proven before (FIL-05.7's bounded byte access). Each tag is
+/// checked again, and only the asked bytes are kept, in a wiping buffer; past the end
+/// there are none.
+pub(crate) fn open_range(
+    key: &SecretBytes,
+    header_nonce: &[u8; NONCE],
+    plan: Plan,
+    read: &mut ReadAt<'_>,
+    offset: u64,
+    len: usize,
+) -> Result<SecretBytes, Error> {
+    let want = u64::try_from(len).map_err(|_| Error::Open)?;
+    let end = offset.saturating_add(want).min(plan.plain);
+    let Some(size) = end.checked_sub(offset).filter(|n| *n > 0) else {
+        return Ok(SecretBytes::new(Vec::new()));
+    };
+    let mut out = SecretBytes::new(vec![0u8; usize::try_from(size).map_err(|_| Error::Open)?]);
+    let mut slot = SecretBytes::new(vec![0u8; SLOT]);
+    let mut filled = 0usize;
+    let last = end.saturating_sub(1) / CHUNK_U64;
+    for index in offset / CHUNK_U64..=last {
+        let start = index.checked_mul(CHUNK_U64).ok_or(Error::Open)?;
+        let payload = plan.plain.saturating_sub(start).min(CHUNK_U64);
+        let payload = usize::try_from(payload).map_err(|_| Error::Open)?;
+        let at = index
+            .checked_mul(SLOT_U64)
+            .and_then(|o| o.checked_add(HEADER as u64))
+            .ok_or(Error::Open)?;
+        let room = slot
+            .expose_mut()
+            .get_mut(..payload.checked_add(OVERHEAD).ok_or(Error::Open)?)
+            .ok_or(Error::Open)?;
+        read(at, room)?;
+        let (nonce, rest) = room.split_at_mut_checked(NONCE).ok_or(Error::Open)?;
+        let (data, tag) = rest.split_at_mut_checked(payload).ok_or(Error::Open)?;
+        let nonce = <[u8; NONCE]>::try_from(&*nonce).map_err(|_| Error::Open)?;
+        let tag = <[u8; TAG]>::try_from(&*tag).map_err(|_| Error::Open)?;
+        gcm::open_in_place(key, &nonce, &aad(index, header_nonce), data, &tag)
+            .map_err(|_| Error::Open)?;
+        let from = usize::try_from(offset.saturating_sub(start)).map_err(|_| Error::Open)?;
+        let to =
+            usize::try_from(end.saturating_sub(start).min(CHUNK_U64)).map_err(|_| Error::Open)?;
+        let piece = data.get(from..to).ok_or(Error::Open)?;
+        let next = filled.checked_add(piece.len()).ok_or(Error::Open)?;
+        out.expose_mut()
+            .get_mut(filled..next)
+            .ok_or(Error::Open)?
+            .copy_from_slice(piece);
+        filled = next;
+    }
+    Ok(out)
+}
+
+/// Fills `room` from `input` as far as it goes, each read asked first.
+fn fill_from(
+    fwd: crate::store::Fwd<'_>,
+    input: &mut dyn std::io::Read,
+    room: &mut [u8],
+) -> Result<usize, Error> {
     let mut got = 0usize;
     while got < room.len() {
         let target = room.get_mut(got..).ok_or(Error::Io)?;
-        match input.read(target) {
+        match fwd.read_into(input, target) {
             Ok(0) => break,
             Ok(n) => got = got.checked_add(n).ok_or(Error::Io)?,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -369,8 +476,11 @@ pub(crate) fn seal_chunks(
 ) -> Result<u64, Error> {
     let mut last = false;
     let mut plain = 0u64;
+    let revoked = gate.revoked;
+    let fwd = crate::store::Fwd::of(revoked);
     pipeline(
         workers,
+        revoked,
         |job: &mut Job| {
             let total = job.payload.saturating_add(OVERHEAD);
             let aad = aad(job.index, header_nonce);
@@ -403,7 +513,7 @@ pub(crate) fn seal_chunks(
                 .split_at_mut_checked(NONCE)
                 .ok_or(Error::Io)?;
             let room = room.get_mut(..CHUNK).ok_or(Error::Io)?;
-            let got = fill_from(input, room)?;
+            let got = fill_from(fwd, input, room)?;
             if got < CHUNK {
                 last = true;
             }
@@ -448,6 +558,29 @@ pub(crate) fn seal_small(keys: &MasterKeys, plain: &[u8]) -> Result<Vec<u8>, Err
     Ok(out)
 }
 
+/// The most bytes a directory ID backup sealed by [`seal_small`] takes.
+pub(crate) const SEALED_ID: usize = HEADER + OVERHEAD + crate::limits::MAX_DIR_ID;
+
+/// V1 (round 13): a small object [`seal_small`] sealed (a directory ID backup), opened
+/// whole: one chunk, index 0, every byte proven, or [`Error::Open`].
+pub(crate) fn open_small(keys: &MasterKeys, stored: &[u8]) -> Result<Vec<u8>, Error> {
+    let (header, rest) = stored.split_at_checked(HEADER).ok_or(Error::Open)?;
+    let header: &[u8; HEADER] = header.try_into().map_err(|_| Error::Open)?;
+    let (key, header_nonce) = open_header(keys, header)?;
+    let (nonce, rest) = rest.split_at_checked(NONCE).ok_or(Error::Open)?;
+    let at = rest.len().checked_sub(TAG).ok_or(Error::Open)?;
+    let (data, tag) = rest.split_at_checked(at).ok_or(Error::Open)?;
+    if data.len() > CHUNK {
+        return Err(Error::Open);
+    }
+    let nonce: [u8; NONCE] = nonce.try_into().map_err(|_| Error::Open)?;
+    let tag: [u8; TAG] = tag.try_into().map_err(|_| Error::Open)?;
+    let mut plain = data.to_vec();
+    gcm::open_in_place(&key, &nonce, &aad(0, &header_nonce), &mut plain, &tag)
+        .map_err(|_| Error::Open)?;
+    Ok(plain)
+}
+
 /// A whole stored file in memory, opened: the fuzz door's way in, and the reader of a
 /// small object.
 #[cfg(any(test, feature = "fuzz-door"))]
@@ -470,6 +603,8 @@ pub(crate) fn open_bytes(
         control: &mut go,
         phase: Phase::Validate,
         done: 0,
+        #[cfg(test)]
+        at: std::panic::Location::caller(),
     };
     open_chunks(
         &key,

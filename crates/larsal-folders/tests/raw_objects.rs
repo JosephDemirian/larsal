@@ -304,8 +304,9 @@ fn one_delete_removes_only_its_own_object() {
     );
 }
 
-/// A folder made and removed: its node, its content folder and its backup, and only those
-/// (the shared first level of the path goes only when empty).
+/// A folder made and removed: its node, its content folder and its backup, and only those.
+/// A first level of the content path the make added stays after the delete (the lead's
+/// decision 8, round 9: a folder delete leaves an emptied first-level folder).
 #[test]
 fn a_folder_touches_only_its_own_objects() {
     let fix = built();
@@ -325,6 +326,77 @@ fn a_folder_touches_only_its_own_objects() {
     // Node folder + marker + content folder + backup, and at most a new first level.
     assert!(got.added.len() == 4 || got.added.len() == 5, "{got:?}");
     let undo = fix.change(|f| f.vault.delete_dir(&node).unwrap());
-    assert_eq!(undo.removed, got.added, "exactly what it added");
+    // A first level is "d/XX/": two path parts and its slash.
+    let mut want = got.added.clone();
+    want.retain(|p| !(p.starts_with("d/") && p.len() == 5 && p.ends_with('/')));
+    assert_eq!(
+        undo.removed, want,
+        "exactly what it added, but a first level it made"
+    );
     assert!(undo.added.is_empty() && undo.changed.is_empty());
+}
+
+/// FIL-06.14 in a build with no test seam (round 15, T5 (c)): a reviewed discard removes
+/// one update's finished record through the store's own durable removal, with its real
+/// flush, and changes no object of the folder.
+#[test]
+fn fil06_t14_a_reviewed_discard_changes_no_folder_object() {
+    let fix = built();
+    let node = fix.node("change-me.bin");
+    let base = fix.digest(&node);
+    let saved = fix
+        .vault
+        .update_file(&node, &base, &mut &b"newer"[..], 5, &mut |_, _| true)
+        .unwrap();
+    let item = fix
+        .vault
+        .recovery_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.new == Some(saved.digest))
+        .unwrap();
+    let got = fix.change(|f| {
+        f.vault
+            .recovery_discard(&item.id, item.base, item.new)
+            .unwrap();
+    });
+    assert_eq!(got, Change::default());
+    assert!(
+        fix.vault
+            .recovery_items()
+            .unwrap()
+            .iter()
+            .all(|i| i.id != item.id),
+        "the record is gone"
+    );
+}
+
+/// FIL-06.7 in a build with no test seam (round 15, T5 (c)): a move to a long name whose
+/// last step the system refuses (the source folder is read-only) stops after it made the
+/// new home; the cleanup step puts that home back, with its real flushes: the system's
+/// error, the file where it was, and every object of the folder as it was.
+#[test]
+fn fil06_t07_a_refused_move_puts_its_new_home_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let fix = built();
+    let dir = fix.node("dir");
+    let inner = fix.vault.lookup(&dir, "inner.bin").unwrap().unwrap().node;
+    let before = fix.digest(&inner);
+    let id = fs::read(fix.path.join(format!("{}/dir.c9r", raw(b"", "dir")))).unwrap();
+    let content = fix.path.join(dir_path(&ENC, &MAC, &id));
+    let mode = fs::metadata(&content).unwrap().permissions();
+    fs::set_permissions(&content, fs::Permissions::from_mode(0o500)).unwrap();
+    let got = fix.change(|f| {
+        let out = f.vault.rename(&inner, &f.root, &long_name("moved"));
+        fs::set_permissions(&content, mode).unwrap();
+        assert_eq!(out.err(), Some(larsal_folders::Error::Io));
+    });
+    assert_eq!(got, Change::default());
+    assert_eq!(fix.digest(&inner), before);
+    assert!(
+        fix.vault
+            .lookup(&fix.root, &long_name("moved"))
+            .unwrap()
+            .is_none()
+    );
 }

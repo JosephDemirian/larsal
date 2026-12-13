@@ -311,10 +311,14 @@ fn lock_from_another_thread(c: &Ctx) {
     each_stored(|name| {
         let v = open(c);
         let n = node(&v, name);
-        let done = std::sync::Barrier::new(2);
+        let (done, revoked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|s| {
+            // F-685: Lock All's first step, the revoke, then its wait and wipe; the read goes
+            // on only once the revoke is set: an event, not a sleep.
             let locker = s.spawn(|| {
                 done.wait();
+                v.revoke();
+                revoked.wait();
                 v.lock();
             });
             let mut once = true;
@@ -322,7 +326,7 @@ fn lock_from_another_thread(c: &Ctx) {
                 if once && p == Phase::Write {
                     once = false;
                     done.wait();
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    revoked.wait();
                 }
                 true
             });

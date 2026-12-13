@@ -105,6 +105,10 @@ impl std::error::Error for Error {}
 /// A system error in the user's words: full disk or quota says so, all else is I/O.
 /// The cause stays out of the value (FIL-06.18).
 pub(crate) fn io(e: &io::Error) -> Error {
+    // C1R7-01: a forward store call a revoke refused says the lock.
+    if crate::store::refused(e) {
+        return Error::Locked;
+    }
     match e.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Space,
         _ => Error::Io,

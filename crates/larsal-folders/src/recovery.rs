@@ -4,19 +4,21 @@
 //! ID, digests and state, with a MAC under a derived key: a forged or replaced journal
 //! proves nothing and removes nothing. Clear names exist only in a live session.
 
+use crate::custody::{self, Id, Known, Step};
 use crate::error::{Error, io};
 use crate::keys::MasterKeys;
 use crate::names::{Stored, hex};
+use crate::store::{self, Fwd, Made, Undo};
 use crate::vault::Digest;
 use larsal_crypto::mac;
 use larsal_crypto::secret::SecretString;
-use larsal_platform::macos::{create_in, open_regular_in, remove_in, rename_in};
+use larsal_platform::macos::open_regular_in;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 
 pub(crate) const JOURNAL: &str = "journal";
-const JOURNAL_NEW: &str = "journal.new";
+pub(crate) const JOURNAL_NEW: &str = "journal.new";
 pub(crate) const BASE: &str = "base";
 pub(crate) const NEW: &str = "new";
 const MAX_JOURNAL: u64 = 16_384;
@@ -118,9 +120,15 @@ pub(crate) struct Journal {
     /// For a folder, its own ID; for a rename, what the node is (see `node_is_dir`).
     pub(crate) dir_id: Option<Vec<u8>>,
     pub(crate) node_is_dir: bool,
+    /// For a folder delete: another live folder uses this ID, so only the node goes. The
+    /// ID is still kept, so a resume can read the node it set aside (F-433).
+    pub(crate) shared: bool,
     pub(crate) base: Option<Digest>,
     pub(crate) new: Option<Digest>,
     pub(crate) staging: Option<String>,
+    /// V2 (round 13): for a three-step file move, the digest of the file it moves, read
+    /// before the record: what a resume proves the file by, where it is now.
+    pub(crate) moved: Option<Digest>,
 }
 
 fn kind_text(k: OpKind) -> &'static str {
@@ -178,9 +186,15 @@ fn body_of(j: &Journal) -> String {
     }
     let id = j.dir_id.as_deref().map_or_else(|| "-".to_owned(), hex);
     let _ = writeln!(out, "dir_id={id}\nnode_is_dir={}", u8::from(j.node_is_dir));
+    if j.shared {
+        let _ = writeln!(out, "shared=1");
+    }
     let digest = |d: &Option<Digest>| d.as_ref().map_or_else(|| "-".to_owned(), Digest::hex);
     let _ = writeln!(out, "base={}\nnew={}", digest(&j.base), digest(&j.new));
     let _ = writeln!(out, "staging={}", j.staging.as_deref().unwrap_or("-"));
+    if let Some(moved) = &j.moved {
+        let _ = writeln!(out, "moved={}", moved.hex());
+    }
     out
 }
 
@@ -269,11 +283,18 @@ fn parse_body(body: &str, id: &str) -> Option<Journal> {
         to,
         dir_id,
         node_is_dir: get("node_is_dir")? == "1",
+        // Optional: a record written before F-433 has no such line.
+        shared: get("shared") == Some("1"),
         base: digest_of(get("base")?)?,
         new: digest_of(get("new")?)?,
         staging: match get("staging")? {
             "-" => None,
             s => Some(s.to_owned()),
+        },
+        // Optional: only a three-step file move from round 13 on has such a line.
+        moved: match get("moved") {
+            Some(text) => digest_of(text)?,
+            None => None,
         },
     })
 }
@@ -290,24 +311,109 @@ fn sealed_journal(keys: &MasterKeys, j: &Journal) -> Result<String, Error> {
 pub(crate) struct Record {
     pub(crate) dir: File,
     pub(crate) journal: Journal,
+    /// The identities this call's journal saves made (R1, round 10).
+    pub(crate) saved: Made,
+    /// The identities of the copies this call made: `new`, then `base` (R1, round 10).
+    pub(crate) copies: [std::cell::Cell<Option<Id>>; 2],
 }
 
 impl Record {
-    /// Replaces the journal at once, durably.
-    pub(crate) fn save(&self, keys: &MasterKeys) -> Result<(), Error> {
-        let text = sealed_journal(keys, &self.journal)?;
-        let scratch = OsStr::new(JOURNAL_NEW);
-        let mut file = create_in(&self.dir, scratch, 0o600).map_err(|e| io(&e))?;
-        file.write_all(text.as_bytes()).map_err(|e| io(&e))?;
-        file.sync_all().map_err(|e| io(&e))?;
-        rename_in(&self.dir, scratch, OsStr::new(JOURNAL)).map_err(|e| io(&e))?;
-        self.dir.sync_all().map_err(|e| io(&e))
+    /// A record opened or begun now, with no identity recorded yet.
+    pub(crate) fn new(dir: File, journal: Journal) -> Self {
+        Self {
+            dir,
+            journal,
+            saved: Made::default(),
+            copies: Default::default(),
+        }
     }
 
-    /// Sets the state, then saves.
-    pub(crate) fn set_state(&mut self, keys: &MasterKeys, state: OpState) -> Result<(), Error> {
+    /// The identity this call recorded for its copy or journal file `name`.
+    pub(crate) fn made(&self, name: &str) -> Option<Id> {
+        match name {
+            NEW => self.copies[0].get(),
+            BASE => self.copies[1].get(),
+            JOURNAL => self.saved.journal.get(),
+            JOURNAL_NEW => self.saved.scratch.get(),
+            _ => None,
+        }
+    }
+
+    /// Records the identity of the copy `name` this call made.
+    pub(crate) fn note_copy(&self, name: &str, file: &File) -> Result<(), Error> {
+        let info = larsal_platform::macos::info_of(file).map_err(|e| io(&e))?;
+        let id = Some((info.dev, info.ino));
+        match name {
+            NEW => self.copies[0].set(id),
+            BASE => self.copies[1].set(id),
+            _ => return Err(Error::Io),
+        }
+        Ok(())
+    }
+
+    /// Removes this call's own file `name` of the record, by the identity it recorded
+    /// (R1): a file it never made is not there to go, and one it cannot prove stays.
+    pub(crate) fn remove_own(&self, name: &str) -> Result<(), Error> {
+        match self.made(name) {
+            Some(id) if custody::id_at(&self.dir, OsStr::new(name)).is_some() => custody::step(
+                Undo,
+                &self.dir,
+                OsStr::new(name),
+                Known::node(id),
+                Step::Remove,
+            ),
+            Some(_) => Ok(()),
+            None if custody::id_at(&self.dir, OsStr::new(name)).is_none() => Ok(()),
+            None => Err(Error::Uncertain),
+        }
+    }
+
+    /// Replaces the journal at once, durably: one forward store call, asked once
+    /// (C1R7-01). A refusal changes nothing on disk.
+    #[track_caller]
+    pub(crate) fn save(&self, keys: &MasterKeys, fwd: Fwd<'_>) -> Result<(), Error> {
+        let text = sealed_journal(keys, &self.journal)?;
+        fwd.journal(
+            &self.dir,
+            OsStr::new(JOURNAL_NEW),
+            OsStr::new(JOURNAL),
+            text.as_bytes(),
+            &self.saved,
+        )
+        .map_err(|e| io(&e))
+    }
+
+    /// Sets the state, then saves. A save a revoke refused leaves the state as it was,
+    /// as it is on disk.
+    #[track_caller]
+    pub(crate) fn set_state(
+        &mut self,
+        keys: &MasterKeys,
+        state: OpState,
+        fwd: Fwd<'_>,
+    ) -> Result<(), Error> {
+        let was = self.journal.state;
         self.journal.state = state;
-        self.save(keys)
+        let saved = self.save(keys, fwd);
+        if saved == Err(Error::Locked) {
+            self.journal.state = was;
+        }
+        saved
+    }
+
+    /// The one journal record a stopped or failed call writes (C1R7-01 (d)): Aborted,
+    /// sealed with the key derived from the folder's MAC key, asked nothing.
+    pub(crate) fn seal(&mut self, keys: &MasterKeys) -> Result<(), Error> {
+        self.journal.state = OpState::Aborted;
+        let text = sealed_journal(keys, &self.journal)?;
+        store::seal(
+            &self.dir,
+            OsStr::new(JOURNAL_NEW),
+            OsStr::new(JOURNAL),
+            text.as_bytes(),
+            &self.saved,
+        )
+        .map_err(|e| io(&e))
     }
 }
 
@@ -316,15 +422,21 @@ pub(crate) fn read_journal(
     keys: &MasterKeys,
     dir: &File,
     id: &str,
+    fwd: Fwd<'_>,
 ) -> Result<Option<Journal>, Error> {
     let file = match open_regular_in(dir, OsStr::new(JOURNAL)) {
         Ok(f) => f,
         Err(_) => return Ok(None),
     };
-    let mut text = String::new();
-    if file.take(MAX_JOURNAL).read_to_string(&mut text).is_err() {
-        return Ok(None);
+    let mut bytes = Vec::new();
+    match fwd.read_all(&mut file.take(MAX_JOURNAL), &mut bytes) {
+        Ok(_) => {}
+        Err(e) if store::refused(&e) => return Err(Error::Locked),
+        Err(_) => return Ok(None),
     }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
     let Some((body, tag)) = text.rsplit_once("mac=") else {
         return Ok(None);
     };
@@ -338,7 +450,22 @@ pub(crate) fn read_journal(
     Ok(parse_body(body, id))
 }
 
-/// Removes a leftover journal scratch file of a crash, by the one name it can have.
-pub(crate) fn clear_journal_scratch(dir: &File) {
-    let _ = remove_in(dir, OsStr::new(JOURNAL_NEW));
+/// Removes a leftover journal scratch file of a crash, by the one name it can have, as a
+/// resume's forward work (R1, round 10): through the cleanup step, proven by the identity
+/// of the regular file this look opens in the record's private folder (a crash left no
+/// other record of it). A lock stops the resume at once (C1R7-01 (A)(4)); any other
+/// failure leaves the file, and says so: [`Error::Uncertain`].
+pub(crate) fn clear_journal_scratch(fwd: Fwd<'_>, dir: &File) -> Result<(), Error> {
+    let name = OsStr::new(JOURNAL_NEW);
+    let Ok(file) = open_regular_in(dir, name) else {
+        return Ok(());
+    };
+    let info = larsal_platform::macos::info_of(&file).map_err(|e| io(&e))?;
+    custody::step(
+        fwd,
+        dir,
+        name,
+        Known::node((info.dev, info.ino)),
+        Step::Remove,
+    )
 }

@@ -55,3 +55,10 @@ pub const GCM_INVOCATIONS: u64 = 1 << 32;
 /// Header invocations reserved durably at once (FIL-06.16); what a session does not
 /// use is never given back.
 pub const RESERVE_BLOCK: u64 = 4_096;
+/// The most put backs a stop's list holds (U9, round 12): six, for an update over another
+/// writer's version below it under a shortened name on a volume without the swap call
+/// (three renames, the move of the old version to its conflict name's home and its rename,
+/// and the publish under the shortened name). Measured by the matrix (S5, U6), which
+/// fails when a kind's count passes it or none reaches it. The lock and key-wipe wait
+/// bound and the inventory are stated with it.
+pub const MAX_PUT_BACKS: usize = 6;

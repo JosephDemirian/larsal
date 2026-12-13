@@ -85,7 +85,9 @@ final class ScreenProtection {
     /// Sets one window's sharing type and reads it back (APP-10.6): AppKit's
     /// setter reports no failure, so a window still capturable while capture
     /// is not allowed shows M10-01, once per window. The window stays open.
+    /// No window keeps state or a snapshot for the next launch (C2R3-A).
     func adopt(_ window: NSWindow) {
+        if window.isRestorable { Self.forget(window) }
         let wanted = sharing
         if window.sharingType != wanted { window.sharingType = wanted }
         guard !allowed, window.sharingType != .none, !reported.contains(window) else { return }
@@ -112,6 +114,14 @@ final class ScreenProtection {
         let alert = NSAlert()
         adopt(alert.window)
         return alert
+    }
+
+    /// C2R3-A: macOS keeps nothing of this window for the next launch: no
+    /// restorable state and no snapshot of its content (NSWindowRestoration.h),
+    /// as the main window (FEA-10.19).
+    static func forget(_ window: NSWindow) {
+        window.isRestorable = false
+        window.disableSnapshotRestoration()
     }
 }
 

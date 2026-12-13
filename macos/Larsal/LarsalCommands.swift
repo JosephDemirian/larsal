@@ -113,6 +113,9 @@ struct FileMenuItems: View {
         // FIL-02.1: no vault needs to be open.
         Button("Encrypt File…") { window.openFiles(encrypt: true) }
         Button("Decrypt File…") { window.openFiles(encrypt: false) }
+        // FIL-05.1 (E23-S4): encrypted folders, in their own window, with or without a vault.
+        Button("New Encrypted Folder…") { FolderWindow.open(window, create: true) }
+        Button("Open Encrypted Folder…") { FolderWindow.open(window, create: false) }
     }
 
     /// ⌘S: the entry while the editor is open (the mockup's Save), else

@@ -60,9 +60,10 @@ struct ScreenProtectionTests {
             files: ["ScreenProtection.swift"],
             way: .made),
         Kind(
-            name: "Settings, New Vault, Vault Settings, debug snapshot",
+            name: "Settings, New Vault, Vault Settings, encrypted folders (FIL-05.1), debug snapshot",
             marker: #"ScreenProtection\.shared\.window\("#,
-            files: ["LarsalSettingsWindow.swift", "AuxWindows.swift", "Snapshot.swift"], way: .made),
+            files: ["LarsalSettingsWindow.swift", "AuxWindows.swift", "FolderWindow.swift", "Snapshot.swift"],
+            way: .made),
         Kind(
             name: "Alerts Larsal runs (M09-06, MI05-10, MI05-30, MSG-08-2, INT-04.47's refusals)",
             marker: #"ScreenProtection\.shared\.alert\(\)"#,
@@ -158,6 +159,7 @@ struct ScreenProtectionTests {
                     protection.windows = { [window] }
                     protection.sweep()
                     #expect(window.sharingType == wanted, "\(kind.name)")
+                    #expect(!window.isRestorable, "\(kind.name): no saved state (C2R3-A)")
                 }
             }
         }
@@ -334,5 +336,33 @@ private struct ProbeView: NSViewRepresentable {
     func updateNSView(_ view: FirstFrame, context: Context) {}
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: FirstFrame, context: Context) -> CGSize? {
         CGSize(width: 20, height: 20)
+    }
+}
+
+extension ScreenProtectionTests {
+    /// C2R3-A: macOS keeps no state of a window Larsal makes for the next launch: not
+    /// restorable, no snapshot of its content. An alert's window is not restorable by
+    /// AppKit's own default, so it needs no line here (C1R4-05).
+    @Test("C2R3-A: ScreenProtection.window window not restorable")
+    func noSavedState() {
+        let protection = ScreenProtection()
+        #expect(Self.raw().isRestorable, "AppKit's own default")
+        #expect(
+            !protection.window(Self.frame, style: [.titled]).isRestorable,
+            "ScreenProtection.window window not restorable")
+        // Any window adopt reaches (the list above): no restorable state, no snapshot.
+        let spy = SnapshotSpy(contentRect: Self.frame, styleMask: [.titled], backing: .buffered, defer: true)
+        protection.adopt(spy)
+        #expect(spy.snapshotsOff && !spy.isRestorable, "no snapshot of its content is kept")
+    }
+}
+
+/// C2R3-A: sees `ScreenProtection.forget` turn snapshots off; AppKit has no getter.
+final class SnapshotSpy: NSWindow {
+    private(set) var snapshotsOff = false
+
+    override func disableSnapshotRestoration() {
+        snapshotsOff = true
+        super.disableSnapshotRestoration()
     }
 }

@@ -14,19 +14,27 @@
 use crate::error::{Error, io};
 use crate::keys::MasterKeys;
 use crate::limits::{GCM_INVOCATIONS, RESERVE_BLOCK};
+use crate::store::{self, Fwd};
 use larsal_crypto::mac;
 use larsal_crypto::secret::SecretBytes;
-use larsal_platform::macos::{create_in, open_regular_in, remove_in, rename_in};
+use larsal_platform::macos::open_regular_in;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::Mutex;
+use std::time::Duration;
 
 const COPIES: [&str; 2] = ["ledger.a", "ledger.b"];
 const SCRATCH: &str = "ledger.new";
 const LOCK: &str = "ledger.lock";
 const LABEL: &[u8] = b"larsal-folders ledger v1";
 const MAX_LEDGER: u64 = 256;
+/// How long a reservation waits for another instance's hold of the ledger's lock before
+/// it answers MSG-FOLDER-BUSY: the cap of quit's own wait (C1R8-10).
+const LEDGER_WAIT: Duration = Duration::from_secs(2);
+/// The longest step of that wait: a lock waits at most for one step, one try and one
+/// check (C1R8-10).
+const LEDGER_STEP: Duration = Duration::from_millis(50);
 
 /// What this Mac has counted for one master key. `peer_history_certified` is always
 /// false: local accounting cannot know what other instances or tools did.
@@ -53,16 +61,27 @@ fn text_of(high: u64, key: &SecretBytes) -> Result<String, Error> {
 }
 
 /// `None` for a copy that is missing, `Some(None)` for one that does not prove itself.
-fn read_copy(dir: &File, name: &str, key: &SecretBytes) -> Result<Option<Option<u64>>, Error> {
+/// A read a revoke refused says the lock, never an unproven copy (C1R7-01).
+fn read_copy(
+    fwd: Fwd<'_>,
+    dir: &File,
+    name: &str,
+    key: &SecretBytes,
+) -> Result<Option<Option<u64>>, Error> {
     let file = match open_regular_in(dir, OsStr::new(name)) {
         Ok(f) => f,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) => return Ok(None),
         Err(_) => return Ok(Some(None)),
     };
-    let mut text = String::new();
-    if file.take(MAX_LEDGER).read_to_string(&mut text).is_err() {
-        return Ok(Some(None));
+    let mut bytes = Vec::new();
+    match fwd.read_all(&mut file.take(MAX_LEDGER), &mut bytes) {
+        Ok(_) => {}
+        Err(e) if store::refused(&e) => return Err(Error::Locked),
+        Err(_) => return Ok(Some(None)),
     }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Some(None));
+    };
     // One text per count, "<decimal with no leading zero>\n<lower case hex MAC>\n"; the MAC
     // is checked by larsal-crypto in constant time, and nothing here uses an ordinary
     // equality (the scan in tests::content_rules).
@@ -82,6 +101,42 @@ fn read_copy(dir: &File, name: &str, key: &SecretBytes) -> Result<Option<Option<
     Ok(Some(proven.then_some(high)))
 }
 
+/// Takes the ledger's lock, waiting for another instance's hold at most [`LEDGER_WAIT`] in
+/// steps of at most [`LEDGER_STEP`]. The lock is asked at the top of each try, so a revoke
+/// stops the wait before its next try (C1R8-10, C7); then MSG-FOLDER-LOCKED. A wait that
+/// runs out says MSG-FOLDER-BUSY.
+fn wait_lock(fwd: Fwd<'_>, lock: &File) -> Result<(), Error> {
+    let (mut waited, mut step) = (Duration::ZERO, Duration::from_millis(1));
+    loop {
+        fwd.check().map_err(|e| io(&e))?;
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if waited >= LEDGER_WAIT {
+                    return Err(Error::Busy);
+                }
+                pause(step);
+                waited = waited.saturating_add(step);
+                step = step.saturating_mul(2).min(LEDGER_STEP);
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(&e)),
+        }
+    }
+}
+
+/// One step of the ledger's wait.
+#[cfg(not(test))]
+fn pause(step: Duration) {
+    std::thread::sleep(step);
+}
+
+/// One step of the ledger's wait: test-only, recorded by the seam instead of slept, so
+/// no test of the wait asserts a time (F-439, F-685, F-686).
+#[cfg(test)]
+fn pause(step: Duration) {
+    crate::seam::ledger_step(step);
+}
+
 impl Budget {
     pub(crate) fn new(dir: File) -> Self {
         Self {
@@ -90,24 +145,32 @@ impl Budget {
         }
     }
 
-    fn write_copy(&self, name: &str, text: &str) -> Result<(), Error> {
+    /// One copy: each of its store calls asked, so a revoke stops it at the next one; a
+    /// copy left half way is the scratch name, which the next write removes, and the
+    /// higher proven copy still wins.
+    fn write_copy(&self, fwd: Fwd<'_>, name: &str, text: &str) -> Result<(), Error> {
         let scratch = OsStr::new(SCRATCH);
         // A file left by a crash here is only ever our own: this name is private.
-        let _ = remove_in(&self.dir, scratch);
-        let mut file = create_in(&self.dir, scratch, 0o600).map_err(|e| io(&e))?;
-        file.write_all(text.as_bytes()).map_err(|e| io(&e))?;
-        file.sync_all().map_err(|e| io(&e))?;
-        rename_in(&self.dir, scratch, OsStr::new(name)).map_err(|e| io(&e))?;
-        self.dir.sync_all().map_err(|e| io(&e))
+        match fwd.remove(&self.dir, scratch) {
+            Err(e) if store::refused(&e) => return Err(Error::Locked),
+            _ => {}
+        }
+        let mut file = fwd.create(&self.dir, scratch, 0o600).map_err(|e| io(&e))?;
+        fwd.write(&mut file, text.as_bytes()).map_err(|e| io(&e))?;
+        fwd.sync(&file).map_err(|e| io(&e))?;
+        fwd.rename(&self.dir, scratch, OsStr::new(name))
+            .map_err(|e| io(&e))?;
+        fwd.sync(&self.dir).map_err(|e| io(&e))
     }
 
-    /// Under the lock file: the highest proven count, or [`Error::Budget`] when no copy
+    /// Under the lock file, waited for at most 2 s with the lock asked before each try
+    /// (C1R8-10): the highest proven count, or [`Error::Budget`] when no copy
     /// proves itself but one exists.
-    fn locked_high(&self, key: &SecretBytes) -> Result<(File, u64), Error> {
+    fn locked_high(&self, fwd: Fwd<'_>, key: &SecretBytes) -> Result<(File, u64), Error> {
         let lock = match open_regular_in(&self.dir, OsStr::new(LOCK)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match create_in(&self.dir, OsStr::new(LOCK), 0o600) {
+                match fwd.create(&self.dir, OsStr::new(LOCK), 0o600) {
                     Ok(f) => f,
                     // Another instance made it first.
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -118,9 +181,12 @@ impl Budget {
             }
             Err(_) => return Err(Error::Budget),
         };
-        lock.lock().map_err(|e| io(&e))?;
+        wait_lock(fwd, &lock)?;
         let [a, b] = COPIES;
-        let (a, b) = (read_copy(&self.dir, a, key)?, read_copy(&self.dir, b, key)?);
+        let (a, b) = (
+            read_copy(fwd, &self.dir, a, key)?,
+            read_copy(fwd, &self.dir, b, key)?,
+        );
         let high = match (a, b) {
             (None, None) => 0,
             (Some(None) | None, Some(None)) | (Some(None), None) => return Err(Error::Budget),
@@ -130,21 +196,24 @@ impl Budget {
     }
 
     /// Takes one invocation, before any encryption. Reserves the next block durably when
-    /// the one held is used up: first both copies say so, then the first use.
-    pub(crate) fn take(&self, keys: &MasterKeys) -> Result<(), Error> {
+    /// the one held is used up: first both copies say so, then the first use. The
+    /// reservation asks the lock first, and each of its store calls asks again
+    /// (C1R7-01).
+    pub(crate) fn take(&self, keys: &MasterKeys, fwd: Fwd<'_>) -> Result<(), Error> {
         let mut held = self.held.lock().map_err(|_| Error::Budget)?;
         if held.0 >= held.1 {
+            fwd.check().map_err(|e| io(&e))?;
             let key = keys.derived(LABEL)?;
-            let (lock, high) = self.locked_high(&key)?;
+            let (lock, high) = self.locked_high(fwd, &key)?;
             let end = high.saturating_add(RESERVE_BLOCK).min(GCM_INVOCATIONS);
             if end <= high {
                 return Err(Error::Budget);
             }
             let text = text_of(end, &key)?;
             let [a, b] = COPIES;
-            self.write_copy(a, &text)?;
+            self.write_copy(fwd, a, &text)?;
             crate::seam::hit("budget.after_first_copy")?;
-            self.write_copy(b, &text)?;
+            self.write_copy(fwd, b, &text)?;
             drop(lock);
             *held = (high, end);
         }
@@ -152,9 +221,9 @@ impl Budget {
         Ok(())
     }
 
-    pub(crate) fn report(&self, keys: &MasterKeys) -> Result<BudgetReport, Error> {
+    pub(crate) fn report(&self, keys: &MasterKeys, fwd: Fwd<'_>) -> Result<BudgetReport, Error> {
         let key = keys.derived(LABEL)?;
-        let (_lock, high) = self.locked_high(&key)?;
+        let (_lock, high) = self.locked_high(fwd, &key)?;
         Ok(BudgetReport {
             reserved: high,
             limit: GCM_INVOCATIONS,
@@ -168,8 +237,8 @@ impl Budget {
         let key = keys.derived(LABEL)?;
         let text = text_of(high, &key)?;
         let [a, b] = COPIES;
-        self.write_copy(a, &text)?;
-        self.write_copy(b, &text)?;
+        self.write_copy(Fwd::setup(), a, &text)?;
+        self.write_copy(Fwd::setup(), b, &text)?;
         *self.held.lock().map_err(|_| Error::Budget)? = (0, 0);
         Ok(())
     }

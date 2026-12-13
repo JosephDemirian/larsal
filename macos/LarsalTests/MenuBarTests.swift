@@ -25,6 +25,8 @@ enum MenuCard {
                 ("Import…", ""), ("Export", ""),
                 // FIL-02.1 (E22-S4): no vault needs to be open.
                 ("-", ""), ("Encrypt File…", ""), ("Decrypt File…", ""),
+                // FIL-05.1 (E23-S4): encrypted folders, with or without a vault.
+                ("New Encrypted Folder…", ""), ("Open Encrypted Folder…", ""),
             ]
         ),
         (

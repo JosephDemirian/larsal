@@ -42,6 +42,10 @@ larsal-core = { workspace = true }
 larsal-crypto = { workspace = true }
 # E22-S4: Encrypt File and Decrypt File (FIL-02), in files.rs.
 larsal-files = { workspace = true }
+# E23-S4: encrypted folders in the Mac app (FIL-05), in folders.rs. larsal-folders
+# installs no allocator: this crate's zeroing allocator wipes its buffers, the scrypt
+# working blocks included.
+larsal-folders = { workspace = true }
 larsal-format = { workspace = true }
 # F-107: hardware keys in unlock and save (INT-07, E10-S1).
 larsal-hwkey = { workspace = true }
@@ -80,3 +84,7 @@ larsal-files = { workspace = true, features = ["test-volume"] }
 # E24-S3d (OD-01): every test that turns Larsal's agent on passes the simulated
 # authenticator (`Session::set_ssh_security_keys`); never in a product build.
 larsal-hwkey = { workspace = true, features = ["test-fido-sim"] }
+# E23-S4: the folder tests hold larsal-folders' cleanup of a cancelled write until they
+# read the cancel's answer (F-436), and count the preflight's folder reads (C1R2-04);
+# never in a product build.
+larsal-folders = { workspace = true, features = ["test-tidy-gate", "test-counts"] }

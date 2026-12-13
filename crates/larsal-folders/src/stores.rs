@@ -3,7 +3,8 @@
 //! proven private when opened; only names this crate made are ever looked at in them.
 
 use crate::error::{Error, io};
-use larsal_platform::macos::{effective_uid, has_acl, ignores_ownership, make_dir_in, open_dir_in};
+use crate::store::{Fwd, setup};
+use larsal_platform::macos::{effective_uid, has_acl, ignores_ownership, open_dir_in};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -36,9 +37,10 @@ pub(crate) fn check_private(dir: &File) -> Result<(), Error> {
 }
 
 /// `name` in `parent`: made if missing, opened with no link followed, proven private.
+/// Before a session exists, so nothing is asked.
 pub(crate) fn private_child(parent: &File, name: &str) -> Result<File, Error> {
     let os = OsStr::new(name);
-    match make_dir_in(parent, os, 0o700) {
+    match Fwd::setup().mkdir(parent, os, 0o700) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io(&e)),
@@ -55,9 +57,8 @@ impl Stores {
     /// [`Error::Input`] for a link, anything but a folder, another owner, another mode,
     /// an access list or a volume that ignores ownership.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        match std::fs::create_dir(path) {
-            Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE))
-                .map_err(|e| io(&e))?,
+        match setup::make_private(path, PRIVATE) {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(io(&e)),
         }

@@ -1279,6 +1279,8 @@ impl Session {
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
+        // FIL-05.14: a folder this vault's password opened locks with it.
+        crate::folders::lock_from(self, vault);
         let mut state = self.state();
         let shown = state.shown;
         let slot = state.slot(vault)?;
@@ -1305,6 +1307,8 @@ impl Session {
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
+        // FIL-05.14: every encrypted folder locks too.
+        crate::folders::lock_all(self);
         let mut state = self.state();
         let shown = state.shown;
         let notices: Vec<_> = state
@@ -1368,6 +1372,8 @@ impl Session {
         self.drop_generated();
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
+        // FIL-05.14: a folder this vault's password opened locks with it.
+        crate::folders::lock_from(self, vault);
         let mut state = self.state();
         let at = state
             .slots

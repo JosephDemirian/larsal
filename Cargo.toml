@@ -54,6 +54,8 @@ larsal-sync = { path = "crates/larsal-sync" }
 larsal-qr = { path = "crates/larsal-qr" }
 # E22-S3: file encryption; larsal-ffi from E22-S4 (files.rs).
 larsal-files = { path = "crates/larsal-files" }
+# E23-S3: encrypted folders; larsal-ffi from E23-S4 (folders.rs).
+larsal-folders = { path = "crates/larsal-folders" }
 aes = "=0.9.3"
 cbc = { version = "=0.2.1", default-features = false }
 chacha20 = "=0.10.2"
