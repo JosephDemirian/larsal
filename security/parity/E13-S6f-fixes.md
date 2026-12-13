@@ -209,7 +209,7 @@ Date: 2026-10-29 (the runs took place from 05:57 to 06:40 on 2026-10-30 by the M
   ```
   After TERM it also held `"state.open_at_quit": [a, b, c]` and `"state.last_active": ".../a.larsalvault"`, so the shown vault stayed A. The file is mode 0600.
 - **Probes** (my module in the private copy, `cargo test -p larsal-ffi --features net --lib -- verify_e13s6f`, all ok):
-  - **Device rule on this Mac** (host name `Josephs-MacBook-Pro.local`). `IfDevice = "other-mac, !JOSEPHS-MACBOOK-PRO.LOCAL"` is not opened. `"!other-mac, <host>"` opens and unlocks.
+  - **Device rule on this Mac** (host name `[host].local`). `IfDevice = "other-mac, ![HOST].LOCAL"` is not opened. `"!other-mac, <host>"` opens and unlocks.
   - **LD-97.** An AutoOpen group carrying the share key opens nothing and shows no banner.
   - **Loop.** A opens B and B opens A. The run ends with 2 vaults open.
   - **Failures.**

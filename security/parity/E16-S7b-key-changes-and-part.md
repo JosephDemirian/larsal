@@ -81,7 +81,7 @@ The page's other rows were read at 91a7377 and not run again. They rest on files
 
 | Item | Result |
 |---|---|
-| Clone | `file:///Users/josephilhan/Documents/Code/larsal`, no hardlinks; candidate-m16 and candidate-m21 fetched; checked out at 91a7377. `git fsck` is clean, and 12618 tracked files hash equal to HEAD's blobs (`identity.txt`) |
+| Clone | `file:///Users/[account]/Documents/Code/larsal`, no hardlinks; candidate-m16 and candidate-m21 fetched; checked out at 91a7377. `git fsck` is clean, and 12618 tracked files hash equal to HEAD's blobs (`identity.txt`) |
 | First pass's commits | `5ab6374` (the story) and `3c3bb9c` (its tables, the first pass's commit; parent 5ab6374, tree `dec8ae84`). Round 5's fix.patch `bfea2fc7…` on `d6179b1` still writes tree `399e3018`. 17 of its 21 paths are blob-equal; the 4 moved files carry the story's 18, 14, 337 and 142 changed lines, equal and in order (`r5-identity.txt`) |
 | Round 6 | `1130d94`, parent 3c3bb9c: `git diff --binary` is byte-equal to round 6's fix.patch (SHA-256 `b26a8434…`, 1000 bytes), and applying it to 3c3bb9c writes tree `19f07f9f`. It changes only `crates/larsal-ffi/src/sync/tests.rs`: line 4059 becomes `KeyChange::new("t13-ld264")`, and `restart()`'s spare folder takes the restarted Mac's folder name (lines 4856 to 4859). Both round 6 Checkers: APPROVE_EXACT_CANDIDATE (C1-REPORT.md `23a5eb65…`, C2-REPORT.md `f51b9549…`) |
 | Its tables | `ecd621f` changes only pins.json: `reviewed_commit` becomes 1130d94, the words of `reviews."E16-S7b"` change, and the `crates/larsal-ffi` pin of 31 rows moves from `90832dea` to `c44d4b6d`, which is its object at 1130d94. No other pin moves (`tables-r6.txt`) |

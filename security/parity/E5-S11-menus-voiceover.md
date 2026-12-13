@@ -279,7 +279,7 @@ Each mutant is applied to the copy by a script outside the project (`/tmp/e5s11y
 6. OCR, then `compare.mjs menubar` and `compare.mjs states` in the copy (Part A rows).
 7. `/tmp/e5s11y-verify3-mut.sh M1 M2 M12 M8 M9 M3 M4 M5 M6 M7 M10 M11`: Part D.
 8. FEA-01.34 and F-069 alone in the copy: `-only-testing:"LarsalTests/ScreenTests/searchSpeed()"` → `FEA-01.34 search worst: 0.023230916 seconds before rating, 0.036256958 seconds after rating`, `✔ … passed`. `-only-testing:"LarsalTests/ShownPasswordFieldTests/shownPasswordNoUndo()"` → `✘ … failed … with 1 issue` (ShownPasswordFieldTests.swift:57; another story's F-069 work, Advisory 4).
-9. `swift format lint --strict --recursive macos` → exit 0, no output. `scripts/install-swiftlint.sh --path` → `/Users/josephilhan/.local/share/swiftlint/0.65.1/swiftlint`, version `0.65.1`. `swiftlint lint --strict --quiet` in macos/ → exit 0, no output.
+9. `swift format lint --strict --recursive macos` → exit 0, no output. `scripts/install-swiftlint.sh --path` → `/Users/[account]/.local/share/swiftlint/0.65.1/swiftlint`, version `0.65.1`. `swiftlint lint --strict --quiet` in macos/ → exit 0, no output.
 10. `scripts/check-names.sh` after writing this file and the status line → `names: PASS (3166 files scanned, 16 vault files name-only)`.
 
 Cleanup: I removed /tmp/e5s11y-verify3-copy (with the driver, its target, larsal-shots and parity reports), -dd, -orig, -proof, the -M*.log, -build*.log, -drv*.log, -diag*.log, -full.log, -fea.log, -f069.log, -base.log, -fmt.log and -lint.log files, -mut.py, -mut.sh and -round3.md. /tmp/parity-tools is shared and not mine, so I left it. No process I started is still running.

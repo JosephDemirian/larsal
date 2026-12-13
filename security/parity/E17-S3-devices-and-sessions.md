@@ -53,7 +53,7 @@ The lead's rulings, checked against the code at 177cf9c: (1) scope: no macos/ pa
 
 ## Verify's own runs
 
-Private clone `file:///Users/josephilhan/Documents/Code/larsal` (`--no-hardlinks`), candidate-m36 fetched, 177cf9c checked out; at the end HEAD is still 177cf9c and the clone is clean. The edits ran in a private copy of it (rsync without .git and target), each put back and its SHA-256 checked; at the end the copy equals the clone (`diff -rq` exit 0). Built under the e16s7b compile.sb profile with only the root changed, cargo offline, `--locked`, 3 jobs, nice 10, CARGO_HOME empty at start; tests under run-key.sb with a private HOME and TMPDIR. Each heavy step waited while BUSY-native or HOLD-native-quiet existed: the first waited 360 s for another run's native lane (09:12 to 09:18). Power at every step: on AC, 100%, charged, powermode 0; load 2.5 to 4.7.
+Private clone `file:///Users/[account]/Documents/Code/larsal` (`--no-hardlinks`), candidate-m36 fetched, 177cf9c checked out; at the end HEAD is still 177cf9c and the clone is clean. The edits ran in a private copy of it (rsync without .git and target), each put back and its SHA-256 checked; at the end the copy equals the clone (`diff -rq` exit 0). Built under the e16s7b compile.sb profile with only the root changed, cargo offline, `--locked`, 3 jobs, nice 10, CARGO_HOME empty at start; tests under run-key.sb with a private HOME and TMPDIR. Each heavy step waited while BUSY-native or HOLD-native-quiet existed: the first waited 360 s for another run's native lane (09:12 to 09:18). Power at every step: on AC, 100%, charged, powermode 0; load 2.5 to 4.7.
 
 | Run | Result |
 |---|---|

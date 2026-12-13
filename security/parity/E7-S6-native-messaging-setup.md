@@ -72,7 +72,7 @@ Each check's tests are named with their result in the run of record (lane: W wor
 
 ## Verify's own runs
 
-Private clone `file:///Users/josephilhan/Documents/Code/larsal` (`--no-hardlinks`), candidate-m25 fetched, 0153a8b checked out, the approved bundle's head f21fe6c fetched; a git worktree of the clone at 0153a8b (mut/tree) for builds, runs and mutants; HEAD unchanged at the end and the worktree clean (`git status --porcelain` empty after every mutant). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at start (the repository vendors every crate). Tests run under run-key.sb with TMPDIR `<root>/run/tmp/`, LARSAL_TEST_HIDDEN=1 and LARSAL_TEST_INSTANCE_DIR `<root>/run/instance`, 3 test threads. Each build and each batch started only once neither BUSY-native nor HOLD-native-quiet was present: the build waited 16 polls (21:04:31 to 21:12:31) for another root's native mark.
+Private clone `file:///Users/[account]/Documents/Code/larsal` (`--no-hardlinks`), candidate-m25 fetched, 0153a8b checked out, the approved bundle's head f21fe6c fetched; a git worktree of the clone at 0153a8b (mut/tree) for builds, runs and mutants; HEAD unchanged at the end and the worktree clean (`git status --porcelain` empty after every mutant). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at start (the repository vendors every crate). Tests run under run-key.sb with TMPDIR `<root>/run/tmp/`, LARSAL_TEST_HIDDEN=1 and LARSAL_TEST_INSTANCE_DIR `<root>/run/instance`, 3 test threads. Each build and each batch started only once neither BUSY-native nor HOLD-native-quiet was present: the build waited 16 polls (21:04:31 to 21:12:31) for another root's native mark.
 
 | Run | Result |
 |---|---|

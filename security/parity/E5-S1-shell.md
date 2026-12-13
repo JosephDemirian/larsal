@@ -37,7 +37,7 @@ app pid 33713 alive: yes
 33782  1 Tue Oct 27 14:34:22 2026  .../com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent
 == lsof -nP -p <pid>, counted:
 pid 33713 (larsal-desktop): fds=54 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=1
-larsal-deskt 33713 josephilhan    4u  unix 0xa12bcaa28f0fedc5  0t0  ->0xa76f71f3e7a72a82
+larsal-deskt 33713 [account]    4u  unix 0xa12bcaa28f0fedc5  0t0  ->0xa76f71f3e7a72a82
 pid 33780 (com.apple.WebKit.GPU): fds=22 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=0
 pid 33781 (com.apple.WebKit.Networking): fds=13 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=0
 pid 33782 (com.apple.WebKit.WebContent): fds=18 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=0

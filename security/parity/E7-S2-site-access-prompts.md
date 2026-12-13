@@ -380,7 +380,7 @@ The exact words, each with its anchor quoted as it stands on 91a7377, are in the
 
 ## Evidence
 
-Verify's root: /private/tmp/larsal-e7s2v3-cqhvQUNx (mode 0700; it does not last). Copies: /Users/josephilhan/Documents/Code/larsal-checkpoints/resume-2026-11-06/builds/e7s2-verify-r2/v3/ (the same relative paths). FINAL-SEAL-pre.json in the root lists the SHA-256 of every evidence file. The root lost its files on 2026-11-22; phase two found all 1138 sealed files, each with its sealed SHA-256, in the v3/ copy.
+Verify's root: /private/tmp/larsal-e7s2v3-cqhvQUNx (mode 0700; it does not last). Copies: /Users/[account]/Documents/Code/larsal-checkpoints/resume-2026-11-06/builds/e7s2-verify-r2/v3/ (the same relative paths). FINAL-SEAL-pre.json in the root lists the SHA-256 of every evidence file. The root lost its files on 2026-11-22; phase two found all 1138 sealed files, each with its sealed SHA-256, in the v3/ copy.
 
 | File | What | SHA-256 |
 |---|---|---|

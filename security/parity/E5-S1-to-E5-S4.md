@@ -95,9 +95,9 @@ codesign --verify --deep --strict: valid on disk; satisfies its Designated Requi
 
 ```
 -rw-------  app.larsal.desktop-debug.lock
-srw-------  app.larsal.desktop-debug.sock      socket mode: srw------- josephilhan; folder: drwx------
+srw-------  app.larsal.desktop-debug.sock      socket mode: srw------- [account]; folder: drwx------
 lsof -nP -p 44289: fds=29 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=1
-  Larsal 44289 josephilhan 4u unix 0xa8c69fba54425307 0t0 /tmp/verify-e5/inst-debug/app.larsal.desktop-debug.sock
+  Larsal 44289 [account] 4u unix 0xa8c69fba54425307 0t0 /tmp/verify-e5/inst-debug/app.larsal.desktop-debug.sock
 lsof -nP -a -i -p 44289 (any internet socket): (empty)
 netstat tcp/udp lines naming pid 44289: (none)
 netstat -anv -f unix: a8c69fba54425307 stream … Larsal:44289 … /tmp/verify-e5/inst-debug/app.larsal.desktop-debug.sock
@@ -106,9 +106,9 @@ netstat -anv -f unix: a8c69fba54425307 stream … Larsal:44289 … /tmp/verify-e
 **Release primary, held at the F06 prompt.** It runs from step 7 (lock and listener) and has not reached step 10 (window). It uses the real per-user folder from the OS.
 
 ```
-socket: srw------- … /var/folders/95/…/T/app.larsal.desktop.sock; folder: drwx------ josephilhan
+socket: srw------- … /var/folders/95/…/T/app.larsal.desktop.sock; folder: drwx------ [account]
 lsof -nP -p 85845: fds=9 IPv4=0 IPv6=0 TCP=0 UDP=0 LISTEN=0 unix=1
-  Larsal 85845 josephilhan 4u unix 0x80e0dfe57a9efc85 0t0 /var/folders/95/…/T/app.larsal.desktop.sock
+  Larsal 85845 [account] 4u unix 0x80e0dfe57a9efc85 0t0 /var/folders/95/…/T/app.larsal.desktop.sock
 lsof -nP -a -i -p 85845: (empty)      netstat tcp/udp naming pid 85845: (none)
 ```
 

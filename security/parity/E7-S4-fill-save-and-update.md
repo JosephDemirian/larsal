@@ -82,7 +82,7 @@ Each check's tests are named with their result in the run of record (lane: W wor
 
 ## Verify's own runs
 
-Private clone `file:///Users/josephilhan/Documents/Code/larsal` (`--no-hardlinks`), candidate-m31 fetched and bac39d2 checked out (source/); a second clone at 2827e02 for the patch proof (apply/); a third at bac39d2 for builds, runs and mutants (probe/), clean at the start and after every chunk (`git status --porcelain` empty). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at start (the repository vendors every crate). Tests run under run-key.sb with `env -i`, TMPDIR `<root>/run/tmp/`, LARSAL_TEST_HIDDEN=1 and LARSAL_TEST_INSTANCE_DIR `<root>/run/instance`. Each build and each batch started only once neither BUSY-native nor HOLD-native-quiet was present (scripts/marks.sh, 30 s polls, at most 75 minutes).
+Private clone `file:///Users/[account]/Documents/Code/larsal` (`--no-hardlinks`), candidate-m31 fetched and bac39d2 checked out (source/); a second clone at 2827e02 for the patch proof (apply/); a third at bac39d2 for builds, runs and mutants (probe/), clean at the start and after every chunk (`git status --porcelain` empty). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at start (the repository vendors every crate). Tests run under run-key.sb with `env -i`, TMPDIR `<root>/run/tmp/`, LARSAL_TEST_HIDDEN=1 and LARSAL_TEST_INSTANCE_DIR `<root>/run/instance`. Each build and each batch started only once neither BUSY-native nor HOLD-native-quiet was present (scripts/marks.sh, 30 s polls, at most 75 minutes).
 
 | Step | Time (2026-12-06) | Result |
 |---|---|---|
@@ -135,7 +135,7 @@ None blocks this story. E7-S6b (the URL scheme) edits none of these files, so ev
 
 ## Evidence
 
-Checkpoint paths are under /Users/josephilhan/Documents/Code/larsal-checkpoints/resume-2026-11-06/; Verify's under its root /private/tmp/larsal-m31v-e7s4-el8l55jF/. proof/mutants-*.json hold each mutant's change, line, build exit, tests run and red, and its restore; logs/mutants/ holds each mutant's test output (52 files).
+Checkpoint paths are under /Users/[account]/Documents/Code/larsal-checkpoints/resume-2026-11-06/; Verify's under its root /private/tmp/larsal-m31v-e7s4-el8l55jF/. proof/mutants-*.json hold each mutant's change, line, build exit, tests run and red, and its restore; logs/mutants/ holds each mutant's test output (52 files).
 
 | Kind | File | SHA-256 |
 |---|---|---|

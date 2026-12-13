@@ -90,7 +90,7 @@ Run 1 runs every flow its base holds (flows.tsv, 10 rows): sign-up with the Reco
 
 ## Verify's own runs
 
-Private clone of `file:///Users/josephilhan/Documents/Code/larsal`, candidate-m33 fetched, 0c19050 checked out (HEAD unchanged at the end, no file left changed). Built under compile.sb with only the root paths changed, cargo offline, `--locked`, at most 3 jobs, CARGO_HOME empty. Tests under run-key.sb. Each heavy step waited while BUSY-native or HOLD-native-quiet existed (30 s polls, at most 75 minutes; proof/waits.log). Mutants only in the private copy mut/source with its own target.
+Private clone of `file:///Users/[account]/Documents/Code/larsal`, candidate-m33 fetched, 0c19050 checked out (HEAD unchanged at the end, no file left changed). Built under compile.sb with only the root paths changed, cargo offline, `--locked`, at most 3 jobs, CARGO_HOME empty. Tests under run-key.sb. Each heavy step waited while BUSY-native or HOLD-native-quiet existed (30 s polls, at most 75 minutes; proof/waits.log). Mutants only in the private copy mut/source with its own target.
 
 | Run | Result |
 |---|---|

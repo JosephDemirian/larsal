@@ -119,13 +119,13 @@ In the full run, and in `-only-testing:LarsalTests/SshKeyUseTests`: ✔ "LD-213 
 [vfy] Larsal's socket ssh-add -l: 256 SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc demo@app (ED25519)
 [vfy] ssh-keygen -lf k1e: 256 SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc no comment (ED25519)
 [vfy] stat:
-drwx------ 700 josephilhan /tmp/e9s1-26158-va20/Larsal
-srw------- 600 josephilhan /tmp/e9s1-26158-va20/Larsal/agent.sock
+drwx------ 700 [account] /tmp/e9s1-26158-va20/Larsal
+srw------- 600 [account] /tmp/e9s1-26158-va20/Larsal/agent.sock
 [vfy] ssh_agent_info: Some(SshAgentInfo { socket: "/tmp/e9s1-26158-va20/Larsal/agent.sock", setup_line: "IdentityAgent \"/tmp/e9s1-26158-va20/Larsal/agent.sock\"", error: None })
 [vfy] sshd: pid 26177 on 127.0.0.1:52511
 [vfy] question (ssh, allow=true): SshQuestion { id: 1, heading: "Allow a program to use “Server root · web-01”?", text: "A program wants to sign in to web01.example with this key." }
 [vfy] ssh with allow=true: ok=true out="signed-in"
-[vfy] ssh with allow=false: ok=false out="josephilhan@127.0.0.1: Permission denied (publickey)."
+[vfy] ssh with allow=false: ok=false out="[account]@127.0.0.1: Permission denied (publickey)."
 [vfy] session-bind reply: [6]
 [vfy] LD-203 (2) plain data: A program wants to sign with this key.
 [vfy] LD-203 (2) publickey sign-in, bound session: A program wants to sign in to db.example with this key.
@@ -329,8 +329,8 @@ The vault holds four entries: "Att key" (K1 protected, attachment, remove-on-loc
 [verify] Larsal's socket ssh-add -l: 256 SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc demo@app (ED25519)
 [verify] ssh-keygen -lf k1e.pub: 256 SHA256:R3aMsbAq88Fv8wlNcuy3oN+ZIl7yqPd3lRkAP/AP+uc demo@app (ED25519)
 [verify] stat:
-drwx------ 700 josephilhan /tmp/e9s1-61437-va20/Larsal
-srw------- 600 josephilhan /tmp/e9s1-61437-va20/Larsal/agent.sock
+drwx------ 700 [account] /tmp/e9s1-61437-va20/Larsal
+srw------- 600 [account] /tmp/e9s1-61437-va20/Larsal/agent.sock
 [verify] ssh_agent_info: Some(SshAgentInfo { socket: "/tmp/e9s1-61437-va20/Larsal/agent.sock", setup_line: "IdentityAgent \"/tmp/e9s1-61437-va20/Larsal/agent.sock\"", error: None })
 [verify] sshd: pid 61701 on 127.0.0.1:65047
 [verify] ssh -G: ["identityagent /tmp/e9s1-61437-va20/Larsal/agent.sock", "identityfile none", "globalknownhostsfile /dev/null", "userknownhostsfile /tmp/e9s1-61437-va20/ssh_known"]; any .ssh path: false

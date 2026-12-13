@@ -57,8 +57,8 @@ Signals inside the files:
 
 ## Leak check
 
-- `strings -a <file> | grep -cE '/Users/|josephilhan|e14s4|larsal-repro|/tmp/|/private/|verify-a|longer-path'` gave 0 for `larsal` and Larsal in both runs. For `liblarsal_ffi.a` it gave 1 in both runs, a false positive: the hit is `/cargo/registry/src/index.crates.io-…/serde_core-1.0.229/src/private/doc.rs`, a file inside that crate.
-- `grep -rlaE 'josephilhan|/Users/|e14s4|larsal-repro|longer-path'` over each whole output folder, excluding `xcodebuild.log` and `BUILDINFO`, gave 0 files. BUILDINFO records `Build path: /private/tmp/larsal-repro` on purpose, as Debian's `.buildinfo` does.
+- `strings -a <file> | grep -cE '/Users/|[account]|e14s4|larsal-repro|/tmp/|/private/|verify-a|longer-path'` gave 0 for `larsal` and Larsal in both runs. For `liblarsal_ffi.a` it gave 1 in both runs, a false positive: the hit is `/cargo/registry/src/index.crates.io-…/serde_core-1.0.229/src/private/doc.rs`, a file inside that crate.
+- `grep -rlaE '[account]|/Users/|e14s4|larsal-repro|longer-path'` over each whole output folder, excluding `xcodebuild.log` and `BUILDINFO`, gave 0 files. BUILDINFO records `Build path: /private/tmp/larsal-repro` on purpose, as Debian's `.buildinfo` does.
 - The crate paths left in the binaries for panic messages read `/cargo/registry/src/…` and `/rustc/<commit>/…`, the fixed names of LD-222.
 
 ## Bill of materials against cargo metadata

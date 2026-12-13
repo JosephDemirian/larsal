@@ -40,7 +40,7 @@ The guarded tool ran the full check of f9c45cc once, from the lead's tool copy a
 | APP-09 | 18 passed, 0 failed |
 | Docs | 18 passed, 0 failed, 23 result lines |
 | Fuzz | 31 routes, all exit zero, fewest runs 2487, no new route |
-| Test names | Baseline `/Users/josephilhan/Documents/Code/larsal-checkpoints/resume-2026-11-06/test-names-ed97e9c.json` (SHA-256 `c193f11e6586618b74bb637584f52e670011be7455a6cb767321b6ba3f93d465`, made from ed97e9c). 5100 compared, **0 lost**, 0 newly ignored, 0 waived, 0 new. `test-names.json` holds 5100 names: 4999 ok, 101 ignored |
+| Test names | Baseline `/Users/[account]/Documents/Code/larsal-checkpoints/resume-2026-11-06/test-names-ed97e9c.json` (SHA-256 `c193f11e6586618b74bb637584f52e670011be7455a6cb767321b6ba3f93d465`, made from ed97e9c). 5100 compared, **0 lost**, 0 newly ignored, 0 waived, 0 new. `test-names.json` holds 5100 names: 4999 ok, 101 ignored |
 | Crash reports | 4 new, all on purpose (the guard's prompt and guard children); own and not on purpose: none |
 | Limits the run states | Yanked status not proven for 11 crates (the index is offline): aes-kw, aes-siv, bech32, chacha20poly1305, cmac, dbl, hpke, httpdate, scrypt, x25519-dalek, zeroize_derive. Advisories 1395, newest 2026-10-30 |
 | What it does not run | The extension's suites (no lane in scripts/guarded) and the `test_larsal` example (built by `cargo test` as an example, never run). So 0 new names: none of this story's tests is in the run of record. Verify ran them, below |

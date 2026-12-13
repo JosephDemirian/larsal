@@ -39,7 +39,7 @@ Started by the lead at 14:20:42; root `/private/tmp/larsal-gc-b5bfaca-JqK2`, too
 | APP-09 | 18 passed, 0 failed |
 | Docs | 18 passed, 0 failed, 23 result lines |
 | Fuzz | 32 routes, all exit zero, fewest runs 1192, no new route |
-| Test names | Baseline `/Users/josephilhan/Documents/Code/larsal-checkpoints/resume-2026-11-06/test-names-e2c32e1.json` (SHA-256 `d0d748ebe1ecc1a62dddcff62300eab3a9c2ca883abfaca96918974fd890767cf`, made from e2c32e1). 5700 compared, **0 lost**, 0 newly ignored, 0 waived, 0 new. `test-names.json` holds 5700 names |
+| Test names | Baseline `/Users/[account]/Documents/Code/larsal-checkpoints/resume-2026-11-06/test-names-e2c32e1.json` (SHA-256 `d0d748ebe1ecc1a62dddcff62300eab3a9c2ca883abfaca96918974fd890767cf`, made from e2c32e1). 5700 compared, **0 lost**, 0 newly ignored, 0 waived, 0 new. `test-names.json` holds 5700 names |
 | Crash reports | 1 new, on purpose (`prompt_child`); own and not on purpose: none |
 | Limits the run states | Yanked status not proven for 11 crates (offline index): aes-kw, aes-siv, bech32, chacha20poly1305, cmac, dbl, hpke, httpdate, scrypt, x25519-dalek, zeroize_derive. Advisories 1395, newest 2026-10-30 |
 | What it does not run | The extension's suites (F-482). So none of this story's tests is in the run of record; Verify ran them, below |

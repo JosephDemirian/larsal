@@ -102,7 +102,7 @@ T26 at 91bf9d6 (proof/t26.txt, t26b.txt; cargo offline, `--locked`): ring's only
 
 ## Verify's own runs
 
-Private clone of `/Users/josephilhan/Documents/Code/larsal` at 91bf9d6 (source/), and a private copy of it for the tests and mutants (mut/; HEAD 91bf9d6, status clean at the start and at the end, after every mutant). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at the start (the repo vendors every crate); tests under run-key.sb; both profiles are the repo's guard profiles with only the root paths changed. Every build and test run waited while BUSY-native or HOLD-native-quiet existed (polling 30 s); one 4.7 s incremental build started in the same second another run made its mark (limit 6). Power is logged with each step.
+Private clone of `/Users/[account]/Documents/Code/larsal` at 91bf9d6 (source/), and a private copy of it for the tests and mutants (mut/; HEAD 91bf9d6, status clean at the start and at the end, after every mutant). Built under compile.sb, cargo offline, `--locked`, 3 jobs, CARGO_HOME empty at the start (the repo vendors every crate); tests under run-key.sb; both profiles are the repo's guard profiles with only the root paths changed. Every build and test run waited while BUSY-native or HOLD-native-quiet existed (polling 30 s); one 4.7 s incremental build started in the same second another run made its mark (limit 6). Power is logged with each step.
 
 The control runs at 91bf9d6 (bin/base.sh, logs/base.log): the marks were held by another candidate's two guarded parts from 07:46:36, base.sh waited 2,820 s, then built and ran from 08:33:37 to 08:38:39 on AC power, 100%, powermode 0, load 7.3.
 

@@ -71,7 +71,7 @@ The lead's rulings, checked against the tests that ran and the builder's and Che
 
 ## Verify's own runs
 
-Private clone `file:///Users/josephilhan/Documents/Code/larsal`, candidate-m35 fetched, e4cdc99 checked out (HEAD unchanged at the end, no file changed). Private copy for mutants by `git archive e4cdc99` into the Verify root. Built under the guard profile compile.sb, tests under run-key.sb (root paths changed, plus the deny line for /Users/joseph), cargo offline, `--locked`, 3 jobs, nice 10, CARGO_HOME empty. Each heavy step started with neither BUSY-native nor HOLD-native-quiet present.
+Private clone `file:///Users/[account]/Documents/Code/larsal`, candidate-m35 fetched, e4cdc99 checked out (HEAD unchanged at the end, no file changed). Private copy for mutants by `git archive e4cdc99` into the Verify root. Built under the guard profile compile.sb, tests under run-key.sb (root paths changed, plus the deny line for /Users/joseph), cargo offline, `--locked`, 3 jobs, nice 10, CARGO_HOME empty. Each heavy step started with neither BUSY-native nor HOLD-native-quiet present.
 
 | Mutant | The one change (private copy of e4cdc99) | Test, run alone under run-key.sb | Result |
 |---|---|---|---|
