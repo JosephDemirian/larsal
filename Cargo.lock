@@ -1211,6 +1211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larsal-web"
+version = "0.1.0"
+dependencies = [
+ "larsal-crypto",
+ "larsal-format",
+ "larsal-model",
+ "larsal-proto",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

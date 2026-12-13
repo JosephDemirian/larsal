@@ -84,6 +84,7 @@ pub(crate) fn scrubbed_deep<T>(f: impl FnOnce() -> T) -> T {
 
 /// The stack of a [`scrubbed_thread`] worker: 1 MiB, so 256 KiB stay free
 /// above its wipe.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PQ_STACK: usize = 1 << 20;
 
 /// The wipe of a [`scrubbed_thread`] worker, in 16-byte words: 768 KiB
@@ -108,6 +109,7 @@ pub(crate) const PQ_SCRUB_WORDS: usize = 49_152;
 /// # Errors
 /// `failed` when the system cannot start the thread or `f` panics; nothing
 /// of `f`'s work is returned.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scrubbed_thread<T: Send>(
     failed: Error,
     f: impl FnOnce() -> T + Send,
@@ -120,6 +122,24 @@ pub(crate) fn scrubbed_thread<T: Send>(
             .join()
             .map_err(|_| failed)
     })
+}
+
+/// CRY-05.17's path on `wasm32-unknown-unknown`, which starts no thread
+/// (WEB-01.2, LD-862, E20-S3): `f` runs in place on the caller's stack, which
+/// lives in linear memory (rustc's 1 MiB stack, placed first, so an overflow
+/// traps), and the same [`PQ_SCRUB_WORDS`] words below the caller are zeroed
+/// when it returns. A panic aborts there (and traps), so `failed` is never
+/// returned. larsal-web's `jsc` build counts the residue in all of
+/// `memory.buffer` and paints the depth (WEB-01 T25, CRY-05 T27c, T27d).
+///
+/// # Errors
+/// None: the signature is the thread version's.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn scrubbed_thread<T: Send>(
+    _failed: Error,
+    f: impl FnOnce() -> T + Send,
+) -> Result<T, Error> {
+    Ok(scrubbed_words::<PQ_SCRUB_WORDS, T>(f))
 }
 
 fn scrubbed_words<const N: usize, T>(f: impl FnOnce() -> T) -> T {

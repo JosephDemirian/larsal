@@ -76,8 +76,8 @@ unsafe_count() {
       jq -r --arg n "$name" '.packages[] | select(.package.id.name == $n) | .unsafety |
         "\([.used, .unused | .[].unsafe_] | add) \(.forbids_unsafe)"')
     case "$name:$n:$f" in
-      larsal-platform:[0-9]*:* | larsal-hwkey:[0-9]*:* | *:0:true) echo "$name: $n unsafe" ;;
-      *:[0-9]*:*) echo "$name: $n unsafe, forbids unsafe: $f (outside larsal-platform and larsal-hwkey: need 0 and #![forbid(unsafe_code)])"; return 1 ;;
+      larsal-platform:[0-9]*:* | larsal-hwkey:[0-9]*:* | larsal-web:[0-9]*:* | *:0:true) echo "$name: $n unsafe" ;;
+      *:[0-9]*:*) echo "$name: $n unsafe, forbids unsafe: $f (outside larsal-platform, larsal-hwkey and larsal-web: need 0 and #![forbid(unsafe_code)])"; return 1 ;;
       *) echo "$name: cargo-geiger failed (stale build files? run cargo clean)"; return 1 ;;
     esac
     total=$((total + n)) crates=$((crates + 1))

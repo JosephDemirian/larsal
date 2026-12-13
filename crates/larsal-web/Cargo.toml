@@ -1,0 +1,35 @@
+[package]
+name = "larsal-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# LD-345 (4): every first-party crate inherits the root license-file (the
+# Larsal Source-Available License 1.0); it supersedes B14's GPL-3.0-or-later.
+license-file.workspace = true
+
+# E20-S3 (B14 to B16, WEB-01): the vault code of the web vault. Built for
+# wasm32-unknown-unknown into vault.wasm by `cargo rustc --crate-type cdylib`
+# (scripts/web-jsc.sh), so the native build stays a plain library for the
+# unit tests and the jsc fixtures. It links larsal-crypto, larsal-model,
+# larsal-format and larsal-proto only: never larsal-platform, larsal-sync or
+# larsal-ffi, and never the random crate itself: its error type comes as
+# larsal_crypto::random::BackendError (B16).
+[features]
+# The jsc build's test seams (src/selftest.rs): known answers, a test account,
+# a test ceiling, the CRY-05.17 calls on kept keys and the stack mark. Never
+# in vault.wasm, whose exports are exactly WEB-01.3's (WEB-01 T03). R2-3: it
+# turns on larsal-crypto's `test-kem-secret` for `pq::seal_scripted` (the
+# HPKE record's ct in wasm); vault.wasm is built without it.
+selftest = ["larsal-crypto/test-kem-secret"]
+
+[dependencies]
+larsal-crypto = { workspace = true }
+larsal-model = { workspace = true }
+larsal-format = { workspace = true }
+larsal-proto = { workspace = true }
+
+# deny, not forbid: src/abi.rs allows unsafe for the hand-written wasm exports
+# and imports (B15; Rust rule 2's exception, as larsal-platform). Every other
+# module forbids it.
+[lints.rust]
+unsafe_code = "deny"

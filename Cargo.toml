@@ -12,8 +12,9 @@ publish = false
 license-file = "LICENSE"
 
 # Rust rule 2: covers every build target (lib, bins, tests, examples, benches).
-# Every crate opts in with [lints] workspace = true, except larsal-platform and
-# larsal-hwkey (deny, with unsafe only in their macos/ and usb/ modules).
+# Every crate opts in with [lints] workspace = true, except larsal-platform,
+# larsal-hwkey and larsal-web (deny, with unsafe only in their macos/ and usb/
+# modules and in larsal-web's src/abi.rs, its wasm exports and imports).
 # larsal-ffi opts in too. The forbid covers a crate's own code and macros only:
 # rustc does not report the unsafe that UniFFI's scaffolding macros generate
 # (reviewed in LD-157), and refuses hand-written unsafe (E5-S1).

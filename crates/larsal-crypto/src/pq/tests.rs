@@ -796,6 +796,7 @@ fn t08_weak_ed25519_half_is_refused() {
 /// T09: the public functions of this module are exactly these, and no other
 /// module of larsal-crypto names ml_dsa or a composite half. E25-S3 adds one
 /// test-only function (CRY-05 T29's KEM shared secret, under its cfg line),
+/// and E20-S3 a second under the same line (R2-3: the scripted seal),
 /// makes T10's decapsulation count crate-wide in test builds only, and shares
 /// the decode that starts `seal`'s receiving key check crate-wide (the
 /// account keys' checks).
@@ -819,6 +820,7 @@ fn t09_no_standalone_half_in_the_api() {
             "open",
             "check_enc",
             "kem_shared_secret",
+            "seal_scripted",
             "identity_keypair",
             "identity_public",
             "composite_sign",
@@ -829,6 +831,10 @@ fn t09_no_standalone_half_in_the_api() {
         source.contains(
             "#[cfg(any(test, feature = \"test-kem-secret\"))]\npub fn kem_shared_secret("
         )
+    );
+    // E20-S3 R2-3: the scripted seal of the jsc build, under the same cfg.
+    assert!(
+        source.contains("#[cfg(any(test, feature = \"test-kem-secret\"))]\npub fn seal_scripted(")
     );
     let crate_wide: Vec<&str> = source
         .lines()

@@ -19,3 +19,12 @@ directory = "vendor/crates-io"
 
 [net]
 offline = true
+
+# E20-S3 (B16, WEB-01.1): larsal-web's vault.wasm, the only crate built for
+# this target. getrandom 0.4.3 uses its custom backend, whose one function
+# larsal-web defines over the page's `random` import (larsal-crypto::random
+# stays the only door), and curve25519-dalek its 64-bit field arithmetic (the
+# copy has no 32-bit backend). Target rustflags reach only crates built for
+# this target, never a host build script or proc macro. Never +simd128.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="custom"', "--cfg", 'curve25519_dalek_bits="64"']

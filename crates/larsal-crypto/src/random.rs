@@ -31,6 +31,13 @@ const MAX_DRAWS: u32 = 64;
 /// this file may name them (AT-B04).
 pub const SOURCE_CRATES: [(&str, &str); 2] = [("getrandom", "0.4.3"), ("rand_core", "0.10.1")];
 
+/// getrandom's error type, for the one function of its custom backend that
+/// larsal-web defines on `wasm32-unknown-unknown` (B16, E20-S3): that function
+/// returns `Err(BackendError::new_custom(n))` when the page's `random` import
+/// fails, so every draw here fails as [`Error::RandomSource`]. Named here so
+/// larsal-web never depends on getrandom (AT-B04).
+pub use getrandom::Error as BackendError;
+
 /// Fills `buf` with bytes from the OS random source.
 ///
 /// Guarantees: on `Ok` every byte came from the OS source. On error the

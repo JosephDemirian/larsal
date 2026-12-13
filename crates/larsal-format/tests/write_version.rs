@@ -863,7 +863,13 @@ fn cry_03_t11_one_random_source() {
                 if path.ends_with("larsal-crypto/src/random.rs") {
                     continue;
                 }
-                let text = std::fs::read_to_string(&path).unwrap();
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                if path.ends_with("larsal-web/src/abi.rs") {
+                    // B16: the wasm build's backend hook, a name the random
+                    // crate fixes; it carries the page's `random` import to
+                    // larsal-crypto's random module. Only its definition.
+                    text = text.replacen("fn __getrandom_v03_custom(", "fn backend_hook(", 1);
+                }
                 for b in rust {
                     assert!(!text.contains(b), "{b} in {}", path.display());
                 }

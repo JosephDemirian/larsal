@@ -1,0 +1,36 @@
+//! larsal-web: the vault code of the web vault, built for
+//! `wasm32-unknown-unknown` into `vault.wasm` (E20-S3; WEB-01, B14 to B16).
+//!
+//! - [`ops`]: the operations of WEB-01.3's table that E20-S3 builds
+//!   (`vault_open`, `vault_tree`, `lock`) on one [`ops::Session`], with
+//!   WEB-01.4's input fields and statuses. The rest of the table comes with
+//!   its story (E20-S7, E20-S8b, E20-S9; see `ops`).
+//! - [`host`]: what the page's imports give, without the foreign calls: the
+//!   random draw in chunks of at most 65,536 bytes, the clock from `now_ms`
+//!   clamped to the civil range, and the KDF host of an open.
+//! - `abi` (wasm32 only): the hand-written exports and imports, the only
+//!   module with `unsafe` (B15).
+//! - `selftest` (feature `selftest`, the `jsc` build only): test seams.
+//!
+//! Every cipher, hash, key derivation and signature runs in larsal-crypto;
+//! random bytes come only from `larsal_crypto::random`, which reaches the
+//! page's `random` import through the random crate's custom backend (B16).
+
+// deny, not forbid: abi.rs allows unsafe for the wasm exports and imports
+// (B15); every other module forbids it.
+#![deny(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+#[cfg(target_arch = "wasm32")]
+mod abi;
+pub mod host;
+pub mod ops;
+#[cfg(feature = "selftest")]
+pub mod selftest;

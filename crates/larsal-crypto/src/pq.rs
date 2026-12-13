@@ -46,6 +46,9 @@
 //! let _ = (larsal_crypto::pq::seal, larsal_crypto::pq::composite_sign);
 //! let _ = (larsal_crypto::pq::open, larsal_crypto::pq::composite_verify);
 //! ```
+//! Tests only (E20-S3 R2-3): `seal_scripted`, [`seal`] with given
+//! encapsulation bytes and associated data, under the same cfg line as
+//! `kem_shared_secret`.
 //! Tests only (E25-S3): [`open`]'s decapsulation count (T10) is readable
 //! crate-wide in test builds, for the wrap record's tests, and
 //! `kem_shared_secret` exists only in larsal-crypto's own tests and with the
@@ -398,6 +401,27 @@ pub fn kem_shared_secret(seed: &SecretBytes, enc: &[u8]) -> Result<SecretBytes, 
         Ok(())
     })??;
     Ok(out)
+}
+
+/// Tests only (E20-S3 R2-3): [`seal`] with the 64 encapsulation bytes given
+/// (a record's ikmE) and associated data, so the jsc build of the web vault
+/// compares a known-answer record's ct byte for byte inside wasm. Built in
+/// larsal-crypto's own tests and with the `test-kem-secret` feature, which
+/// only test builds turn on (a dev-dependency, or larsal-web's `selftest`,
+/// which vault.wasm never has). The X25519 check of `recipient` still draws.
+///
+/// # Errors
+/// As [`seal`]; [`Error::RandomSource`] also when `ikm_e` is not 64 bytes.
+#[cfg(any(test, feature = "test-kem-secret"))]
+pub fn seal_scripted(
+    ikm_e: &[u8],
+    recipient: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let ikm_e = SecretBytes::new(ikm_e.to_vec());
+    seal_with(|_| Ok(ikm_e), recipient, info, aad, plaintext)
 }
 
 /// Makes a new composite identity key (CRY-05.5): 64 bytes from
