@@ -370,3 +370,19 @@ path = "fuzz_targets/passkey_key_read.rs"
 test = false
 doc = false
 bench = false
+
+# E18-S2: the member list's records (an entry, the {"entry"} body, the entries reply, the group list, an append's reply) on arbitrary bytes (SHR-02.4, SHR-02.8, SHR-02 T18).
+[[bin]]
+name = "proto_members"
+path = "fuzz_targets/proto_members.rs"
+test = false
+doc = false
+bench = false
+
+# E18-S2: the group routes, the from segment and an append's If-Match on arbitrary bytes (SHR-02.8, SYN-01.15).
+[[bin]]
+name = "proto_group_routes"
+path = "fuzz_targets/proto_group_routes.rs"
+test = false
+doc = false
+bench = false

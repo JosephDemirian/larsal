@@ -36,7 +36,8 @@ use larsal_proto::{signin, wrap};
 use rusqlite::Connection;
 use std::sync::Arc;
 
-fn lines<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Vec<&'a [u8]> {
+/// Every field line of `name`, as bytes.
+pub(crate) fn lines<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Vec<&'a [u8]> {
     headers
         .get_all(name)
         .iter()

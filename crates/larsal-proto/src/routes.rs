@@ -3,8 +3,9 @@
 //! E16-S5 the account, sign-in, sign-out and revoke routes (SYN-04), E17-S1
 //! the account keys, key-file part and recovery routes (SYN-06.6, SYN-06.9,
 //! SYN-06.12), E17-S2 the approval routes (SYN-06.11, SYN-05), E17-S3 the
-//! device list and sign out everywhere (SYN-04.8, SYN-04.9); each later
-//! story adds its routes to [`find`].
+//! device list and sign out everywhere (SYN-04.8, SYN-04.9), E18-S2 the
+//! group routes of the signed member list (SHR-02.8); each later story adds
+//! its routes to [`find`].
 //!
 //! The ETag rules of SYN-01.6 (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2): an
 //! ETag is always strong, `"` + the version in decimal + `"`, and is
@@ -44,6 +45,9 @@ pub const APPROVAL_CLAIM: &str = "/v1/approvals/claim";
 pub const DEVICES: &str = "/v1/devices";
 /// Sign out everywhere (SYN-04.9).
 pub const SIGNOUT_EVERYWHERE: &str = "/v1/devices/signout-everywhere";
+/// The groups: a new one, and this account's list (SHR-02.8); a group's
+/// entries are under it.
+pub const GROUPS: &str = "/v1/groups";
 
 /// A route the server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,17 @@ pub enum Route {
     /// `DELETE /v1/approvals/{approval_id}`, a session or the approval
     /// code: the request ends.
     ApprovalDelete(Id),
+    /// `POST /v1/groups`: a new group by its `create` entry (SHR-02.8).
+    GroupCreate,
+    /// `GET /v1/groups`: the groups whose state at the server's head lists
+    /// this account.
+    Groups,
+    /// `GET /v1/groups/{group_id}/entries/{from}`: entries from `from` (a
+    /// decimal from 1, as the server writes a version).
+    GroupEntries(Id, u64),
+    /// `POST /v1/groups/{group_id}/entries`: the next entry, with
+    /// `If-Match` naming the head's `seq`.
+    GroupAppend(Id),
 }
 
 impl Route {
@@ -137,6 +152,10 @@ impl Route {
             Route::ApprovalReveal(_) => "approval_reveal",
             Route::ApprovalSeal(_) => "approval_seal",
             Route::ApprovalDelete(_) => "approval_delete",
+            Route::GroupCreate => "group_create",
+            Route::Groups => "groups",
+            Route::GroupEntries(..) => "group_entries",
+            Route::GroupAppend(_) => "group_append",
         }
     }
 
@@ -209,6 +228,11 @@ pub fn find(method: &str, path: &str) -> Match {
         DEVICES if method == "GET" => Match::Route(Route::Devices),
         DEVICES => Match::MethodNotAllowed("GET"),
         SIGNOUT_EVERYWHERE => post(method, Route::SignOutEverywhere),
+        GROUPS => match method {
+            "GET" => Match::Route(Route::Groups),
+            "POST" => Match::Route(Route::GroupCreate),
+            _ => Match::MethodNotAllowed("GET, POST"),
+        },
         ACCOUNT_KEYS => match method {
             "GET" => Match::Route(Route::KeysGet),
             "PUT" => Match::Route(Route::KeysPut),
@@ -217,6 +241,9 @@ pub fn find(method: &str, path: &str) -> Match {
         _ => {
             if let Some(rest) = path.strip_prefix("/v1/approvals/") {
                 return approval(method, rest);
+            }
+            if let Some(rest) = path.strip_prefix("/v1/groups/") {
+                return group(method, rest);
             }
             if let Some(id) = path.strip_prefix("/v1/devices/") {
                 return match VaultId::parse(id) {
@@ -265,6 +292,56 @@ fn approval(method: &str, rest: &str) -> Match {
         Some("reveal") => post(method, Route::ApprovalReveal(id)),
         Some("seal") => post(method, Route::ApprovalSeal(id)),
         Some(_) => Match::NotFound,
+    }
+}
+
+/// The routes under `/v1/groups/{group_id}` (SHR-02.8): `rest` is the path
+/// after `/v1/groups/`. An id that is not 32 lowercase hex digits, or a
+/// `from` that is not a decimal from 1 as the server writes one, names no
+/// route: 404.
+fn group(method: &str, rest: &str) -> Match {
+    let Some((id, tail)) = rest.split_once('/') else {
+        return Match::NotFound;
+    };
+    let Some(id) = Id::parse(id) else {
+        return Match::NotFound;
+    };
+    match tail.strip_prefix("entries") {
+        Some("") => post(method, Route::GroupAppend(id)),
+        Some(from) => match from
+            .strip_prefix('/')
+            .and_then(|f| from_segment(f.as_bytes()))
+        {
+            Some(from) if method == "GET" => Match::Route(Route::GroupEntries(id, from)),
+            Some(_) => Match::MethodNotAllowed("GET"),
+            None => Match::NotFound,
+        },
+        None => Match::NotFound,
+    }
+}
+
+/// The `from` segment of `GET …/entries/{from}` (SHR-02.8): a decimal u64
+/// from 1, with no sign and no leading zero; `None` for anything else.
+/// Untrusted bytes; never panics.
+#[must_use]
+pub fn from_segment(segment: &[u8]) -> Option<u64> {
+    version(segment).filter(|v| *v >= 1)
+}
+
+/// The `If-Match` of `POST …/entries` (SHR-02.7, SHR-02.8): as
+/// [`put_precondition`], but `If-None-Match: *` asks for nothing an append
+/// can do, so it gets 428 as no precondition does. `Ok(None)` is an ETag
+/// that names no head (weak, or not canonical): always 412.
+///
+/// # Errors
+/// [`PreconditionError::Required`] (428) or [`PreconditionError::Bad`] (400).
+pub fn entry_precondition(
+    if_match: &[&[u8]],
+    if_none_match: &[&[u8]],
+) -> Result<Option<u64>, PreconditionError> {
+    match put_precondition(if_match, if_none_match)? {
+        Precondition::Create => Err(PreconditionError::Required),
+        Precondition::Update(seq) => Ok(seq),
     }
 }
 
@@ -585,6 +662,10 @@ mod tests {
             (Route::ApprovalReveal(id), false, false, "approval_reveal"),
             (Route::ApprovalSeal(id), true, false, "approval_seal"),
             (Route::ApprovalDelete(id), false, false, "approval_delete"),
+            (Route::GroupCreate, true, false, "group_create"),
+            (Route::Groups, true, false, "groups"),
+            (Route::GroupEntries(id, 7), true, false, "group_entries"),
+            (Route::GroupAppend(id), true, false, "group_append"),
         ];
         for (route, session, signin, name) in all {
             assert_eq!(
@@ -770,6 +851,80 @@ mod tests {
             assert_eq!(find("GET", bad), Match::NotFound, "{bad}");
             assert_eq!(find("POST", bad), Match::NotFound, "{bad}");
         }
+    }
+
+    /// SHR-02.8: the group routes and their methods; an id that is not 32
+    /// lowercase hex digits, or a `from` that is not a decimal from 1 as
+    /// the server writes one, names no route.
+    #[test]
+    fn shr02_8_group_routes_and_their_methods() {
+        let id = Id::parse(ID).unwrap();
+        assert_eq!(find("GET", "/v1/groups"), Match::Route(Route::Groups));
+        assert_eq!(find("POST", "/v1/groups"), Match::Route(Route::GroupCreate));
+        for method in ["PUT", "DELETE", "get"] {
+            assert_eq!(
+                find(method, "/v1/groups"),
+                Match::MethodNotAllowed("GET, POST")
+            );
+        }
+        let append = format!("/v1/groups/{ID}/entries");
+        assert_eq!(find("POST", &append), Match::Route(Route::GroupAppend(id)));
+        for method in ["GET", "PUT", "DELETE"] {
+            assert_eq!(find(method, &append), Match::MethodNotAllowed("POST"));
+        }
+        for (from, seq) in [
+            ("1", 1),
+            ("30", 30),
+            ("9007199254740991", 9_007_199_254_740_991),
+        ] {
+            let p = format!("/v1/groups/{ID}/entries/{from}");
+            assert_eq!(find("GET", &p), Match::Route(Route::GroupEntries(id, seq)));
+            for method in ["POST", "PUT", "DELETE"] {
+                assert_eq!(find(method, &p), Match::MethodNotAllowed("GET"), "{p}");
+            }
+        }
+        for bad in [
+            "/v1/groups/",
+            "/v1/groups/x/entries",
+            "/v1/groups/0123456789ABCDEF0123456789ABCDEF/entries",
+            "/v1/groups/0123456789abcdef0123456789abcdef",
+            "/v1/groups/0123456789abcdef0123456789abcdef/",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/0",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/01",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/+1",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/-1",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/1/",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entries/18446744073709551616",
+            "/v1/groups/0123456789abcdef0123456789abcdef/entriesx",
+            "/v1/groups/0123456789abcdef0123456789abcdef/members",
+        ] {
+            assert_eq!(find("GET", bad), Match::NotFound, "{bad}");
+            assert_eq!(find("POST", bad), Match::NotFound, "{bad}");
+        }
+    }
+
+    /// SHR-02.8: `If-Match` of an append. None, `*` or `If-None-Match`
+    /// alone: 428; both, or a list: 400; a weak or non-canonical ETag names
+    /// no head (412); a strong one its `seq`.
+    #[test]
+    fn shr02_8_append_needs_if_match() {
+        let pre = |m: &[&str], n: &[&str]| {
+            let m: Vec<&[u8]> = m.iter().map(|s| s.as_bytes()).collect();
+            let n: Vec<&[u8]> = n.iter().map(|s| s.as_bytes()).collect();
+            entry_precondition(&m, &n)
+        };
+        assert_eq!(pre(&[], &[]), Err(PreconditionError::Required));
+        assert_eq!(pre(&["*"], &[]), Err(PreconditionError::Required));
+        assert_eq!(pre(&[], &["*"]), Err(PreconditionError::Required));
+        assert_eq!(pre(&["\"3\""], &["*"]), Err(PreconditionError::Bad));
+        assert_eq!(pre(&["\"3\", \"4\""], &[]), Err(PreconditionError::Bad));
+        assert_eq!(pre(&["W/\"3\""], &[]), Ok(None));
+        assert_eq!(pre(&["\"03\""], &[]), Ok(None));
+        assert_eq!(pre(&["\"3\""], &[]), Ok(Some(3)));
+        assert_eq!(from_segment(b"0"), None);
+        assert_eq!(from_segment(b""), None);
+        assert_eq!(from_segment(b"12"), Some(12));
     }
 
     #[test]

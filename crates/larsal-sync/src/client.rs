@@ -699,7 +699,7 @@ fn reply(a: Answer) -> Reply {
 }
 
 /// A JSON route's status other than its success.
-fn other(status: u16, retry_after: u64) -> Fail {
+pub(crate) fn other(status: u16, retry_after: u64) -> Fail {
     match status {
         429 => Fail::Limited(retry_after),
         500..=599 => Fail::Offline,

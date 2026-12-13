@@ -19,8 +19,8 @@
 //! replaces SYN-04.11's test helper. E17-S3 adds the device list and sign
 //! out everywhere (`accounts.rs`; SYN-04.8, SYN-04.9), the pending device
 //! an approval's seal registers until N confirms, and the sweep of the
-//! requests past their 15 minutes at the start. The sharing routes come
-//! with E18.
+//! requests past their 15 minutes at the start. E18-S2 adds the signed
+//! member list's routes (`groups.rs`; SHR-02.7, SHR-02.8, SHR-02.15).
 //!
 //! Guarantees: the server listens on 127.0.0.1 only (architecture "Rules for
 //! this part" 5); every request is untrusted, and no reply holds text from
@@ -44,6 +44,7 @@ mod approvals;
 mod auth;
 mod blobs;
 pub mod data;
+mod groups;
 pub mod http;
 mod keys;
 mod store;

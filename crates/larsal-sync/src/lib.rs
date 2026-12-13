@@ -13,7 +13,10 @@
 //! is a new Mac by approval: the code compare with its commitment first,
 //! E's seal of the account secret and N's checks before it pins anything.
 //! [`drop`] (E17-S3, SYN-04.9) is this Mac's drop of its account data for
-//! a server that revoked it or signed it out everywhere.
+//! a server that revoked it or signed it out everywhere. [`group`]
+//! (E18-S2, SHR-02) is the signed member list on this Mac: a new family
+//! group, the update with SHR-02.9's checks, the pins, the groups this
+//! account takes and the group's status.
 //!
 //! Guarantees: nothing runs by itself (no thread, no timer); the session
 //! token lives only in memory, in a `SecretString`; no reply text from the
@@ -38,6 +41,7 @@ pub mod account;
 pub mod approval;
 pub mod client;
 pub mod drop;
+pub mod group;
 pub mod state;
 pub mod sync;
 

@@ -14,8 +14,11 @@
 //! upload signature's message and header, and the key-file part's wrap info
 //! (SYN-06, SYN-01.7). E17-S2 adds [`approval`] (the approval code, the
 //! compare's field lists and the approval records of SYN-05 and SYN-06.11)
-//! and [`base32`] (the kit's and the approval code's text). Later stories
-//! add their routes and records here.
+//! and [`base32`] (the kit's and the approval code's text). E18-S2 adds
+//! [`members`]: the signed member list (SHR-02), its records, the accept
+//! steps and the family policy that client and server both run (SHR-02.6),
+//! and the group routes (SHR-02.8). Later stories add their routes and
+//! records here.
 //!
 //! Guarantees: every reader takes untrusted bytes and never panics; a record
 //! over its size limit is refused before it is parsed. This crate never
@@ -36,6 +39,7 @@ pub mod account;
 pub mod approval;
 pub mod base32;
 pub mod limits;
+pub mod members;
 pub mod messages;
 pub mod routes;
 pub mod signin;

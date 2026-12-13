@@ -509,6 +509,325 @@ fn part_of(v: &Value) -> Option<Part> {
     })
 }
 
+/// E18-S2 (SHR-02.14, SHR-02.11): this Mac's groups and its pins, in a
+/// file of their own beside the state file: never synced, written
+/// atomically with mode 0600. Per group: the server, the group id and kind,
+/// the hash of every verified entry, the derived state of SHR-02.5 (its
+/// head is the last hash), the status and the blocked accounts. The pins:
+/// account id to its whole identity and receiving keys. Only public keys,
+/// ids, hashes and key checks: never a private key, a wrap or a vault key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Groups {
+    /// The groups.
+    pub groups: Vec<crate::group::Group>,
+    /// The pins.
+    pub pins: crate::group::Pins,
+}
+
+/// The largest groups file read: 6 members' keys and long histories.
+const MAX_GROUPS_FILE: u64 = 4 << 20;
+
+impl Groups {
+    /// The file at `path`; a missing file is empty.
+    ///
+    /// # Errors
+    /// [`Error::Unreadable`] or [`Error::Bad`], as [`State::load`].
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        let mut bytes = Vec::new();
+        let read = larsal_platform::macos::open_regular(path).and_then(|f| {
+            if f.metadata()?.len() > MAX_GROUPS_FILE {
+                return Ok(false);
+            }
+            f.take(MAX_GROUPS_FILE + 1).read_to_end(&mut bytes)?;
+            Ok(true)
+        });
+        match read {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(_) => Err(Error::Unreadable),
+            Ok(false) => Err(Error::Bad),
+            Ok(true) => Self::read(&bytes).ok_or(Error::Bad),
+        }
+    }
+
+    /// Writes the file atomically with mode 0600 (SHR-02.14). A head only
+    /// moves forward: when the file at `path` holds a group of the same
+    /// server and id at a higher `seq`, or at the same `seq` with another
+    /// hash, nothing is written; when a file at `path` does not read, so
+    /// its heads cannot be compared, nothing is written either (fail
+    /// closed, R2-6).
+    ///
+    /// # Errors
+    /// `InvalidInput` for a head that would move back; `InvalidData` for an
+    /// old file that does not read; else the system's error; the old file
+    /// is then unchanged.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let old = Self::load(path).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the groups file there does not read",
+            )
+        })?;
+        for g in &self.groups {
+            let same = |o: &&crate::group::Group| {
+                o.server == g.server && o.state.group_id == g.state.group_id
+            };
+            if let Some(o) = old.groups.iter().find(same) {
+                let (seq, hash) = g.state.head();
+                let (old_seq, old_hash) = o.state.head();
+                let back = old_seq > seq
+                    || (old_seq == seq && !larsal_crypto::secret::ct_eq(&old_hash, &hash));
+                if back {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "a group's head would move back",
+                    ));
+                }
+            }
+        }
+        if let Some(folder) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)?;
+        }
+        larsal_core::storage::write_export(path, json::to_string(&self.to_json()).as_bytes())
+    }
+
+    /// The file's JSON record.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let groups = self.groups.iter().map(group_json).collect();
+        let pins = self
+            .pins
+            .0
+            .iter()
+            .map(|(id, (ik, kk))| {
+                let mut m = Map::new();
+                m.insert("account".into(), Value::String(id.to_string()));
+                m.insert("identity_key".into(), b64(ik));
+                m.insert("kem_key".into(), b64(kk));
+                Value::Object(m)
+            })
+            .collect();
+        let mut m = Map::new();
+        m.insert("groups".into(), Value::Array(groups));
+        m.insert("pins".into(), Value::Array(pins));
+        Value::Object(m)
+    }
+
+    /// The file of these bytes; `None` for anything this reader does not
+    /// know.
+    #[must_use]
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        let v = json::from_slice_unique(bytes).ok()?;
+        let m = only(&v, &["groups", "pins"])?;
+        let groups = m
+            .get("groups")?
+            .as_array()?
+            .iter()
+            .map(group_of)
+            .collect::<Option<Vec<_>>>()?;
+        let mut pins = BTreeMap::new();
+        for p in m.get("pins")?.as_array()? {
+            let p = only(p, &["account", "identity_key", "kem_key"])?;
+            let id = id_of(p.get("account")?)?;
+            let keys = (unb64(p.get("identity_key")?)?, unb64(p.get("kem_key")?)?);
+            pins.insert(id, keys);
+        }
+        Some(Self {
+            groups,
+            pins: crate::group::Pins(pins),
+        })
+    }
+}
+
+fn b64(bytes: &[u8]) -> Value {
+    Value::String(larsal_crypto::base64::encode(
+        larsal_crypto::base64::Form::Url,
+        bytes,
+    ))
+}
+
+fn unb64(v: &Value) -> Option<Vec<u8>> {
+    larsal_crypto::base64::decode(larsal_crypto::base64::Form::Url, v.as_str()?).ok()
+}
+
+fn hash_of(v: &Value) -> Option<[u8; 32]> {
+    unb64(v)?.try_into().ok()
+}
+
+fn status_word(s: crate::group::Status) -> &'static str {
+    use crate::group::Status;
+    match s {
+        Status::InUse => "in_use",
+        Status::Refused => "refused",
+        Status::Error => "error",
+        Status::Blocked => "blocked",
+    }
+}
+
+fn group_json(g: &crate::group::Group) -> Value {
+    let s = &g.state;
+    let members: Vec<Value> = s
+        .members
+        .iter()
+        .map(|(id, m)| {
+            let rights: Map = m
+                .rights
+                .iter()
+                .map(|(v, r)| (v.to_string(), Value::String(r.as_str().into())))
+                .collect();
+            larsal_model::json!({
+                "account": id.to_string(),
+                "identity_key": b64(&m.identity_key),
+                "kem_key": b64(&m.kem_key),
+                "role": m.role.as_str(),
+                "joined": m.joined,
+                "joined_seq": m.joined_seq,
+                "rights": Value::Object(rights)
+            })
+        })
+        .collect();
+    let vaults: Vec<Value> = s
+        .vaults
+        .iter()
+        .map(|(id, v)| {
+            larsal_model::json!({
+                "vault_id": id.to_string(),
+                "checks": Value::Array(v.checks.iter().map(|c| b64(c)).collect()),
+                "rotation_due": v.rotation_due
+            })
+        })
+        .collect();
+    let past: Vec<Value> = s
+        .past
+        .iter()
+        .map(|p| {
+            larsal_model::json!({
+                "account": p.account.to_string(),
+                "identity_key": b64(&p.identity_key),
+                "joined_seq": p.joined_seq,
+                "left_seq": p.left_seq
+            })
+        })
+        .collect();
+    larsal_model::json!({
+        "server": g.server.as_str(),
+        "group_id": s.group_id.to_string(),
+        "kind": s.kind.map_or("", larsal_proto::members::Kind::as_str),
+        "members": members,
+        "vaults": vaults,
+        "hashes": Value::Array(s.hashes.iter().map(|h| b64(h)).collect()),
+        "invites": Value::Array(s.invites.iter().map(|i| Value::String(i.to_string())).collect()),
+        "past": past,
+        "status": status_word(g.status),
+        "blocked": Value::Array(g.blocked.iter().map(|i| Value::String(i.to_string())).collect())
+    })
+}
+
+fn group_of(v: &Value) -> Option<crate::group::Group> {
+    use crate::group::{Group, Status};
+    use larsal_proto::members::{Kind, Member, Past, Right, Role, Vault};
+    let m = only(
+        v,
+        &[
+            "server", "group_id", "kind", "members", "vaults", "hashes", "invites", "past",
+            "status", "blocked",
+        ],
+    )?;
+    let mut state = larsal_proto::members::State::new(id_of(m.get("group_id")?)?);
+    state.kind = match m.get("kind")?.as_str()? {
+        "" => None,
+        k => Some(Kind::parse(k)?),
+    };
+    for x in m.get("members")?.as_array()? {
+        let x = only(
+            x,
+            &[
+                "account",
+                "identity_key",
+                "kem_key",
+                "role",
+                "joined",
+                "joined_seq",
+                "rights",
+            ],
+        )?;
+        let mut rights = BTreeMap::new();
+        for (vault, right) in x.get("rights")?.as_object()? {
+            rights.insert(VaultId::parse(vault)?, Right::parse(right.as_str()?)?);
+        }
+        state.members.insert(
+            id_of(x.get("account")?)?,
+            Member {
+                identity_key: unb64(x.get("identity_key")?)?,
+                kem_key: unb64(x.get("kem_key")?)?,
+                role: Role::parse(x.get("role")?.as_str()?)?,
+                joined: x.get("joined")?.as_u64()?,
+                joined_seq: x.get("joined_seq")?.as_u64()?,
+                rights,
+            },
+        );
+    }
+    for x in m.get("vaults")?.as_array()? {
+        let x = only(x, &["vault_id", "checks", "rotation_due"])?;
+        let checks = x
+            .get("checks")?
+            .as_array()?
+            .iter()
+            .map(hash_of)
+            .collect::<Option<Vec<_>>>()?;
+        let rotation_due = x.get("rotation_due")?.as_bool()?;
+        state.vaults.insert(
+            id_of(x.get("vault_id")?)?,
+            Vault {
+                checks,
+                rotation_due,
+            },
+        );
+    }
+    state.hashes = m
+        .get("hashes")?
+        .as_array()?
+        .iter()
+        .map(hash_of)
+        .collect::<Option<_>>()?;
+    state.invites = m
+        .get("invites")?
+        .as_array()?
+        .iter()
+        .map(id_of)
+        .collect::<Option<_>>()?;
+    for x in m.get("past")?.as_array()? {
+        let x = only(x, &["account", "identity_key", "joined_seq", "left_seq"])?;
+        state.past.push(Past {
+            account: id_of(x.get("account")?)?,
+            identity_key: unb64(x.get("identity_key")?)?,
+            joined_seq: x.get("joined_seq")?.as_u64()?,
+            left_seq: x.get("left_seq")?.as_u64()?,
+        });
+    }
+    let status = match m.get("status")?.as_str()? {
+        "in_use" => Status::InUse,
+        "refused" => Status::Refused,
+        "error" => Status::Error,
+        "blocked" => Status::Blocked,
+        _ => return None,
+    };
+    Some(Group {
+        server: m.get("server")?.as_str()?.to_owned(),
+        state,
+        status,
+        blocked: m
+            .get("blocked")?
+            .as_array()?
+            .iter()
+            .map(id_of)
+            .collect::<Option<_>>()?,
+    })
+}
+
 #[cfg(test)]
 // Rust rule 4 exempts tests; clippy.toml has no test switch for this lint.
 #[allow(clippy::arithmetic_side_effects)]

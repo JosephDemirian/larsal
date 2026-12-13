@@ -22,7 +22,7 @@
 //! routes (SYN-01.6) are in `vaults.rs`, the account and sign-in routes
 //! (SYN-04) in `accounts.rs`, the account keys, key-file part and recovery
 //! routes (SYN-06) in `keys.rs`, the approval routes (SYN-06.11, SYN-05) in
-//! `approvals.rs`.
+//! `approvals.rs`, the member-list routes (SHR-02.8) in `groups.rs`.
 //!
 //! Every request Larsal answers gets one log line (SYN-01.13): the method,
 //! the route's name, the status, the reply's size and the time taken.
@@ -35,6 +35,7 @@ use crate::accounts;
 use crate::approvals;
 use crate::auth::{self, Auth, Bucket, rate_limited, unauthorized};
 use crate::blobs::Blobs;
+use crate::groups;
 use crate::keys;
 use crate::vaults::{self, FileBody};
 use http_body_util::{Either, Full};
@@ -355,6 +356,12 @@ async fn run(
         (Route::ApprovalReveal(id), _) => approvals::reveal(headers, body, id, blobs, auth).await,
         (Route::ApprovalSeal(id), Some(c)) => approvals::seal(body, id, c, blobs, auth).await,
         (Route::ApprovalDelete(id), _) => approvals::delete(headers, id, blobs, auth).await,
+        (Route::GroupCreate, Some(_)) => groups::create(body, blobs).await,
+        (Route::Groups, Some(c)) => groups::list(c.account, blobs).await,
+        (Route::GroupEntries(g, from), Some(c)) => groups::entries(g, from, c.account, blobs).await,
+        (Route::GroupAppend(g), Some(c)) => {
+            groups::append(headers, body, g, c.account, blobs).await
+        }
         // A session route always has its caller here.
         (_, None) => unauthorized(),
     }

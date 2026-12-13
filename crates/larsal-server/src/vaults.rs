@@ -40,7 +40,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
-fn with_etag(mut r: Response<Body>, version: u64) -> Response<Body> {
+/// `r` with the strong `ETag` of `version` (SYN-01.6).
+pub(crate) fn with_etag(mut r: Response<Body>, version: u64) -> Response<Body> {
     if let Ok(tag) = HeaderValue::from_str(&routes::etag(version)) {
         r.headers_mut().insert(header::ETAG, tag);
     }

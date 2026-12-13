@@ -5,7 +5,11 @@
 //! adds the account keys (SYN-06.6), a challenge's kind (LD-327 (7)), the
 //! uploader and signature of each version (SYN-01.7) and the `keyparts`
 //! table (SYN-06.9). E17-S2 (schema 3) adds the `approvals` table
-//! (SYN-06.11, SYN-05). As LD-327 (5) and E17-S2's ruling (8) say, a schema
+//! (SYN-06.11, SYN-05). E18-S2 (schema 4) adds the `groups`,
+//! `member_entries` and `group_members` tables (SHR-02.7): each group's
+//! kind and head, its entries as sent, and the member index (per group and
+//! account, the `seq` that made it a member and the one that took it out).
+//! As LD-327 (5) and E17-S2's ruling (8) say, a schema
 //! changes in place and has no migration code: no store exists outside
 //! test folders, so a store of an older schema is refused at open, before
 //! anything in the folder changes.
@@ -35,7 +39,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The schema version this server writes and reads (SYN-02.2).
-pub(crate) const SCHEMA: i64 = 3;
+pub(crate) const SCHEMA: i64 = 4;
 
 /// Old versions kept beside the current one, for restore only (SYN-02.5).
 pub(crate) const OLD_VERSIONS: u64 = 5;
@@ -123,7 +127,28 @@ CREATE TABLE approvals (
     device BLOB
 ) STRICT;
 CREATE INDEX approvals_by_expiry ON approvals (expires);
-PRAGMA user_version = 3;
+CREATE TABLE groups (
+    id BLOB PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    vault BLOB NOT NULL UNIQUE,
+    head_seq INTEGER NOT NULL,
+    head_hash BLOB NOT NULL
+) STRICT;
+CREATE TABLE member_entries (
+    group_id BLOB NOT NULL REFERENCES groups (id),
+    seq INTEGER NOT NULL,
+    record BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    PRIMARY KEY (group_id, seq)
+) STRICT;
+CREATE TABLE group_members (
+    group_id BLOB NOT NULL REFERENCES groups (id),
+    account_id BLOB NOT NULL,
+    joined_seq INTEGER NOT NULL,
+    removed_seq INTEGER,
+    PRIMARY KEY (account_id, group_id)
+) STRICT;
+PRAGMA user_version = 4;
 ";
 
 fn failed(e: rusqlite::Error) -> Error {
@@ -1385,7 +1410,7 @@ mod tests {
         assert_eq!(int("synchronous"), 2, "2 is FULL");
         assert_eq!(int("fullfsync"), 1, "F_FULLFSYNC on macOS");
         assert_eq!(int("foreign_keys"), 1);
-        assert_eq!(int("user_version"), 3);
+        assert_eq!(int("user_version"), 4);
         assert_eq!(int("busy_timeout"), 5000);
         // A second start reads the same store and keeps its schema.
         drop(db);
@@ -1397,7 +1422,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 8);
+        assert_eq!(tables, 11);
     }
 
     /// The new vault's row, the compare-and-swap and the prune on their own.
@@ -1525,7 +1550,7 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 4;",
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 5;",
             )
             .unwrap();
         }
@@ -1543,7 +1568,7 @@ mod tests {
         let before = tree();
         let err = open(&path).unwrap_err().to_string();
         assert!(
-            err.contains("was made by a newer server (schema 4)"),
+            err.contains("was made by a newer server (schema 5)"),
             "{err}"
         );
         assert_eq!(tree(), before);
@@ -1739,12 +1764,20 @@ PRAGMA user_version = 1;
         }
     }
 
-    /// SYN-02.2 (schema 3, E17-S2; LD-327 (5)): no migration code, so a
-    /// store of schema 1 (E16) or 2 (E17-S1) is refused at open with a plain
-    /// message, and nothing in the folder changes.
+    /// SYN-02.2 (schema 4, E18-S2; LD-327 (5)): no migration code, so a
+    /// store of schema 1 (E16), 2 (E17-S1) or 3 (E17-S2) is refused at open
+    /// with a plain message, and nothing in the folder changes.
     #[test]
     fn syn02_2_an_older_schema_is_refused_and_folder_unchanged() {
-        for (version, schema) in [(1, SCHEMA_1.to_owned()), (2, TABLES.replace("3;", "2;"))] {
+        let schema_3 = format!(
+            "{}PRAGMA user_version = 3;",
+            TABLES.split("CREATE TABLE groups").next().unwrap()
+        );
+        for (version, schema) in [
+            (1, SCHEMA_1.to_owned()),
+            (2, schema_3.replace("3;", "2;")),
+            (3, schema_3.clone()),
+        ] {
             let scratch = Scratch::new();
             let path = scratch.0.join("store.sqlite");
             {

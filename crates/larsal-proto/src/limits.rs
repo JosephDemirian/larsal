@@ -19,6 +19,12 @@ pub const MAX_JSON: usize = 1024 * 1024;
 /// A wrap record (CRY-04.6), in bytes: 16 KiB for the hybrid record
 /// (CRY-05.14, SYN-01.16; was 4 KiB).
 pub const MAX_WRAP: usize = 16 * 1024;
+/// A member-list entry record (SHR-02.4, SHR-02.16, CRY-05.14), in bytes:
+/// 32 KiB, refused before it is parsed (D-SHR02-2's 16 KiB until E25-S3).
+pub const MAX_ENTRY: usize = 32 * 1024;
+/// Entries in one reply of `GET …/entries/{from}` (SHR-02.8, SHR-02.16): 30
+/// entries of 32 KiB stay under [`MAX_JSON`].
+pub const MAX_ENTRIES: usize = 30;
 /// A vault body, in bytes: FMT-01.31's vault file limit, 1 GiB + 64 MiB
 /// (LD-263 (13), LD-267 (7)). The largest body any route takes.
 pub const MAX_VAULT: u64 = 1_140_850_688;
@@ -81,6 +87,9 @@ mod tests {
             (8192, 8192, 32768, 100)
         );
         assert_eq!((MAX_JSON, MAX_WRAP), (1_048_576, 16_384));
+        // SHR-02.16: 32 KiB a record, 30 a reply, under 1 MiB together.
+        assert_eq!((MAX_ENTRY, MAX_ENTRIES), (32_768, 30));
+        const { assert!(MAX_ENTRY * MAX_ENTRIES < MAX_JSON) };
         assert_eq!(
             (MAX_RECORD_DEPTH, MAX_RECORD_NUMBER),
             (8, 9_007_199_254_740_991)
