@@ -367,9 +367,8 @@ struct MenuBarTests {
 // ⌘W's route through the File menu (APP-08.3, APP-08.19).
 @MainActor
 extension MenuBarTests {
-    /// ⌘W sent to the File menu as the menu bar sends it, with `key` the
-    /// window in front (nil: none or the main window). The shared rules' calls
-    /// are recorded, so the quit never happens; the log says what ran.
+    /// ⌘W sent to the File menu as the menu bar sends it, with `key` the window in front (nil: none or the main
+    /// window). The shared rules' calls are recorded, so the quit never happens; the log says what ran.
     static func commandW(_ window: MainWindowModel, key: NSWindow?) async throws -> (handled: Bool, log: [String]) {
         guard #available(macOS 14.4, *) else { return (false, []) }
         _ = NSApplication.shared  // the test process's own, never shown
