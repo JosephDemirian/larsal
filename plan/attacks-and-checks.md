@@ -28,7 +28,7 @@ Every attack here becomes a test where it can be automated, and a scripted manua
 | AT-B01 | Known answers for primitives | RFC and NIST test vectors | All pass |
 | AT-B02 | Known answers for whole files | Demo vaults made by the reference CLI | Every one opens with the expected content |
 | AT-B03 | Fresh randomness | Save 10,000 times | No master seed, IV, nonce, salt or field stream key repeats |
-| AT-B04 | One random source | Code search plus review | Only `larsal-crypto::random` produces random values |
+| AT-B04 | One random source | Code search plus review | Only `larsal-crypto::random` produces random values; the one named exception is the definition of `__getrandom_v03_custom` in crates/larsal-web/src/abi.rs (B16), which carries the page's `random` import into `larsal-crypto::random` and produces nothing itself (E20-S3: write_version.rs lets through that one text) |
 | AT-B05 | Constant time | Review plus a timing test on MAC checks | No timing difference beyond noise |
 | AT-B06 | KDF cost is real | Time an unlock with default settings on this Mac | At least the target time; stored settings equal the ones used |
 | AT-B07 | No padding oracle | Bad padding versus wrong key | The cipher API gives one error for any decrypt failure; in files, padding is checked only after integrity passes (spec/decisions.md LD-04); no timing difference beyond noise |
