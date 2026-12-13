@@ -1190,6 +1190,392 @@ P.push({ id: 'e7-s5', title: 'E7-S5 Passkeys (proposed)',
       html: () => e7s5Menu('Larsal', e7s5Only('Waiting for Larsal…')) },
   ] });
 // ---------- end E7-S5 proposal additions ----------
+// ---------- E20-S6 Web vault (proposed) ----------
+// The web vault's screens (WEB-01.23's 21 states, WEB-02.12, WEB-03) and the Mac's side of adding a browser (SYN-04.12, SYN-04.14, SYN-05.5, SYN-06.15), over demo data.
+// Words: E20W holds the words of the Messages tables of WEB-01, WEB-02, WEB-03, SYN-05, SYN-06 and FEA-04.10's state text, as the cards write them. Each text's element
+// names its source in data-m: a message id (a Mac message's button as id/button), `vault` (the vault's own text), `code` (a code), `data` (a value the server lists),
+// `board` (a slot label of this board, not the page's), `chrome` (the browser frame's address), `WEB-01.19` (the tab title), and in the Mac frames `mockup` (the locked
+// frames' words), `W-21` (E16-S8's words, owner's OK pending) and `finding` (words with no message id: the section's table proposes them).
+// Parts: the lock screen's card (lockedWindow), the main window's toolbar, sidebar, rows, rail and toast (shell, rail), notices, the dialog sheet (dlg), the settings window
+// (settingsWin) and the extension frames' browser chrome (browser), drawn plain: one tab, the page's own address https://site-a.test, no extension, puzzle or profile button.
+const E20W = { // the cards' words, as their Messages tables write them
+  "MSG-ACCOUNT-ADD-BROWSER": "In the web vault, choose Use a code from my Mac and type this code: <code>. It works for 15 minutes.",
+  "MSG-ACCOUNT-BROWSER-ADDED": "The browser was added to your account.",
+  "MSG-ACCOUNT-BROWSER-UNSIGNED": "The server lists a browser that your account did not approve. Remove it if you do not know it.",
+  "MSG-ACCOUNT-KIND-BROWSER": "Browser · web vault",
+  "MSG-CODE-COMPARE": "Check that the other screen shows the same code: <code>",
+  "MSG-CODE-FAILED-BROWSER": "The check did not work. Nothing was shared. Start again on your Mac and in the browser.",
+  "MSG-OTP-INVALID-KEY": "Invalid key",
+  "MSG-WEB-ACCOUNT-KEYS-CHANGED": "The server sent other account keys than your account's. Larsal stopped and kept nothing. Use Larsal on your Mac.",
+  "MSG-WEB-ACCOUNT-LABEL": "Account password",
+  "MSG-WEB-ACCOUNT-NEEDS-UPDATE": "This web vault cannot use your account yet: the server needs a newer Larsal. Use Larsal on your Mac.",
+  "MSG-WEB-ACCOUNT-PASSWORD-WRONG": "The account password is not right.",
+  "MSG-WEB-ACCOUNT-TITLE": "Unlock your account",
+  "MSG-WEB-ACCOUNT-UNLOCK": "Unlock",
+  "MSG-WEB-ADD-BODY": "To open your vaults here, this browser needs your account. Get it from a Mac that is signed in to your account, or with your Recovery Kit. You type your account password at every visit.",
+  "MSG-WEB-ADD-CODE": "Use a code from my Mac",
+  "MSG-WEB-ADD-KIT": "Use my Recovery Kit",
+  "MSG-WEB-ADD-TITLE": "Add this browser",
+  "MSG-WEB-ADD-UNFINISHED": "Adding this browser did not finish, so it cannot open your vaults. Choose Add this browser to add it again.",
+  "MSG-WEB-ALL-ENTRIES": "All entries",
+  "MSG-WEB-CANCEL": "Cancel",
+  "MSG-WEB-CLEAR-BUTTON": "Clear clipboard",
+  "MSG-WEB-CLEAR-FAILED": "Your browser did not let Larsal clear the clipboard. It may still hold what you copied.",
+  "MSG-WEB-CODE-HELP": "On your Mac, open your account in Larsal's settings and choose Add a Browser. The code works for 15 minutes.",
+  "MSG-WEB-CODE-LABEL": "Code",
+  "MSG-WEB-CODE-LOAD-FAILED": "Larsal could not load its code from the server. Reload the page. If this keeps happening, the server's files may have changed: use Larsal on your Mac.",
+  "MSG-WEB-CODE-TITLE": "Type the code from your Mac",
+  "MSG-WEB-CODE-USED": "This code was already used. Start again on your Mac.",
+  "MSG-WEB-CODE-WRONG": "This code is not right, or it has expired. Start again on your Mac.",
+  "MSG-WEB-CODES-DIFFER": "Codes differ",
+  "MSG-WEB-CODES-MATCH": "Codes match",
+  "MSG-WEB-COMPARE": "Check that your Mac shows the same code: <code>",
+  "MSG-WEB-COMPARE-FAILED": "The check did not work. Nothing was shared. Start again on your Mac and in this browser.",
+  "MSG-WEB-COMPARE-WAIT": "Waiting for your Mac…",
+  "MSG-WEB-CONTINUE": "Continue",
+  "MSG-WEB-COPIED": "<label> copied. Larsal clears the clipboard in 10 seconds if your browser allows it.",
+  "MSG-WEB-COPY": "Copy",
+  "MSG-WEB-COPY-EMPTY": "<label> is empty. Nothing to copy.",
+  "MSG-WEB-COPY-FAILED": "Your browser did not let Larsal copy. Nothing was copied.",
+  "MSG-WEB-EXPIRED": "Expired",
+  "MSG-WEB-FIELD-ATTACHMENTS": "Attachments",
+  "MSG-WEB-FIELD-CODE": "One-time code",
+  "MSG-WEB-FIELD-EXPIRES": "Expires",
+  "MSG-WEB-FIELD-NOTES": "Notes",
+  "MSG-WEB-FIELD-PASSKEY": "Passkey",
+  "MSG-WEB-FIELD-PASSWORD": "Password",
+  "MSG-WEB-FIELD-TAGS": "Tags",
+  "MSG-WEB-FIELD-TITLE": "Title",
+  "MSG-WEB-FIELD-USERNAME": "Username",
+  "MSG-WEB-FIELD-WEBSITE": "Website",
+  "MSG-WEB-FINISH": "Sign in with the new passkey",
+  "MSG-WEB-FINISH-BODY": "Use your new passkey once more to sign in.",
+  "MSG-WEB-FINISH-TITLE": "Finish adding this browser",
+  "MSG-WEB-HIDDEN": "••••••••",
+  "MSG-WEB-HIDE": "Hide",
+  "MSG-WEB-KEPT-FAILED": "This browser's saved account key could not be used. Get the key from your Mac or with your Recovery Kit.",
+  "MSG-WEB-KIT-FAILED": "The Recovery Kit or the account password is not right.",
+  "MSG-WEB-KIT-HELP": "Type or paste the lines of your Recovery Kit. This page checks that the kit is for this server. It can't check the Fingerprint line: your browser checks this server's certificate.",
+  "MSG-WEB-KIT-LABEL": "Recovery Kit",
+  "MSG-WEB-KIT-OTHER-ACCOUNT": "This Recovery Kit is for another account than the passkey you signed in with.",
+  "MSG-WEB-KIT-OTHER-SERVER": "This Recovery Kit is for another server: <server>. Open the web vault of that server.",
+  "MSG-WEB-KIT-TITLE": "Type your Recovery Kit",
+  "MSG-WEB-KIT-UNREADABLE": "Larsal can't read this as a Recovery Kit. Check each line and try again.",
+  "MSG-WEB-KNOWN-BODY": "This browser keeps no key of your account. Get it from a Mac that is signed in to your account, or with your Recovery Kit.",
+  "MSG-WEB-KNOWN-TITLE": "Get your account key",
+  "MSG-WEB-LIMIT-CLIPBOARD": "A copied value stays on the clipboard if your browser does not let Larsal clear it, or if you close the tab within 10 seconds. Larsal's clear also replaces anything you copied after it.",
+  "MSG-WEB-LIMIT-EXTENSIONS": "Browser extensions that you allow on this site can read this page, including what you type and what you show here. Larsal cannot stop them. Use only extensions you trust, or Larsal on your Mac.",
+  "MSG-WEB-LIMIT-MEMORY": "The page's own code can read the vault code's memory. Larsal wipes each step's working keys and fills that memory with zeros at every lock, which protects against later reads, not against changed code from the server. A few working values are kept by your browser where Larsal cannot wipe them, until the browser reuses that space.",
+  "MSG-WEB-LIMIT-ROLLBACK": "The web vault keeps nothing between visits, so it cannot notice when a server serves an older version of a vault. Larsal on your Mac notices.",
+  "MSG-WEB-LIMIT-SAVED-PASSWORD": "Your browser may offer to save a password you type. Larsal asks it not to, and some browsers do it anyway.",
+  "MSG-WEB-LIMIT-TYPED": "What you type passes through the page: your account password, a master password, your Recovery Kit and an approval code become a JavaScript string before they reach the vault code. Larsal empties each field and wipes its own copies, but a browser cannot wipe a string, so it stays in the tab's memory until the browser reuses it. The same holds for a value you show or copy.",
+  "MSG-WEB-LIMITS": "What else this web vault cannot protect",
+  "MSG-WEB-LIST-EMPTY": "No entries",
+  "MSG-WEB-LOAD-STUCK": "If Larsal does not open, reload the page. If it still does not open, its files on the server may have changed: use Larsal on your Mac.",
+  "MSG-WEB-LOADING": "Opening Larsal…",
+  "MSG-WEB-LOCK": "Lock",
+  "MSG-WEB-LOCKED": "Larsal locked. Sign in again to open your vaults.",
+  "MSG-WEB-LOCKED-ERROR": "Larsal stopped after an error and locked. Nothing was changed. Sign in again.",
+  "MSG-WEB-LOCKED-IDLE": "Larsal locked after 5 minutes without use. Sign in again to open your vaults.",
+  "MSG-WEB-MASTER-LABEL": "Master password",
+  "MSG-WEB-MASTER-WRONG": "The master password is not right. If this vault also needs a key file or a security key, open it in Larsal on your Mac.",
+  "MSG-WEB-NETWORK": "Larsal could not reach the server. Check your connection, then try again.",
+  "MSG-WEB-NO-WEBAUTHN": "This browser can't use passkeys on this page. Use a browser that supports passkeys, or Larsal on your Mac.",
+  "MSG-WEB-NOT-KEPT": "This browser can't keep your account key, so each visit needs your Mac or your Recovery Kit.",
+  "MSG-WEB-OK": "OK",
+  "MSG-WEB-PASSKEY-BODY": "Your browser asks where to save it. It shows as \"<name>\". Larsal uses it to sign you in here.",
+  "MSG-WEB-PASSKEY-CANCELLED": "The passkey was not used. Try again. If this browser has no passkey for Larsal yet, choose Add this browser.",
+  "MSG-WEB-PASSKEY-FAILED": "Your passkey could not be used here. Try again, or use another passkey.",
+  "MSG-WEB-PASSKEY-LINE": "Sign in to <rp> as <user>",
+  "MSG-WEB-PASSKEY-MAKE": "Make passkey",
+  "MSG-WEB-PASSKEY-TITLE": "Make a passkey for this browser",
+  "MSG-WEB-PASSKEY-UNSUITABLE": "This passkey can't be used with Larsal. Use a passkey that checks your fingerprint, face or device password.",
+  "MSG-WEB-PASSKEY-WAIT": "Waiting for your passkey…",
+  "MSG-WEB-RATE-LIMITED": "Too many tries. Wait a minute, then try again.",
+  "MSG-WEB-READ-ONLY": "Read only. To change entries, use Larsal on your Mac.",
+  "MSG-WEB-SCRIPT-OFF": "The web vault needs JavaScript. Turn it on for this site, or use Larsal on your Mac.",
+  "MSG-WEB-SEARCH-EMPTY": "No results. Search looks in titles, usernames, websites, notes and tags.",
+  "MSG-WEB-SEARCH-INVALID": "This regular expression is not valid.",
+  "MSG-WEB-SEARCH-LABEL": "Search entries",
+  "MSG-WEB-SEARCH-TOO-LONG": "This search is too long: it can have at most 1,024 characters.",
+  "MSG-WEB-SERVED-CODE": "We can't see your passwords, files or keys. Only you hold them. The main limit of this web vault: its code comes from the server each time you open it, so whoever runs the server, or someone who breaks into it, could send code that reads what you type and what you open here. Larsal on your Mac and Larsal's browser extension do not have this limit.",
+  "MSG-WEB-SERVER-ERROR": "The server could not do this. Try again later.",
+  "MSG-WEB-SESSION-ENDED": "Your session ended. Sign in again to open your vaults.",
+  "MSG-WEB-SHOW": "Show",
+  "MSG-WEB-SIGNIN-ADD": "Add this browser",
+  "MSG-WEB-SIGNIN-BUTTON": "Sign in with a passkey",
+  "MSG-WEB-SIGNIN-REFUSED": "The server did not accept this passkey. If this browser was removed from your account, add it again.",
+  "MSG-WEB-SIGNIN-TITLE": "Sign in to your Larsal account",
+  "MSG-WEB-UNLOCKING": "Unlocking…",
+  "MSG-WEB-VAULT-NEEDS-UPDATE": "This vault needs a newer Larsal than this web vault. Open it in Larsal on your Mac.",
+  "MSG-WEB-VAULT-NO-PART": "This vault can be opened only in Larsal on your Mac.",
+  "MSG-WEB-VAULT-TOO-COSTLY": "This vault's settings need <MiB> MiB of memory, more than a browser can give it. Open it in Larsal on your Mac. To open it here too, lower the vault's memory setting there.",
+  "MSG-WEB-VAULT-UNLOCK": "Unlock",
+  "MSG-WEB-VAULT-UNLOCK-TITLE": "Unlock <vault>",
+  "MSG-WEB-VAULT-UNSIGNED": "This vault's copy on the server is not signed by your account, so Larsal did not open it. Open it in Larsal on your Mac.",
+  "MSG-WEB-VAULTS": "Vaults",
+  "MSG-WEB-VAULTS-EMPTY": "This account has no vaults on the server yet. Sync a vault from Larsal on your Mac to open it here.",
+  "MSG-WEB-VAULTS-TITLE": "Your vaults",
+  "MSG-WEB-WAIT-MAC-MATCH": "Waiting for Codes match on your Mac…",
+  "MSG-WEB-WASM-OFF": "This browser has WebAssembly turned off, so the web vault cannot run here. Lockdown Mode and some security settings turn it off. Use Larsal on your Mac, or allow WebAssembly for this site.",
+};
+const E20 = { name: 'Larsal def0 b17f', add: '5ZHR 54ET E4HE KXTB 5KO2 IVXY EY', cmp: '685 785', other: 'https://site-b.test:443' }; // WEB-03.3's passkey name for S8.acct; SYN-06.11's code; SYN-05.4's code; another server's kit
+const E20IN = 'autocomplete="off" spellcheck="false" autocapitalize="off"'; // WEB-01.20: every password, kit and code field
+const e20fill = (id, vars = {}) => esc(E20W[id]).replace(/&lt;([A-Za-z]+)&gt;/g, (all, k) => (k in vars ? vars[k] : all));
+const e20t = (tag, id, attrs = '', vars) => `<${tag} data-m="${id}"${attrs ? ' ' + attrs : ''}>${e20fill(id, vars)}</${tag}>`;
+const e20d = (kind, t, tag = 'span', attrs = '') => `<${tag} data-m="${kind}"${attrs ? ' ' + attrs : ''}>${esc(t)}</${tag}>`;
+const e20b = (t) => `<span data-m="board">${t}</span>`;
+const e20Fit = (win) => { win.closest('figure').style.width = 'min-content'; };
+// A page whose card needs more height than its frame gets it, so no state is drawn cut short: the frame grows until nothing overflows the page and the card has 56px to spare.
+const e20Grow = (win) => { const page = win.querySelector('.bpage'), lock = win.querySelector('.lock'), card = lock && lock.firstElementChild;
+  for (let i = 0; card && i < 3; i++) { const need = Math.max(page.scrollHeight - page.clientHeight, 0) + 56 - (lock.clientHeight - card.offsetHeight); if (need <= 0) break; win.style.height = (win.offsetHeight + need) + 'px'; }
+  e20Fit(win); };
+// The browser chrome of the extension frames (extension-popup-entry), plain: the tab title is always Larsal and the address is the page's own origin (WEB-01.19).
+const e20Browser = (page) => `<div class="bw"><div class="btabs"><div class="lights"><i></i><i></i><i></i></div><div class="btab">${ic('globe-simple')}<span data-m="WEB-01.19">Larsal</span>${ic('x')}</div></div>
+  <div class="btool">${ic('arrow-left')}${ic('arrow-right')}${ic('arrow-clockwise')}<div class="omni">${ic('lock-simple')}<span data-m="chrome">https://<b>site-a.test</b></span></div></div>
+  <div class="bpage app">${page}</div></div>`;
+const e20Lock = () => `<button class="btn" data-m="MSG-WEB-LOCK">${ic('lock-simple')}${e20fill('MSG-WEB-LOCK')}</button>`; // the main window's Lock button, without its shortcut
+// The lock screen's card (lock-locked-password-key-file-security-key) on the page: the sheet on the ground, a bar for Lock where the state has it, the centred card.
+const e20Page = (body, { lock = false, narrow = false } = {}) => `<div style="display:flex;flex-direction:column;height:100%;background:var(--ground)">
+  ${lock ? `<div style="height:52px;flex:none;display:flex;align-items:center;justify-content:flex-end;padding:0 12px">${e20Lock()}</div>` : ''}
+  <main class="sheet" style="margin:${lock ? '0 8px 8px' : '8px'};flex:1${narrow ? ';padding:16px 16px 0' : ''}"><div class="lock"><div class="ucard"${narrow ? ' style="width:100%"' : ''}>${body}</div></div></main></div>`;
+const e20head = (c, icon, title, body = '', vars) => tile(c, icon, 'xl') + e20t('h1', title, '', vars) + (body ? e20t('p', body, 'style="margin:8px 0 0;color:var(--muted)"', vars) : '');
+const e20Btn = (id, cls = '', icon = '', attrs = '') => `<button class="btn ${cls}" data-m="${id}"${attrs ? ' ' + attrs : ''}>${icon ? ic(icon) : ''}${e20fill(id)}</button>`;
+const e20Two = (a, b) => `<div style="display:flex;gap:8px">${e20Btn(a, 'xl', '', 'style="flex:1"')}${e20Btn(b, b === 'MSG-WEB-CODES-MATCH' ? 'xl' : 'primary xl', '', 'style="flex:1"')}</div>`; // as acctCard; the compare has no default (SYN-05.5)
+const e20Go = (id) => e20Two('MSG-WEB-CANCEL', id);
+const e20Field = (label, { value = '', bad = false, off = false, err = '' } = {}) => `<div>${e20t('label', label, 'class="lab"')}<div class="inp lg${bad ? ' bad' : ''}${off ? ' off' : ''}">${ic('key')}<input type="password"${value ? ` value="${esc(value)}"` : ''} ${E20IN}${off ? ' disabled' : ''}></div>${err}</div>`;
+// The lock card's error line (.ucard .uerr), drawn on the message sheets outside a card, so its rules come inline.
+const e20Err = (id) => `<div class="uerr" style="margin-top:8px;display:flex;gap:6px;color:var(--negative);font-size:13px;line-height:18px"><span style="display:flex;flex:none;margin-top:1px">${ic('warning-circle')}</span>${e20t('span', id)}</div>`;
+const e20N = (id, kind = '', icon = 'warning-circle', acts = '', vars) => `<div class="notice ${kind}" role="status" style="margin:0;text-align:left">${ic(icon)}<div style="flex:1;min-width:0">${e20t('div', id, '', vars)}${acts ? `<div class="acts">${acts}</div>` : ''}</div></div>`;
+const e20Act = (id) => `<button data-m="${id}">${e20fill(id)}</button>`;
+const e20Busy = (id) => e20Btn(id, 'primary xl wide', '', 'disabled'); // the primary button while it works (MSG-WEB-UNLOCKING, MSG-WEB-PASSKEY-WAIT)
+const e20Card = (head, rest = '') => `${head}<div class="stack">${rest}</div>`;
+const e20Only = (c, icon, id, foot = '') => tile(c, icon, 'xl') + e20t('p', id, 'role="status" style="margin:18px 0 0;font-size:15px;line-height:22px"') + (foot ? `<div class="stack">${foot}</div>` : '');
+const e20Code = () => `<div>${e20t('label', 'MSG-WEB-CODE-LABEL', 'class="lab"')}<div class="inp lg">${ic('key')}<input type="text" class="mono" data-m="code" value="${E20.add}" ${E20IN}></div></div>`;
+// WEB-01.22: the limits behind MSG-WEB-LIMITS, the summary of a details element that opens with no script of the page.
+const E20LIM = ['TYPED', 'MEMORY', 'CLIPBOARD', 'ROLLBACK', 'SAVED-PASSWORD', 'EXTENSIONS'];
+const e20Limits = (open) => `<details${open ? ' open' : ''} style="text-align:left"><summary style="list-style:none;display:flex;gap:6px;align-items:center;cursor:pointer;font-size:13px;line-height:18px;font-weight:500">${ic(open ? 'caret-down' : 'caret-right')}${e20t('span', 'MSG-WEB-LIMITS')}</summary>${open ? `<div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">${E20LIM.map((k) => e20t('p', 'MSG-WEB-LIMIT-' + k, 'style="margin:0;font-size:13px;line-height:18px;color:var(--muted)"')).join('')}</div>` : ''}</details>`;
+const e20Signin = (notes = '', open = false) => e20Card(e20head('--teal', 'keyhole', 'MSG-WEB-SIGNIN-TITLE'), notes + e20Btn('MSG-WEB-SIGNIN-BUTTON', 'primary xl wide', 'fingerprint') + e20Btn('MSG-WEB-SIGNIN-ADD', 'xl wide')
+  + `<div class="notice neu" style="margin:0">${ic('info')}${e20t('div', 'MSG-WEB-SERVED-CODE', 'style="flex:1;min-width:0"')}</div>` + e20Limits(open));
+const e20Compare = () => tile('--cyan', 'shield-check', 'xl') + `<div data-m="MSG-WEB-COMPARE" style="width:100%"><h1>${e20fill('MSG-WEB-COMPARE', { code: '' }).trim()}</h1><div style="margin-top:16px">${s8big(E20.cmp)}</div></div>`
+  + `<div class="stack">${e20Two('MSG-WEB-CODES-DIFFER', 'MSG-WEB-CODES-MATCH')}</div>`;
+// The vault list (WEB-01.8): one button per vault in the server's order, by id; a vault opened in this visit by its name.
+const E20V = [['3e9e 316b', '84.0 KB', 'Personal'], ['7e69 8c5e', '12.4 KB'], ['a844 6a35', '1.2 MB']];
+const e20Vaults = () => e20Card(e20head('--teal', 'vault', 'MSG-WEB-VAULTS-TITLE'), `<div class="panel" style="padding:4px">${E20V.map(([id, size, name]) => `<button class="row" data-m="MSG-WEB-VAULT-ROW" style="display:flex;align-items:center;gap:12px;padding:0 12px">${tile('--gray', 'vault', 'md')}<span style="flex:1;min-width:0">${name ? esc(name) : 'Vault ' + id} · ${size}</span>${ic('caret-right')}</button>`).join('')}</div>`);
+const e20VaultUnlock = (vault, more = '') => e20Card(e20head('--gray', 'vault', 'MSG-WEB-VAULT-UNLOCK-TITLE', '', { vault }), e20Field('MSG-WEB-MASTER-LABEL') + more + e20Go('MSG-WEB-VAULT-UNLOCK'));
+// Browse and entry (WEB-01.11): the main window's parts (main-main-window-light, -dark), holding only what WEB-01 gives the page.
+const E20G = [...GROUPS, { id: 'bin', name: 'Recycle Bin', icon: 'trash', c: '--gray' }]; // the recycle bin is a group of the vault
+const e20Logo = (e, size = '') => (e.icon ? logo(e, size) : logo({ title: e.title }, size).replace('<span class="logo', '<span data-m="vault" class="logo')); // a custom icon shows as the default icon
+const e20Expired = (e) => !!e.expires && new Date(e.expires) < NOW;
+const e20Mark = (icon, id, style = '') => `<i class="ph ph-${icon}" role="img" data-m="${id}" aria-label="${esc(E20W[id])}"${style ? ` style="${style}"` : ''}></i>`;
+const e20Row = (e, on) => `<button class="row" role="option" aria-selected="${on}" style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;padding:0 10px">
+  <span class="idc">${e20Logo(e)}<span>${e20d('vault', e.title, 'b')}${e.username ? e20d('vault', e.username, 'small') : ''}</span></span><span style="display:flex;gap:8px;align-items:center;color:var(--muted)">${e.totp ? ic('clock-countdown') : ''}${e20Expired(e) ? e20Mark('calendar-x', 'MSG-WEB-EXPIRED', 'color:var(--negative)') : ''}</span></button>`;
+const e20si = (on, tileH, label, cls = '') => `<li><button class="si ${cls}"${on ? ' aria-current="page"' : ''}>${tileH}${label}</button></li>`;
+const e20Side = (view) => `<aside class="sb"><ul style="margin-top:2px">${e20si(view === 'all', tile('--blue', 'tray'), e20t('span', 'MSG-WEB-ALL-ENTRIES', 'class="lbl"'))}${e20si(view === 'expired', tile('--orange', 'calendar-x'), e20t('span', 'MSG-WEB-EXPIRED', 'class="lbl"'))}</ul>
+  <ul style="margin-top:18px">${E20G.map((g) => e20si(view === g.id, tile(g.c, g.icon), e20d('vault', g.name, 'span', 'class="lbl"'), g.parent ? 'sub' : '')).join('')}</ul></aside>`;
+const e20Tb = () => `<div class="tb"><div class="left" style="padding-left:18px">${tile('--teal', 'keyhole', 'md')}</div>
+  <label class="search">${ic('magnifying-glass')}<input data-m="MSG-WEB-SEARCH-LABEL" placeholder="${esc(E20W['MSG-WEB-SEARCH-LABEL'])}" aria-label="${esc(E20W['MSG-WEB-SEARCH-LABEL'])}" maxlength="1024" ${E20IN}></label>
+  <div class="right" style="align-items:center">${e20t('span', 'MSG-WEB-READ-ONLY', 'style="font-size:12px;line-height:16px;color:var(--muted);white-space:nowrap;margin-right:4px"')}${e20Btn('MSG-WEB-VAULTS', '', 'vault')}${e20Lock()}</div></div>`;
+const e20Lab = (k) => e20t('span', 'MSG-WEB-FIELD-' + k);
+const e20Ib = (icon, id) => ibtn(icon, esc(E20W[id])).replace('<button ', `<button data-m="${id}" `); // the rail's icon buttons, named by the message
+const e20Copy = () => e20Ib('copy', 'MSG-WEB-COPY');
+function e20Entry(e, reveal) {
+  let h = `<div class="rhead">${e20Logo(e, 'lg')}<div style="min-width:0">${e20t('span', 'MSG-WEB-FIELD-TITLE', 'style="display:block;font-size:12px;line-height:16px;color:var(--muted)"')}${e20d('vault', e.title, 'h2')}</div></div><div style="height:16px"></div><div class="panel">`;
+  if (e.username) h += fld(e20Lab('USERNAME'), e20d('vault', e.username), e20Copy());
+  if (e.password) h += `<div class="fld"><div><span class="lb">${e20Lab('PASSWORD')}</span>${reveal ? `<span class="v pw" data-m="vault">${pwHtml(e.password)}</span>` : e20t('span', 'MSG-WEB-HIDDEN', 'class="v pw"')}</div>${e20Ib(reveal ? 'eye-slash' : 'eye', reveal ? 'MSG-WEB-HIDE' : 'MSG-WEB-SHOW')}${e20Copy()}</div>`;
+  if (e.url) h += fld(e20Lab('WEBSITE'), e20d('vault', e.url), e20Copy()); // plain text, never a link (WEB-01.11)
+  if (e.totp) h += `<div class="fld otp"><div><span class="lb">${e20Lab('CODE')}</span><span class="big num" data-m="code" data-totp="${e.totp}">${fmtCode(code(e.totp, step()))}</span><div class="bar"><i data-tick></i></div></div>${e20Copy()}</div>`; // the seconds left as the bar alone: no message has words for them (the table)
+  if (e.passkey) h += fld(e20Lab('PASSKEY'), e20t('span', 'MSG-WEB-PASSKEY-LINE', '', { rp: esc(e.passkey), user: esc(e.username) }), `<span class="ibtn" style="cursor:default">${ic('fingerprint')}</span>`); // no Show, no Copy
+  h += '</div>';
+  let more = '';
+  if (e.tags.length) more += fld(e20Lab('TAGS'), `<span class="chips">${e.tags.map((t) => e20d('vault', '#' + t, 'span', 'class="chip"')).join('')}</span>`); // the main window's tag chips, # and the tag
+  if (e.files.length) more += fld(e20Lab('ATTACHMENTS'), e.files.map((f) => `<span class="file">${ic('paperclip')}${e20d('vault', f.name)}</span>`).join('')); // by name only
+  if (e.notes) more += fld(e20Lab('NOTES'), `<span class="v wrap" data-m="vault">${esc(e.notes)}</span>`);
+  if (e.expires) more += fld(e20Lab('EXPIRES'), `<span style="display:inline-flex;gap:6px;align-items:center">${e20d('vault', fmtDate(e.expires))}${e20Expired(e) ? e20Mark('calendar-x', 'MSG-WEB-EXPIRED', 'color:var(--negative)') : ''}</span>`);
+  return h + (more ? `<div class="panel">${more}</div>` : '');
+}
+const e20Toast = (id, vars, icon = '', style = '') => `<div class="toast" role="status"${style ? ` style="${style}"` : ''}>${icon ? ic(icon) : ''}${e20t('span', id, '', vars)}</div>`;
+function e20Browse({ view = 'all', sel = 'github', reveal = false, note = '', toast = '' } = {}) {
+  const list = view === 'expired' ? live.filter(e20Expired) : live;
+  return `<div class="shell" style="background:var(--ground)">${e20Tb()}${e20Side(view)}<main class="sheet"><div class="trow"><div>${e20t('h1', view === 'expired' ? 'MSG-WEB-EXPIRED' : 'MSG-WEB-ALL-ENTRIES')}</div></div>${note}
+    <div class="work"><section class="tbl"><div class="rows" role="listbox">${list.map((e) => e20Row(e, e.id === sel)).join('')}</div></section><aside class="rail">${e20Entry(byId(sel), reveal)}</aside></div></main></div>${toast}`;
+}
+// Message sheets (as E16-S8's): each slot names its states, its message id and its rule; data-state lists the states whose row allows it (WEB-01.23).
+const e20Slot = ([state, label, html]) => `<label class="lab">${e20b(`${state.replace(/ /g, ', ')} <small>· ${label}</small>`)}</label><div data-state="${state}" style="margin-bottom:16px">${html}</div>`;
+const e20Sheet = (slots) => `<div class="panel" style="width:600px;margin:0;padding:20px 20px 4px">${slots.map(e20Slot).join('')}</div>`;
+const e20Sheets = (a, b) => `<div style="display:flex;gap:32px;align-items:flex-start">${e20Sheet(a)}${e20Sheet(b)}</div>`;
+const E20NET = () => e20N('MSG-WEB-NETWORK', 'warn', 'cloud-slash');
+const E20SRV = () => e20N('MSG-WEB-SERVER-ERROR');
+const e20Empty = (id) => `<div class="empty" style="margin:0">${e20t('span', id)}</div>`; // the main window's empty list
+const e20Unlocking = (label, value) => `<div class="stack" style="margin:0;display:flex;flex-direction:column;gap:12px">${e20Field(label, { value, off: true })}${e20Busy('MSG-WEB-UNLOCKING')}</div>`;
+const e20Mini = (label, page) => `<div data-state="loading"><label class="lab">${e20b(label)}</label><div style="width:452px;height:372px;border-radius:12px;overflow:hidden;box-shadow:var(--win-shadow);background:var(--ground)">${e20Browser(page)}</div></div>`;
+const e20Loading = (stuck, off) => `<div style="height:100%;display:grid;place-items:center;background:var(--ground)"><div style="width:340px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px">${tile('--teal', 'keyhole', 'xl')}${e20t('p', 'MSG-WEB-LOADING', 'role="status" style="margin:0;color:var(--muted)"')}${off ? e20t('p', 'MSG-WEB-SCRIPT-OFF', 'style="margin:0"') : ''}${stuck ? e20t('p', 'MSG-WEB-LOAD-STUCK', 'style="margin:0;font-size:13px;line-height:18px;color:var(--muted)"') : ''}</div></div>`;
+// The Mac: Settings, Sync from E16-S8 (e16-s8-devices), its device list with the account's browsers (SYN-04.14), and Add a Browser beside Add a Mac (SYN-06.15).
+const e20Mac = (me) => e20d('data', 'Mac') + (me ? '<span class="pill neu">This Mac</span>' : '');
+const e20DevRow = (icon, nameH, added, seen, act = '') => `<tr><td><span class="inline">${ic(icon)}${nameH}</span></td><td class="num">${e20d('data', added)}</td><td class="num">${e20d('data', seen)}</td><td class="act">${act}</td></tr>`;
+const E20RM = '<button class="btn sm" style="color:var(--negative)">Remove…</button>';
+const e20SyncPage = () => `<div data-m="W-21">${grp('Server', row(e20d('data', S8.srv, 'span', 'class="mono"'), `<span class="mono" data-m="data">${s8lines(S8.fp, 4)}</span>`, ''))}
+  <div class="grp"><div class="panel tbl-p"><table class="mini"><thead><tr><th>Name</th><th>Added</th><th>Last seen</th><th></th></tr></thead><tbody>
+  ${e20DevRow('desktop', e20Mac(true), 'Oct 3, 2026', 'Today, 10:28')}${e20DevRow('desktop', e20Mac(false), 'Oct 20, 2026', 'Oct 26, 18:04', E20RM)}
+  ${e20DevRow('browser', `<span>${e20d('data', 'Browser', 'span', 'style="display:block"')}${e20t('small', 'MSG-ACCOUNT-KIND-BROWSER', 'style="display:block;color:var(--muted);font-size:12px;line-height:16px"')}</span>`, 'Oct 26, 2026', 'Today, 10:24', E20RM)}
+  ${e20DevRow('browser', e20d('data', 'Browser'), 'Oct 25, 2026', 'Oct 25, 21:40')}
+  <tr><td colspan="4" style="border-top:0;padding-top:0">${note15('warn', 'warning', [e20t('span', 'MSG-ACCOUNT-BROWSER-UNSIGNED')], '<button data-m="MSG-ACCOUNT-BROWSER-UNSIGNED/Remove">Remove</button><button data-m="MSG-ACCOUNT-BROWSER-UNSIGNED/Not Now">Not Now</button>')}</td></tr></tbody></table></div>
+  <p class="help" style="margin:10px 2px 0">Account <span class="mono" data-m="data">${S8.acct}</span>. A removed Mac can sign in again only after you approve it with a code.</p></div>
+  ${grp('', row('Add a Mac', 'Shows a code to type on the new Mac. It works for 15 minutes.', '<button class="btn sm">Add a Mac…</button>') + row('<span data-m="finding">Add a Browser</span>', '', '<button class="btn sm" data-m="finding">Add a Browser…</button>')
+    + row('Sign out everywhere', 'Signs out every other Mac and removes it from this account. Its vault files stay as they are.', '<button class="btn sm" style="color:var(--negative)">Sign Out Everywhere…</button>'))}</div>`;
+const e20Devices = () => settingsWin({ page: 'sync' }, SET8, { ...SETP, sync: e20SyncPage }).replace('<div class="set">', '<div class="set" data-m="mockup">')
+  .replace('<span class="lbl">Sync</span>', '<span class="lbl" data-m="W-21">Sync</span>').replace('<b>Sync</b>', '<b data-m="W-21">Sync</b>');
+const e20Split = (id) => E20W[id].split(' <code>'); // a message drawn around its code, as E16-S8's Add a Mac sheet
+const e20AddBrowser = () => dlg('--cyan', 'browser', `<span data-m="MSG-ACCOUNT-ADD-BROWSER" data-part="1">${esc(e20Split('MSG-ACCOUNT-ADD-BROWSER')[0])}</span>`, '',
+  `<div data-m="MSG-ACCOUNT-ADD-BROWSER" data-part="code">${s8big(s8lines(E20.add, 4))}</div><p class="dt" style="margin:10px 0 0"><span data-m="MSG-ACCOUNT-ADD-BROWSER" data-part="2">${esc(e20Split('MSG-ACCOUNT-ADD-BROWSER')[1].replace(/^\. /, ''))}</span></p>`,
+  cancel().replace('<button', '<button data-m="MSG-ACCOUNT-ADD-BROWSER/Cancel"'));
+const e20MacCompare = () => dlg('--cyan', 'shield-check', `<span data-m="MSG-CODE-COMPARE" data-part="1">${esc(e20Split('MSG-CODE-COMPARE')[0])}</span>`, '', `<div data-m="MSG-CODE-COMPARE" data-part="code">${s8big(E20.cmp)}</div>`,
+  '<button class="btn lg" data-m="MSG-CODE-COMPARE/Codes differ">Codes differ</button><button class="btn lg" data-m="MSG-CODE-COMPARE/Codes match">Codes match</button>');
+const e20MacMsg = (c, icon, id) => dlg(c, icon, e20t('span', id), '', '', `<button class="btn lg primary" data-m="${id}/OK">OK</button>`);
+const e20pg = (id, t, n, st, page, o = {}) => ({ id, t, n, st, w: o.w || 690, h: o.h || 620, after: o.after || e20Grow, html: () => e20Browser(page()) });
+const e20card = (id, t, n, st, html) => ({ id, t, n, st, card: true, after: e20Fit, html });
+P.push({ id: 'e20-s6', title: 'E20-S6 Web vault (proposed)',
+  line: 'Adds the web vault over demo data, each frame light and dark: every state of WEB-01.23 with its message ids, from loading to entry, and each state\'s other messages on four message sheets; the sign-in with MSG-WEB-SERVED-CODE in full under the sign-in button and the known limits behind MSG-WEB-LIMITS (WEB-02.12, WEB-01.22), also 360 pixels wide; adding this browser by a code from a Mac and by the Recovery Kit, and a later visit (WEB-03.9 to WEB-03.12); the account unlock, the vault list and the vault unlock with the Argon2 ceiling\'s message (WEB-01.7 to WEB-01.10); browse and entry built from the Mac main window\'s parts, holding only what WEB-01.11 to WEB-01.15 give the page; the lock and the clipboard that was not cleared (WEB-01.17, WEB-01.14); and the Mac\'s side: Add a Browser and its sheet, the compare and its messages, and the device list with a browser that passed SYN-04.14\'s check and one that failed (SYN-04.12, SYN-04.14, SYN-05.5, SYN-06.15). Each page sits in a plain browser frame at the page\'s own address, https://site-a.test, under the tab title Larsal (WEB-01.19). Every text on a page is a card message in its card\'s words, with its id in the frame\'s note; the rest is the vault\'s own text or a code. The Mac frames keep E16-S8\'s words (W-21) and add the cards\' messages. Words with no card id are findings (the table), never new copy. Drawn as LD-268 and LD-479 say: not tool-compared and not in manifest.json; the owner\'s one-pass review is asked for and blocks no build.',
+  table: [
+    ['e20-s6-mac-devices', '(no message id: SYN-06.15 names the action “Add a Browser”, which E20-S7 adds beside Add a Mac)', 'Add a Browser (the row) · Add a Browser… (its button)', 'SYN-06.15'],
+    ['e20-s6-mac-devices', 'Macs of your account (E16-S8\'s heading of the device list, W-21)', 'no heading: the list now holds browsers too (SYN-04.14); a card row for its heading', 'SYN-04.14'],
+    ['e20-s6-mac-add-browser', 'In the web vault, choose Use a code from my Mac and type this code: <code>. It works for 15 minutes. (MSG-ACCOUNT-ADD-BROWSER)', 'The same words drawn around the code, as MSG-ACCOUNT-ADD-MAC in e16-s8-add-mac: the full stop after the code is not drawn', 'SYN-06'],
+    ['e20-s6-browse', '(no message id: the Mac\'s detail pane says “New code in N s”, FEA-04.14)', 'the seconds left drawn as the countdown bar alone, until a message gives them words', 'WEB-01.15'],
+  ],
+  frames: [
+    e20card('e20-s6-loading', 'E20-S6 loading', 'WEB-01.6, WEB-01.23 loading: index.html\'s static text before app.js runs: MSG-WEB-LOADING; MSG-WEB-LOAD-STUCK, which app.css keeps hidden for 15 s with a CSS animation and no script; MSG-WEB-SCRIPT-OFF inside noscript. The tab title is always Larsal and the address stays the page\'s own (WEB-01.19). The browser chrome is extension-popup-entry\'s tab strip and toolbar, drawn plain: no extension, puzzle or profile button',
+      ['loading'], () => `<div style="display:flex;gap:20px;align-items:flex-start">${e20Mini('loading <small>· MSG-WEB-LOADING · WEB-01.6</small>', e20Loading(false, false))}${e20Mini('loading, after 15 s <small>· MSG-WEB-LOAD-STUCK</small>', e20Loading(true, false))}${e20Mini('loading, scripts off <small>· MSG-WEB-SCRIPT-OFF</small>', e20Loading(false, true))}</div>`),
+    e20pg('e20-s6-wasm-off', 'E20-S6 wasm-off', 'WEB-01.6 step 2, and step 3\'s compile refused after the fetch passed: MSG-WEB-WASM-OFF alone, and the page stops (LD-274 (1): Lockdown Mode turns WebAssembly off). The card of lock-locked-password-key-file-security-key', ['wasm-off'],
+      () => e20Page(e20Only('--orange', 'warning', 'MSG-WEB-WASM-OFF'))),
+    e20pg('e20-s6-code-failed', 'E20-S6 code-failed', 'WEB-01.6 step 3: vault.wasm\'s fetch failed (no connection, a status other than 200, or bytes that do not match the integrity value): MSG-WEB-CODE-LOAD-FAILED alone', ['code-failed'],
+      () => e20Page(e20Only('--red', 'warning-circle', 'MSG-WEB-CODE-LOAD-FAILED'))),
+    e20pg('e20-s6-signin', 'E20-S6 signin', 'WEB-01.23 signin, WEB-03.6, WEB-03.9: MSG-WEB-SIGNIN-TITLE, MSG-WEB-SIGNIN-BUTTON, MSG-WEB-SIGNIN-ADD; MSG-WEB-SERVED-CODE in full under the sign-in button, with no click, link or scroll (WEB-02.12, B22 (1)); MSG-WEB-LIMITS, the summary of a details element, closed (WEB-01.22). The lock card\'s tile, title and wide primary button (lock-locked-password-key-file-security-key)', ['signin'],
+      () => e20Page(e20Signin())),
+    e20pg('e20-s6-signin-narrow', 'E20-S6 signin, 360 pixels wide', 'WEB-02.12: the same state in a window 360 pixels wide: MSG-WEB-SERVED-CODE shows whole with no scroll, and MSG-WEB-LIMITS under it', ['signin'],
+      () => e20Page(e20Signin(), { narrow: true }), { w: 360, h: 740, after: e20Fit }),
+    e20pg('e20-s6-signin-limits', 'E20-S6 signin, the known limits open', 'WEB-01.22 with MSG-WEB-LIMITS open: MSG-WEB-LIMIT-TYPED, MSG-WEB-LIMIT-MEMORY, MSG-WEB-LIMIT-CLIPBOARD, MSG-WEB-LIMIT-ROLLBACK, MSG-WEB-LIMIT-SAVED-PASSWORD and MSG-WEB-LIMIT-EXTENSIONS, after MSG-WEB-SERVED-CODE; the details element opens and closes with no script of the page', ['signin'],
+      () => e20Page(e20Signin('', true))),
+    e20pg('e20-s6-signin-locked', 'E20-S6 Lock: signin after the Lock button', 'WEB-01.17: MSG-WEB-LOCK (in known-choose, account-unlock, vaults, vault-unlock and browse) runs the lock\'s steps and shows signin with MSG-WEB-LOCKED; a clear the browser refused adds MSG-WEB-CLEAR-FAILED with MSG-WEB-CLEAR-BUTTON, whose click writes empty text (WEB-01.14). The other triggers\' messages are on signin\'s message sheet', ['signin'],
+      () => e20Page(e20Signin(e20N('MSG-WEB-LOCKED', 'neu', 'lock-simple') + e20N('MSG-WEB-CLEAR-FAILED', 'warn', 'clipboard-text', e20Act('MSG-WEB-CLEAR-BUTTON'))))),
+    e20pg('e20-s6-signin-wait', 'E20-S6 signin-wait', 'WEB-01.23 signin-wait, WEB-03.6: MSG-WEB-PASSKEY-WAIT alone while the browser\'s own passkey dialog is open; that dialog is the browser\'s and is not drawn', ['signin-wait'],
+      () => e20Page(e20Only('--purple', 'fingerprint', 'MSG-WEB-PASSKEY-WAIT'))),
+    e20pg('e20-s6-add-choose', 'E20-S6 add-choose', 'WEB-03.9, WEB-01.23 add-choose: MSG-WEB-ADD-TITLE, MSG-WEB-ADD-BODY, MSG-WEB-ADD-CODE (WEB-03.10), MSG-WEB-ADD-KIT (WEB-03.11) and MSG-WEB-CANCEL in the lock card\'s option row, which shows signin (WEB-03.16 step 4); an add that ended shows its message here (the add states\' message sheet)', ['add-choose'],
+      () => e20Page(e20Card(e20head('--cyan', 'browser', 'MSG-WEB-ADD-TITLE', 'MSG-WEB-ADD-BODY'), e20Btn('MSG-WEB-ADD-CODE', 'xl wide', 'desktop') + e20Btn('MSG-WEB-ADD-KIT', 'xl wide', 'identification-card') + `<div class="opts">${e20Act('MSG-WEB-CANCEL')}</div>`))),
+    e20card('e20-s6-messages-signin', 'E20-S6 signin\'s other messages', 'WEB-01.23 signin: one message at a time above the sign-in button: the lock triggers\' (WEB-01.17), the failures\' (WEB-03.14) and, after a later visit\'s try that ended (WEB-03.12, WEB-03.16), that end\'s own; red an error, orange a warning, grey a notice, as E16-S8\'s message sheets (e16-s8-messages-sync)', ['signin'],
+      () => e20Sheets([
+        ['signin', 'MSG-WEB-LOCKED · WEB-01.17: the Lock button, and pageshow from the back-forward cache', e20N('MSG-WEB-LOCKED', 'neu', 'lock-simple')],
+        ['signin', 'MSG-WEB-LOCKED-IDLE · WEB-01.17: 300 s without use', e20N('MSG-WEB-LOCKED-IDLE', 'neu', 'lock-simple')],
+        ['signin', 'MSG-WEB-LOCKED-ERROR · WEB-01.17: a trap or an error', e20N('MSG-WEB-LOCKED-ERROR', 'warn', 'warning')],
+        ['signin', 'MSG-WEB-SESSION-ENDED · WEB-01.17, WEB-03.14: a 401, or 4 hours', e20N('MSG-WEB-SESSION-ENDED', 'neu', 'clock')],
+        ['signin', 'MSG-WEB-ADD-UNFINISHED · WEB-01.17, SYN-04.13: a 403', e20N('MSG-WEB-ADD-UNFINISHED', 'warn', 'warning')],
+        ['signin', 'MSG-WEB-ACCOUNT-KEYS-CHANGED · WEB-01.7, WEB-01.17: a failed key check', e20N('MSG-WEB-ACCOUNT-KEYS-CHANGED')],
+        ['signin', 'MSG-WEB-PASSKEY-CANCELLED · WEB-03.14: NotAllowedError', e20N('MSG-WEB-PASSKEY-CANCELLED', 'warn', 'fingerprint')],
+        ['signin', 'MSG-WEB-PASSKEY-FAILED · WEB-03.14: any other rejection', e20N('MSG-WEB-PASSKEY-FAILED', '', 'fingerprint')],
+        ['signin', 'MSG-WEB-NO-WEBAUTHN · WEB-03.14', e20N('MSG-WEB-NO-WEBAUTHN')],
+        ['signin', 'MSG-WEB-SIGNIN-REFUSED · WEB-03.14, WEB-03.15: a 401 at the sign-in', e20N('MSG-WEB-SIGNIN-REFUSED')],
+      ], [
+        ['signin', 'MSG-WEB-RATE-LIMITED · WEB-03.14: a 429', e20N('MSG-WEB-RATE-LIMITED', 'warn', 'hourglass-medium')],
+        ['signin', 'MSG-WEB-NETWORK · WEB-03.14: a failed fetch', E20NET()],
+        ['signin', 'MSG-WEB-SERVER-ERROR · WEB-03.14: a 5xx, or a reply that fails its checks', E20SRV()],
+        ['signin', 'MSG-WEB-CODE-WRONG · WEB-03.12: a later visit\'s code, 401', e20N('MSG-WEB-CODE-WRONG')],
+        ['signin', 'MSG-WEB-CODE-USED · WEB-03.14: a 409', e20N('MSG-WEB-CODE-USED')],
+        ['signin', 'MSG-WEB-KIT-UNREADABLE · WEB-03.11 step 1', e20N('MSG-WEB-KIT-UNREADABLE')],
+        ['signin', 'MSG-WEB-KIT-OTHER-SERVER · WEB-03.11 step 2: the kit\'s Server line', e20N('MSG-WEB-KIT-OTHER-SERVER', '', 'warning-circle', '', { server: E20.other })],
+        ['signin', 'MSG-WEB-KIT-OTHER-ACCOUNT · WEB-03.12: the kit\'s Account line', e20N('MSG-WEB-KIT-OTHER-ACCOUNT')],
+        ['signin', 'MSG-WEB-ACCOUNT-NEEDS-UPDATE · WEB-01.7 step 1: status 5', e20N('MSG-WEB-ACCOUNT-NEEDS-UPDATE', 'warn', 'warning')],
+      ])),
+    { id: 'e20-s6-mac-devices', t: 'E20-S6 The Mac: Settings, Sync with the account\'s browsers', n: 'SYN-04.12, SYN-04.14, SYN-06.15 step 1 (E20-S7): E16-S8\'s device list (e16-s8-devices, in settings-settings-general\'s window) with each browser named Browser; one whose device signature verifies with the pinned identity key shows MSG-ACCOUNT-KIND-BROWSER under its name; one that fails shows MSG-ACCOUNT-BROWSER-UNSIGNED with Remove (revoke: its sessions and PRF blob go, SYN-04.8, SYN-06.18) and Not Now. Add a Browser… beside Add a Mac…, words with no message id (the table); the heading “Macs of your account” is left out (the table)',
+      st: ['mac'], w: 900, h: 680, after: (win) => { grow('.sc')(win); e20Fit(win); }, html: e20Devices },
+    e20card('e20-s6-mac-add-browser', 'E20-S6 The Mac: Add a Browser', 'SYN-06.15 step 1, WEB-03.10 step 1: MSG-ACCOUNT-ADD-BROWSER with the code (16 random bytes as base32 in groups of 4, used once, for 15 minutes; SYN-06.11 step 1) and Cancel, without the server\'s fingerprint: the browser checks the server\'s certificate itself (WEB-02.3). Drawn as e16-s8-add-mac, around the code', ['mac'], e20AddBrowser),
+    e20pg('e20-s6-add-code', 'E20-S6 add-code', 'WEB-03.10 step 2, WEB-01.23 add-code: MSG-WEB-CODE-TITLE, MSG-WEB-CODE-HELP, MSG-WEB-CODE-LABEL with the code typed (read case-blind; spaces, tabs and - ignored), MSG-WEB-CONTINUE, MSG-WEB-CANCEL; autocomplete, spellcheck and autocapitalize off (WEB-01.20)', ['add-code'],
+      () => e20Page(e20Card(e20head('--cyan', 'desktop', 'MSG-WEB-CODE-TITLE', 'MSG-WEB-CODE-HELP'), e20Code() + e20Go('MSG-WEB-CONTINUE')))),
+    e20pg('e20-s6-add-passkey', 'E20-S6 add-passkey', 'WEB-03.10 step 3, WEB-03.1, WEB-03.3: MSG-WEB-PASSKEY-TITLE, MSG-WEB-PASSKEY-BODY with the passkey\'s name (Larsal and the first 8 hex digits of the account id in two groups of 4), MSG-WEB-PASSKEY-MAKE, which makes the passkey inside the user\'s click, and MSG-WEB-CANCEL', ['add-passkey'],
+      () => e20Page(e20Card(e20head('--purple', 'fingerprint', 'MSG-WEB-PASSKEY-TITLE', 'MSG-WEB-PASSKEY-BODY', { name: E20.name }), e20Go('MSG-WEB-PASSKEY-MAKE')))),
+    e20pg('e20-s6-add-compare-wait', 'E20-S6 add-compare-wait', 'WEB-03.10 steps 4 and 5: MSG-WEB-COMPARE-WAIT and MSG-WEB-CANCEL while the page reads the request, at most once a second, until the Mac\'s keys are there', ['add-compare-wait'],
+      () => e20Page(e20Only('--cyan', 'hourglass-medium', 'MSG-WEB-COMPARE-WAIT', e20Btn('MSG-WEB-CANCEL', 'xl wide')))),
+    e20pg('e20-s6-add-compare', 'E20-S6 add-compare', 'WEB-03.10 step 5, SYN-05.4, SYN-05.5: MSG-WEB-COMPARE with the 6 digits in two groups of 3, at the size of e16-s8-compare-mac; MSG-WEB-CODES-DIFFER and MSG-WEB-CODES-MATCH, neither the default, and no way past them', ['add-compare'],
+      () => e20Page(e20Compare())),
+    e20card('e20-s6-mac-compare', 'E20-S6 The Mac: the code compare', 'SYN-05.5, SYN-06.15 steps 2 to 4: the Mac shows the same MSG-CODE-COMPARE, whose words name no Mac, with Codes differ and Codes match, neither the default (SYN-05 T07); e16-s8-compare-mac\'s dialog with the message as its title', ['mac'], e20MacCompare),
+    e20pg('e20-s6-add-wait-mac', 'E20-S6 add-wait-mac', 'WEB-03.10 step 6: MSG-WEB-WAIT-MAC-MATCH and MSG-WEB-CANCEL after Codes match in the page, until the Mac\'s seal is there', ['add-wait-mac'],
+      () => e20Page(e20Only('--cyan', 'hourglass-medium', 'MSG-WEB-WAIT-MAC-MATCH', e20Btn('MSG-WEB-CANCEL', 'xl wide')))),
+    e20pg('e20-s6-add-failed', 'E20-S6 add-failed', 'WEB-03.10, WEB-03.16 step 4: Codes differ on either side, a failed seal or compare check, or 15 minutes: MSG-WEB-COMPARE-FAILED and MSG-WEB-OK, which leads to add-choose', ['add-failed'],
+      () => e20Page(e20Only('--red', 'warning-circle', 'MSG-WEB-COMPARE-FAILED', e20Btn('MSG-WEB-OK', 'primary xl wide')))),
+    e20card('e20-s6-mac-messages', 'E20-S6 The Mac: browser added, compare failed', 'SYN-06.15 step 5: after the confirm, MSG-ACCOUNT-BROWSER-ADDED; after Codes differ, a failed check or 15 minutes, MSG-CODE-FAILED-BROWSER in place of MSG-CODE-FAILED (SYN-05.5, SYN-05 T11); each with OK, in the locked dialog sheet', ['mac'],
+      () => `<div style="display:flex;flex-direction:column;gap:12px">${['MSG-ACCOUNT-BROWSER-ADDED · SYN-06.15 step 5 · OK', 'MSG-CODE-FAILED-BROWSER · SYN-05.5, SYN-06.15 step 5 · OK'].map((l, i) => `<div><label class="lab">${e20b(`The Mac <small>· ${l}</small>`)}</label>${i ? e20MacMsg('--red', 'warning-circle', 'MSG-CODE-FAILED-BROWSER') : e20MacMsg('--green', 'check-circle', 'MSG-ACCOUNT-BROWSER-ADDED')}</div>`).join('')}</div>`),
+    e20pg('e20-s6-add-finish', 'E20-S6 add-finish', 'WEB-03.10 step 7, WEB-03.11 step 6, WEB-03.13: MSG-WEB-FINISH-TITLE, MSG-WEB-FINISH-BODY and MSG-WEB-FINISH, the sign-in with the new passkey inside the user\'s click, asking for PRF; then account-unlock (by code) or vaults (by kit)', ['add-finish'],
+      () => e20Page(e20Card(e20head('--purple', 'fingerprint', 'MSG-WEB-FINISH-TITLE', 'MSG-WEB-FINISH-BODY'), e20Btn('MSG-WEB-FINISH', 'primary xl wide', 'fingerprint')))),
+    e20pg('e20-s6-add-kit', 'E20-S6 add-kit', 'WEB-03.11 steps 1 and 2, WEB-01.23 add-kit: MSG-WEB-KIT-TITLE, MSG-WEB-KIT-HELP, MSG-WEB-KIT-LABEL over one text field for the kit\'s six lines (SYN-06.7), typed or pasted by the user (the page never reads the clipboard, WEB-01.14), MSG-WEB-CONTINUE, MSG-WEB-CANCEL', ['add-kit'],
+      () => e20Page(e20Card(e20head('--cyan', 'identification-card', 'MSG-WEB-KIT-TITLE', 'MSG-WEB-KIT-HELP'), `<div>${e20t('label', 'MSG-WEB-KIT-LABEL', 'class="lab"')}<textarea class="ta mono" rows="6" ${E20IN} style="min-height:140px;font-size:13px"></textarea></div>` + e20Go('MSG-WEB-CONTINUE')))),
+    e20pg('e20-s6-add-kit-password', 'E20-S6 add-kit-password', 'WEB-03.11 step 4, WEB-01.7: MSG-WEB-ACCOUNT-TITLE, MSG-WEB-ACCOUNT-LABEL, MSG-WEB-ACCOUNT-UNLOCK and MSG-WEB-CANCEL; a blob that does not open shows MSG-WEB-KIT-FAILED, the same words for a wrong kit and a wrong password, and the password may be typed again', ['add-kit-password'],
+      () => e20Page(e20Card(e20head('--cyan', 'user-circle', 'MSG-WEB-ACCOUNT-TITLE'), e20Field('MSG-WEB-ACCOUNT-LABEL') + e20Go('MSG-WEB-ACCOUNT-UNLOCK')))),
+    e20pg('e20-s6-known-choose', 'E20-S6 known-choose', 'WEB-03.12, WEB-01.23 known-choose: a later visit\'s sign-in with no PRF blob that opens: MSG-WEB-KNOWN-TITLE, MSG-WEB-KNOWN-BODY, MSG-WEB-ADD-CODE, MSG-WEB-ADD-KIT, and MSG-WEB-LOCK where the main window has its Lock button (main-main-window-light); MSG-WEB-KEPT-FAILED first when there were PRF results but no blob opened', ['known-choose'],
+      () => e20Page(e20Card(e20head('--cyan', 'user-circle', 'MSG-WEB-KNOWN-TITLE', 'MSG-WEB-KNOWN-BODY'), e20Btn('MSG-WEB-ADD-CODE', 'xl wide', 'desktop') + e20Btn('MSG-WEB-ADD-KIT', 'xl wide', 'identification-card')), { lock: true })),
+    e20pg('e20-s6-account-unlock', 'E20-S6 account-unlock', 'WEB-01.7, WEB-03.10 step 8, WEB-03.12: MSG-WEB-ACCOUNT-TITLE, MSG-WEB-ACCOUNT-LABEL over a password field (WEB-01.20), MSG-WEB-ACCOUNT-UNLOCK and MSG-WEB-LOCK; the blob opens in wasm with the account password and the keys are proved again at every visit', ['account-unlock'],
+      () => e20Page(e20Card(e20head('--cyan', 'user-circle', 'MSG-WEB-ACCOUNT-TITLE'), e20Field('MSG-WEB-ACCOUNT-LABEL') + e20Btn('MSG-WEB-ACCOUNT-UNLOCK', 'primary xl wide')), { lock: true })),
+    e20pg('e20-s6-vaults', 'E20-S6 vaults', 'WEB-01.8, WEB-01.23 vaults: MSG-WEB-VAULTS-TITLE and one MSG-WEB-VAULT-ROW button per vault in the server\'s order, by id: Vault and the first 8 hex digits of its id in two groups of 4 with its size, or the name of a vault opened in this visit (the server holds no names, LD-340); MSG-WEB-LOCK', ['vaults'],
+      () => e20Page(e20Vaults(), { lock: true })),
+    e20pg('e20-s6-vault-unlock', 'E20-S6 vault-unlock', 'WEB-01.9, WEB-01.23 vault-unlock: MSG-WEB-VAULT-UNLOCK-TITLE with Vault and the short id (the name is not known before the vault opens), MSG-WEB-MASTER-LABEL, MSG-WEB-VAULT-UNLOCK, MSG-WEB-CANCEL and MSG-WEB-LOCK; the upload signature and the key-file part\'s wrap are checked before any key work', ['vault-unlock'],
+      () => e20Page(e20VaultUnlock('Vault 3e9e 316b'), { lock: true })),
+    e20pg('e20-s6-vault-too-costly', 'E20-S6 vault-unlock, a vault too large for a browser', 'WEB-01.10, the Argon2 ceiling: a vault whose Argon2 memory is over WEB_ARGON2_MAX_MEMORY (tests use 256 MiB until LD-864 records the measured figure) shows MSG-WEB-VAULT-TOO-COSTLY with its memory in MiB; nothing is allocated, the field is emptied and the page stays usable', ['vault-unlock'],
+      () => e20Page(e20VaultUnlock('Vault a844 6a35', e20N('MSG-WEB-VAULT-TOO-COSTLY', '', 'memory', '', { MiB: '2048' })), { lock: true })),
+    e20card('e20-s6-messages-add', 'E20-S6 The add states\' other messages', 'WEB-01.23 add-choose, add-code, add-passkey, add-compare-wait, add-wait-mac, add-finish, add-kit, add-kit-password and known-choose (WEB-03.14, WEB-03.16): an add that ended shows its message in add-choose; a failed fetch, a closed passkey dialog, or a kit or password that does not open the blob leaves the step to try again', ['add-choose', 'add-code', 'add-passkey', 'add-compare-wait', 'add-wait-mac', 'add-finish', 'add-kit', 'add-kit-password', 'known-choose'],
+      () => e20Sheets([
+        ['add-choose', 'MSG-WEB-CODE-WRONG · WEB-03.14: a 401 with the code', e20N('MSG-WEB-CODE-WRONG')],
+        ['add-choose', 'MSG-WEB-CODE-USED · WEB-03.14: a 409', e20N('MSG-WEB-CODE-USED')],
+        ['add-choose', 'MSG-WEB-PASSKEY-UNSUITABLE · WEB-03.14: a 400, WEB-03.5', e20N('MSG-WEB-PASSKEY-UNSUITABLE', '', 'fingerprint')],
+        ['add-choose', 'MSG-WEB-SIGNIN-REFUSED · WEB-03.14', e20N('MSG-WEB-SIGNIN-REFUSED')],
+        ['add-choose', 'MSG-WEB-KIT-UNREADABLE · WEB-03.11 step 1', e20N('MSG-WEB-KIT-UNREADABLE')],
+        ['add-choose', 'MSG-WEB-KIT-OTHER-SERVER · WEB-03.11 step 2', e20N('MSG-WEB-KIT-OTHER-SERVER', '', 'warning-circle', '', { server: E20.other })],
+        ['add-choose', 'MSG-WEB-KIT-FAILED · WEB-03.14: a 401 or 403 on the kit\'s way', e20N('MSG-WEB-KIT-FAILED')],
+        ['add-choose', 'MSG-WEB-ACCOUNT-NEEDS-UPDATE · WEB-01.7 step 1', e20N('MSG-WEB-ACCOUNT-NEEDS-UPDATE', 'warn', 'warning')],
+        ['add-choose', 'MSG-WEB-RATE-LIMITED · WEB-03.14: a 429', e20N('MSG-WEB-RATE-LIMITED', 'warn', 'hourglass-medium')],
+        ['add-choose', 'MSG-WEB-SERVER-ERROR · WEB-03.14', E20SRV()],
+      ], [
+        ['add-code add-passkey add-compare-wait add-wait-mac add-finish add-kit add-kit-password', 'MSG-WEB-NETWORK · WEB-03.16: the step is tried again', E20NET()],
+        ['add-passkey add-finish', 'MSG-WEB-PASSKEY-WAIT · WEB-03.1, WEB-03.6: the primary button while the browser\'s dialog is open', e20Busy('MSG-WEB-PASSKEY-WAIT')],
+        ['add-passkey add-finish', 'MSG-WEB-PASSKEY-CANCELLED · WEB-03.14', e20N('MSG-WEB-PASSKEY-CANCELLED', 'warn', 'fingerprint')],
+        ['add-passkey add-finish', 'MSG-WEB-PASSKEY-FAILED · WEB-03.14', e20N('MSG-WEB-PASSKEY-FAILED', '', 'fingerprint')],
+        ['add-passkey', 'MSG-WEB-NO-WEBAUTHN · WEB-03.14', e20N('MSG-WEB-NO-WEBAUTHN')],
+        ['add-kit-password', 'MSG-WEB-UNLOCKING · WEB-01.10: the primary button while Argon2 runs', e20Unlocking('MSG-WEB-ACCOUNT-LABEL', 'demo-account-password')],
+        ['add-kit-password', 'MSG-WEB-KIT-FAILED · WEB-03.11 step 4: the password may be typed again', e20Field('MSG-WEB-ACCOUNT-LABEL', { bad: true, err: e20Err('MSG-WEB-KIT-FAILED') })],
+        ['known-choose', 'MSG-WEB-KEPT-FAILED · WEB-03.12, first', e20N('MSG-WEB-KEPT-FAILED', 'warn', 'key')],
+      ])),
+    e20card('e20-s6-messages-vault', 'E20-S6 The account and vault states\' other messages', 'WEB-01.23 account-unlock, vaults and vault-unlock: WEB-01.7 to WEB-01.10, MSG-WEB-NOT-KEPT once with MSG-WEB-OK (WEB-03.13), and WEB-03.14\'s failures; a wrong password keeps the field for another try', ['account-unlock', 'vaults', 'vault-unlock'],
+      () => e20Sheets([
+        ['account-unlock', 'MSG-WEB-UNLOCKING · WEB-01.7: the primary button while Argon2 runs', e20Unlocking('MSG-WEB-ACCOUNT-LABEL', 'demo-account-password')],
+        ['account-unlock', 'MSG-WEB-ACCOUNT-PASSWORD-WRONG · WEB-01.7', e20Field('MSG-WEB-ACCOUNT-LABEL', { bad: true, err: e20Err('MSG-WEB-ACCOUNT-PASSWORD-WRONG') })],
+        ['account-unlock', 'MSG-WEB-ACCOUNT-NEEDS-UPDATE · WEB-01.7 step 1', e20N('MSG-WEB-ACCOUNT-NEEDS-UPDATE', 'warn', 'warning')],
+        ['account-unlock vaults vault-unlock', 'MSG-WEB-NETWORK · WEB-03.14', E20NET()],
+        ['account-unlock vaults vault-unlock', 'MSG-WEB-SERVER-ERROR · WEB-03.14', E20SRV()],
+        ['vaults', 'MSG-WEB-VAULTS-EMPTY · WEB-01.8, in the list\'s place', e20Empty('MSG-WEB-VAULTS-EMPTY')],
+        ['vaults', 'MSG-WEB-NOT-KEPT with MSG-WEB-OK · WEB-03.13, once', e20N('MSG-WEB-NOT-KEPT', 'neu', 'info', e20Act('MSG-WEB-OK'))],
+      ], [
+        ['vault-unlock', 'MSG-WEB-UNLOCKING · WEB-01.9, WEB-01.10: the primary button while Argon2 runs', e20Unlocking('MSG-WEB-MASTER-LABEL', 'demo-master-password')],
+        ['vault-unlock', 'MSG-WEB-MASTER-WRONG · WEB-01.9', e20Field('MSG-WEB-MASTER-LABEL', { bad: true, err: e20Err('MSG-WEB-MASTER-WRONG') })],
+        ['vault-unlock', 'MSG-WEB-VAULT-NO-PART · WEB-01.9: before anything is typed (LD-869)', e20N('MSG-WEB-VAULT-NO-PART', 'warn', 'info')],
+        ['vault-unlock', 'MSG-WEB-VAULT-UNSIGNED · WEB-01.9 steps 1 and 2', e20N('MSG-WEB-VAULT-UNSIGNED')],
+        ['vault-unlock', 'MSG-WEB-VAULT-NEEDS-UPDATE · WEB-01.9', e20N('MSG-WEB-VAULT-NEEDS-UPDATE', 'warn', 'warning')],
+      ])),
+    e20pg('e20-s6-browse', 'E20-S6 browse and entry', 'WEB-01.11, WEB-01.15, WEB-01.23 browse and entry, from main-main-window-light and -dark: the toolbar with MSG-WEB-SEARCH-LABEL, MSG-WEB-READ-ONLY once, MSG-WEB-VAULTS and MSG-WEB-LOCK; MSG-WEB-ALL-ENTRIES and MSG-WEB-EXPIRED above the vault\'s groups, the Recycle Bin one of them; rows with icon, title, user name and the code and expired marks (a custom icon shows as the default icon); the entry beside them with the Mac\'s labels MSG-WEB-FIELD-TITLE, -USERNAME, -PASSWORD, -WEBSITE, -CODE, -PASSKEY, -TAGS, -ATTACHMENTS and -NOTES, MSG-WEB-HIDDEN with MSG-WEB-SHOW and MSG-WEB-COPY, Copy on the user name, the website and the code, the code with its countdown (FEA-04.14, FEA-04.15), MSG-WEB-PASSKEY-LINE with no Show or Copy, the website as plain text and attachments by name only. Not drawn, as the page has none of them: the vault switcher, Favorites, the codes, passkeys and health views, tags, counts, tabs, sort, New Entry, Generator, Edit, Open site, Type login and the saved line', ['browse', 'entry'],
+      () => e20Browse(), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s6-entry-shown', 'E20-S6 entry, a value shown and a value copied', 'WEB-01.13, WEB-01.14: the password shown with MSG-WEB-HIDE, one value at a time (another field, entry, view or search, and every lock, mask it again), and MSG-WEB-COPIED naming the copied field in the main window\'s toast; its 10 s timer then writes empty text', ['browse', 'entry'],
+      () => e20Browse({ reveal: true, toast: e20Toast('MSG-WEB-COPIED', { label: esc(E20W['MSG-WEB-FIELD-USERNAME']) }, 'check') }), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s6-browse-clear-failed', 'E20-S6 browse, the clipboard not cleared', 'WEB-01.12, WEB-01.14: the Expired view (FEA-01.28) with an entry past its expiry, MSG-WEB-FIELD-EXPIRES and the expired mark; the browser refused the clear: MSG-WEB-CLEAR-FAILED with MSG-WEB-CLEAR-BUTTON, whose click writes empty text', ['browse', 'entry'],
+      () => e20Browse({ view: 'expired', sel: 'zalando', note: `<div style="margin-top:12px">${e20N('MSG-WEB-CLEAR-FAILED', 'warn', 'clipboard-text', e20Act('MSG-WEB-CLEAR-BUTTON'))}</div>` }), { w: W, h: H, after: e20Fit }),
+    e20card('e20-s6-messages-browse', 'E20-S6 browse\'s other messages', 'WEB-01.23 browse and entry: MSG-WEB-LIST-EMPTY, and the search\'s MSG-WEB-SEARCH-EMPTY, MSG-WEB-SEARCH-INVALID and MSG-WEB-SEARCH-TOO-LONG in the list\'s place (WEB-01.12, FEA-01.31, FEA-01.32); Copy\'s MSG-WEB-COPIED, MSG-WEB-COPY-EMPTY and MSG-WEB-COPY-FAILED in the toast (WEB-01.14); FEA-04.10\'s state text MSG-OTP-INVALID-KEY in the code\'s place, with no countdown and no Copy (WEB-01.15, FEA-04.15)', ['browse', 'entry'],
+      () => e20Sheets([
+        ['browse', 'MSG-WEB-LIST-EMPTY · WEB-01.11: a view with no entries', e20Empty('MSG-WEB-LIST-EMPTY')],
+        ['browse', 'MSG-WEB-SEARCH-EMPTY · WEB-01.12', e20Empty('MSG-WEB-SEARCH-EMPTY')],
+        ['browse', 'MSG-WEB-SEARCH-INVALID · FEA-01.31', e20Empty('MSG-WEB-SEARCH-INVALID')],
+        ['browse', 'MSG-WEB-SEARCH-TOO-LONG · FEA-01.32: a longer pasted query', e20Empty('MSG-WEB-SEARCH-TOO-LONG')],
+      ], [
+        ['browse', 'MSG-WEB-COPIED · WEB-01.14: names the field', e20Toast('MSG-WEB-COPIED', { label: esc(E20W['MSG-WEB-FIELD-PASSWORD']) }, 'check', 'position:static;transform:none;white-space:normal')],
+        ['browse', 'MSG-WEB-COPY-EMPTY · WEB-01.14: nothing is written', e20Toast('MSG-WEB-COPY-EMPTY', { label: esc(E20W['MSG-WEB-FIELD-NOTES']) }, '', 'position:static;transform:none;white-space:normal')],
+        ['browse', 'MSG-WEB-COPY-FAILED · WEB-01.14: refused by the browser', e20Toast('MSG-WEB-COPY-FAILED', {}, '', 'position:static;transform:none;white-space:normal')],
+        ['entry', 'MSG-OTP-INVALID-KEY · FEA-04.10, FEA-04.15', `<div class="panel"><div class="fld"><div><span class="lb">${e20Lab('CODE')}</span>${e20t('span', 'MSG-OTP-INVALID-KEY', 'class="v" style="color:var(--negative)"')}</div></div></div>`],
+      ])),
+  ] });
+// ---------- end E20-S6 proposal additions ----------
 // ---------- board ----------
 let PTHEME = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
 function frameHtml(f, bw) {
