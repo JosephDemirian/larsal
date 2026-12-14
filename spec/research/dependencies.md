@@ -663,6 +663,8 @@ Checks: the offline locked build of every target with an empty cargo home; 2,460
 
 Not done in step 4b: the kept files above; the pedigree note for cut copies in the bill of materials (LD-254 (3)); batches 4c and 4d and step 5.
 
+Put back since (E19-S1, 2026-12-14, LD-221 (7)): the 73 cut files that a Linux build of `larsal-server` reads, each the published crate's own bytes: ring 23, getrandom 0.4.3 5, getrandom 0.2.17 3, and libc 42 (cut in step 4a). A Mac build reads none of them.
+
 ## 18. Step 4c done (2026-10-31)
 
 Built by the E0-S7 step 4c Builder: batch 4c of the follow-up (LD-259 (1), LD-261 (1)), section 8 step 4 item 6, uniffi (F6) and uniffi_core (R14). Not crypto. Checker next. Proof: [security/parity/E0-S7-step4c.md](../../security/parity/E0-S7-step4c.md).

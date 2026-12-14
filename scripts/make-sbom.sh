@@ -20,8 +20,21 @@
 # scripts/build-core.sh puts the three files in Larsal.app (E14-S2).
 #
 #   scripts/make-sbom.sh [folder]
+#   scripts/make-sbom.sh --server <target> <folder>
+#
+# --server (E19-S1) lists what Larsal's server ships instead: every crate in
+# larsal-server built for <target>, without and with `teams` once the crate has
+# that feature, and in the web vault's vault.wasm, which it serves; with the C
+# code they bring (SQLite; on Linux the musl C library, linked in whole, and
+# LLVM's runtime). For Linux, LARSAL_LINUX_SYSROOT names the folder
+# scripts/repro-build.sh unpacked musl into (its `musl` folder).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+server=
+if [ "${1:-}" = --server ]; then
+  [ $# -eq 3 ] || { echo "make-sbom: --server takes a target and a folder" >&2; exit 2; }
+  server=$2; shift 2
+fi
 command -v cargo >/dev/null || . "$HOME/.cargo/env"
 # The same fixed time as scripts/repro-build.sh, so the files are reproducible.
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1793232000}
@@ -29,14 +42,21 @@ out=${1:-${CARGO_TARGET_DIR:-target}/repro}
 mkdir -p "$out"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/larsal-sbom.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
-tree() { cargo tree --offline --locked -e normal --target aarch64-apple-darwin --prefix depth -f '{p}' "$@"; }
-tree -p larsal-cli >"$tmp/larsal.txt"
-tree -p larsal-ffi --features net,sync >"$tmp/Larsal.app.txt"
-cargo metadata --offline --locked --all-features --format-version 1 --filter-platform aarch64-apple-darwin >"$tmp/meta.json"
-python3 -I - "$tmp" "$out" "$(rustc --print sysroot)" "$(rustc --version)" <<'PY'
+tree() { cargo tree --offline --locked -e normal --target "$1" --prefix depth -f '{p}' "${@:2}"; }
+if [ -n "$server" ]; then
+  tree "$server" -p larsal-server >"$tmp/larsal-server.txt"
+  ! grep -q '^teams = ' crates/larsal-server/Cargo.toml ||
+    tree "$server" -p larsal-server --features teams >"$tmp/larsal-server with teams.txt"
+  tree wasm32-unknown-unknown -p larsal-web >"$tmp/web vault.txt"
+else
+  tree aarch64-apple-darwin -p larsal-cli >"$tmp/larsal.txt"
+  tree aarch64-apple-darwin -p larsal-ffi --features net,sync >"$tmp/Larsal.app.txt"
+fi
+cargo metadata --offline --locked --all-features --format-version 1 --filter-platform "${server:-aarch64-apple-darwin}" >"$tmp/meta.json"
+python3 -I - "$tmp" "$out" "$(rustc --print sysroot)" "$(rustc --version)" "$server" "$(rustc -vV | sed -n 's/^LLVM version: //p')" <<'PY'
 import datetime, json, os, re, shutil, sys
 
-tmp, out, sysroot, rustc = sys.argv[1:]
+tmp, out, sysroot, rustc, server, llvm = sys.argv[1:]
 root = os.getcwd()
 meta = json.load(open(f"{tmp}/meta.json"))
 pkgs = {(p["name"], p["version"]): p for p in meta["packages"]}
@@ -54,7 +74,8 @@ for b in open("Cargo.lock").read().split("[[package]]"):
 
 # cargo tree --prefix depth: "<depth><name> v<version>[ (path|proc-macro)][ (*)]".
 ships, edges = {}, set()
-for prod in ("larsal", "Larsal.app"):
+prods = sorted(f[:-4] for f in os.listdir(tmp) if f.endswith(".txt"))
+for prod in prods:
     kids, macros, stack, todo = {}, set(), [], []
     for line in open(f"{tmp}/{prod}.txt"):
         d, name, ver, rest = re.match(r"(\d+)(\S+) v(\S+)(.*)", line).groups()
@@ -125,7 +146,9 @@ for key in sorted(ships, key=lambda k: (k[0].lower(), k)):
         c["purl"], c["hashes"] = f"pkg:cargo/{name}@{ver}", [{"alg": "SHA-256", "content": lock[key]}]
         src = "crates.io"
     rows.append(f"| {name} | {ver} | {lic} | {used} | {src} |")
-    files = sorted(f for f in os.listdir(d) if pat.match(f) and os.path.isfile(f"{d}/{f}"))
+    # For the server also those of the code a crate carries in deeper folders (ring's fiat-crypto and once_cell).
+    files = sorted(os.path.relpath(f"{q}/{f}", d) for q, _, fs in os.walk(d) for f in fs
+                   if pat.match(f) and (q == d or server and not f.endswith(".rs")))
     for f in files:
         texts.setdefault(norm(open(f"{d}/{f}", errors="replace").read()), []).append(f"{name} {ver} ({f})")
     if all(f.lower().startswith("authors") for f in files):  # the standard text of the first license in the expression that has one here
@@ -137,9 +160,28 @@ for key in sorted(ships, key=lambda k: (k[0].lower(), k)):
 std_ver = rustc.split()[1]
 comps.append({"type": "library", "bom-ref": f"rust-std@{std_ver}", "name": "Rust standard library", "version": std_ver,
               "scope": "required", "licenses": [{"expression": "MIT OR Apache-2.0"}],
-              "properties": [{"name": "larsal:ships-in", "value": "Larsal.app, larsal"}, {"name": "larsal:rustc", "value": rustc}]})
-rows.append(f"| Rust standard library | {std_ver} | MIT OR Apache-2.0, its parts in `rust-std-COPYRIGHT.html` | Larsal.app, larsal | the Rust toolchain |")
+              "properties": [{"name": "larsal:ships-in", "value": ", ".join(prods)}, {"name": "larsal:rustc", "value": rustc}]})
+rows.append(f"| Rust standard library | {std_ver} | MIT OR Apache-2.0, its parts in `rust-std-COPYRIGHT.html` | {', '.join(prods)} | the Rust toolchain |")
 shutil.copyfile(f"{sysroot}/share/doc/rust/COPYRIGHT-library.html", f"{out}/rust-std-COPYRIGHT.html")
+
+# The C code the server links beside its crates: name, version, SPDX licence, source, licence text.
+c_code = []
+if server:
+    sq = pkgs[next(k for k in ships if k[0] == "libsqlite3-sys")]["manifest_path"].replace("Cargo.toml", "sqlite3/sqlite3.h")
+    head = open(sq).read()
+    c_code.append(("SQLite", re.search(r'SQLITE_VERSION +"([\d.]+)"', head).group(1), "blessing",
+                   "the copy in libsqlite3-sys, `sqlite3/sqlite3.c`", re.search(r"/\*\n(.*?)\n\*{20}", head, re.S).group(1)))
+if "-linux-musl" in server:
+    musl = os.environ["LARSAL_LINUX_SYSROOT"] + "/musl"
+    c_code.append(("musl", open(f"{musl}/VERSION").read().strip(), "MIT", "the Rust toolchain's `libc.a`", open(f"{musl}/COPYRIGHT").read()))
+    c_code.append(("LLVM-runtime", llvm, "Apache-2.0 WITH LLVM-exception", "the Rust toolchain's `libunwind.a`, `crtbegin*.o` and `crtend*.o`",
+                   "\n\n".join(open(f"{sysroot}/share/doc/rust/licenses/{n}.txt").read() for n in ("Apache-2.0", "LLVM-exception"))))
+for name, ver, lic, src, text in c_code:
+    used = ", ".join(p for p in prods if p != "web vault")
+    comps.append({"type": "library", "bom-ref": f"{name}@{ver}", "name": name, "version": ver, "scope": "required",
+                  "licenses": [{"expression": lic}], "properties": [{"name": "larsal:ships-in", "value": used}]})
+    rows.append(f"| {name} (C code) | {ver} | {lic} | {used} | {src} |")
+    texts.setdefault(norm(text), []).append(f"{name} {ver}")
 
 # The Public Suffix List compiled into larsal-browser (INT-03.19, LD-322 (7)):
 # MPL-2.0 data, shipped unchanged; its source form is the file at its commit.
@@ -156,8 +198,16 @@ if psl_ships:
     texts.setdefault(norm(open("vendor/public-suffix-list/LICENSE").read()), []).append(
         f"Public Suffix List {psl_commit[:12]} (vendor/public-suffix-list/LICENSE)")
 
-app_ref = f"Larsal@{version['larsal-ffi']}"
-deps = {app_ref: {f"larsal-cli@{version['larsal-cli']}", f"larsal-ffi@{version['larsal-ffi']}", f"rust-std@{std_ver}"}}
+if server:
+    app, app_ver, roots = "Larsal server", version["larsal-server"], ("larsal-server", "larsal-web")
+    about = f"larsal-server for {server} and the web vault it serves"
+    intro = "Larsal's server and the web vault it serves ship"
+else:
+    app, app_ver, roots = "Larsal", version["larsal-ffi"], ("larsal-cli", "larsal-ffi")
+    about = "Larsal.app and the larsal command line tool, macOS arm64"
+    intro = "Larsal and the `larsal` command line tool ship"
+app_ref = f"{app.replace(' ', '-')}@{app_ver}"
+deps = {app_ref: {f"{r}@{version[r]}" for r in roots} | {f"rust-std@{std_ver}"} | {f"{c[0]}@{c[1]}" for c in c_code}}
 for a, b in edges:
     deps.setdefault(f"{a[0]}@{a[1]}", set()).add(f"{b[0]}@{b[1]}")
 if psl_ships:
@@ -166,9 +216,8 @@ ts = datetime.datetime.fromtimestamp(int(os.environ["SOURCE_DATE_EPOCH"]), datet
 bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
        "metadata": {"timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "lifecycles": [{"phase": "build"}],
                     "tools": {"components": [{"type": "application", "name": "scripts/make-sbom.sh"}]},
-                    "component": {"type": "application", "bom-ref": app_ref, "name": "Larsal", "version": version["larsal-ffi"],
-                                  "licenses": own_license,
-                                  "description": "Larsal.app and the larsal command line tool, macOS arm64"}},
+                    "component": {"type": "application", "bom-ref": app_ref, "name": app, "version": app_ver,
+                                  "licenses": own_license, "description": about}},
        "components": comps,
        "dependencies": [{"ref": r, "dependsOn": sorted(v)} for r, v in sorted(deps.items())]}
 with open(f"{out}/sbom.cdx.json", "w") as f:
@@ -176,16 +225,17 @@ with open(f"{out}/sbom.cdx.json", "w") as f:
     f.write("\n")
 
 md = ["# Third-party notices", "",
-       "Larsal and the `larsal` command line tool ship the third-party software below. This file is made by "
+       f"{intro} the third-party software below. This file is made by "
        "`scripts/make-sbom.sh` from `Cargo.lock` and the crates' own license files; do not edit it by hand. "
        f"The same list with checksums is `sbom.cdx.json`. Larsal itself is under {license_name}; its text is `LICENSE`, "
-       "beside this file in Larsal.app.", "",
+       f"beside this file{'' if server else ' in Larsal.app'}.", "",
        "| Crate | Version | License | Ships in | Source |", "|---|---|---|---|---|", *rows, ""]
 words = re.search(r'pub const ATTRIBUTION: &str =\s*"([^"]+)";', open("crates/larsal-core/src/generator/wordlist.rs").read())
 if missing:
     md += ["These crates publish no license file; the standard text of the license Larsal uses them under is below.", "",
             "| Crate | License | Text used |", "|---|---|---|", *missing, ""]
-md += ["## Built-in word list", "", "Compiled into Larsal.app and `larsal` (larsal-core `generator/wordlist.rs`).", "", words.group(1), ""]
+if not server:
+    md += ["## Built-in word list", "", "Compiled into Larsal.app and `larsal` (larsal-core `generator/wordlist.rs`).", "", words.group(1), ""]
 if psl_ships:
     md += ["## Public Suffix List", "",
            f"Compiled into {psl_ships} (larsal-browser `psl.rs`): `public_suffix_list.dat` of "

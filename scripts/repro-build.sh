@@ -12,6 +12,15 @@
 #   LARSAL_WASM_SYSROOT=<sysroot> scripts/repro-build.sh --web <folder>
 #                                     the web vault's files and their manifest
 #                                     only (E20-S4, WEB-02.11), built in <folder>
+#   scripts/repro-build.sh --server <folder> aarch64-apple-darwin
+#   LARSAL_LINUX_ARCHIVES=<folder> scripts/repro-build.sh --server <folder> <linux target>
+#                                     larsal-server only (E19-S1), with its bill
+#                                     of materials, into <folder>/larsal-server-<target>;
+#                                     a Linux target is aarch64- or
+#                                     x86_64-unknown-linux-musl, one static file.
+#                                     Both folders by their full paths, the first
+#                                     with no space in it and no folder above it
+#                                     that holds a .cargo/config.toml
 #
 # Output in ${CARGO_TARGET_DIR:-target}/repro/ of the tree it was started
 # from: the four, the bill of materials and notices (scripts/make-sbom.sh),
@@ -80,6 +89,30 @@ fi
 
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 
+# E19-S1: the same steps as the rest of this script for the server alone. It
+# holds no Swift, and its Mac link writes no debug map (below), so every
+# folder it takes gives the same bytes: it builds in <folder>/build, not at the
+# fixed path. Refused: a space, which RUSTFLAGS cannot carry, and a cargo
+# settings file above the folder, which cargo would read unseen.
+server= root=/private/tmp/larsal-repro
+if [ "${1:-}" = --server ]; then
+  case "$#-${3:-}" in
+    3-aarch64-apple-darwin | 3-aarch64-unknown-linux-musl | 3-x86_64-unknown-linux-musl) server=$3 ;;
+    *) echo "repro-build: --server takes a folder and aarch64-apple-darwin, aarch64-unknown-linux-musl or x86_64-unknown-linux-musl" >&2; exit 2 ;;
+  esac
+  [[ $2 == /* && ${LARSAL_LINUX_ARCHIVES:-/} == /* ]] || { echo "repro-build: name each folder by its full path" >&2; exit 2; }
+  mkdir -p "$2" && folder=$(cd -P "$2" && pwd -P) && root=$folder/build || exit 1
+  [[ $folder != *[[:space:]]* ]] || { echo "repro-build: the folder's path holds a space: $folder" >&2; exit 2; }
+  up=$folder
+  while
+    for f in "$up/.cargo/config.toml" "$up/.cargo/config"; do
+      [ ! -e "$f" ] || { echo "repro-build: cargo would read $f; take a folder that is not below it" >&2; exit 1; }
+    done
+    [ "$up" != / ]
+  do up=$(dirname "$up"); done
+  set --
+fi
+
 app=yes net=yes core_args=()
 for arg in "$@"; do
   case "$arg" in
@@ -101,13 +134,23 @@ fi
 # records it in .buildinfo): the maps below take the path out as text, but
 # not its length. Swift passes the unmapped file name's length to its closure
 # check, and the linker's UUID counts the length of the object paths.
-root=/private/tmp/larsal-repro
 if [ "$(pwd -P)" != "$root/src" ]; then
   out=${CARGO_TARGET_DIR:-$PWD/target}/repro
+  [ -z "$server" ] || { out=$folder/larsal-server-$server; set -- --server "$folder" "$server"; }
   mkdir "$root" || { echo "repro-build: $root is in use (another run; remove it if none runs)" >&2; exit 1; }
   trap 'rm -rf "$root"' EXIT
   rsync -a --exclude /target --exclude /fuzz/target --exclude /larsal-shots ./ "$root/src/"
-  CARGO_TARGET_DIR=$root/target "$root/src/scripts/repro-build.sh" "$@"
+  # The server's build sees none of the caller's compiler, cargo or git settings
+  # (CARGO_ENCODED_RUSTFLAGS would win over the flags below, unseen), no other
+  # cc, make or python3 in the caller's PATH, and not the settings file in the
+  # caller's cargo home: the crates are all in this tree. rustup downloads nothing.
+  run=(env)
+  [ -z "$server" ] || { mkdir "$root/cargo"; run=(env -i "HOME=$HOME" "TMPDIR=${TMPDIR:-/tmp}"
+    "PATH=$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    "CARGO_HOME=$root/cargo" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" RUSTUP_AUTO_INSTALL=0 "DEVELOPER_DIR=$DEVELOPER_DIR"
+    "LARSAL_LINUX_ARCHIVES=${LARSAL_LINUX_ARCHIVES:-}" ${CARGO_BUILD_JOBS:+"CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"}
+    ${SOURCE_DATE_EPOCH:+"SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"}); }
+  "${run[@]}" "CARGO_TARGET_DIR=$root/target" "$root/src/scripts/repro-build.sh" "$@"
   rm -rf "$out" && mkdir -p "$out" && ditto "$root/target/repro" "$out"
   echo "repro-build: copied to $out"
   exit 0
@@ -138,24 +181,88 @@ unset LIBSQLITE3_SYS_USE_PKG_CONFIG LIBSQLITE3_FLAGS $(compgen -e | grep '^SQLIT
 # The linker's UUID counts the length of the debug map's object paths, and one
 # is the toolchain in the home folder: -S writes no debug map (`larsal` is
 # stripped anyway), so the user name's length cannot change the hash.
-export RUSTFLAGS="--remap-path-prefix=$src=/larsal --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$target=/target -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-S"
+maps="--remap-path-prefix=$src=/larsal --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$target=/target"
+# E19-S1: with the component rust-src, rustc names its library's sources by
+# their place in the account's toolchain folder; without it, by /rustc/<commit>.
+# The server always gets the second (cargo's own rule for trimmed paths, RFC 3127).
+toolchain=$(rustc --print sysroot)
+[ -z "$server" ] || maps="$maps --remap-path-prefix=$toolchain/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+export RUSTFLAGS="$maps -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-S"
 export CFLAGS="-ffile-prefix-map=$src=/larsal -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$target=/target"
 export CARGO_TARGET_DIR=$target
 
-# Separate runs, as in build-core.sh: built together, cargo would unify
-# larsal-ffi's `net` feature into the app tool.
-cargo build --release --offline --locked -p larsal-cli
-cargo build --release --offline --locked -p larsal-ffi ${core_features[@]+"${core_features[@]}"}
-# E7-S6: the browsers' host program, also in its own run (libc only).
-cargo build --release --offline --locked -p larsal-bridge
-# E25-S6 (F-710, LD-673): no test-only crypto seam in the core or the tool,
-# checked on the core built above, with its own arguments (none under
-# --no-net, where the check also refuses any network code), so the archive
-# copied below is the one checked (R2-1).
-scripts/check-release-seams.sh --core ${core_features[@]+"${core_features[@]}"}
+# E19-S1, a Linux server: Rust's library for the target, whose libc.a is musl
+# 1.2.5, and musl's headers for SQLite and ring, from the two archives their
+# projects publish, taken by SHA-256 (rust-std's as in the toolchain's channel
+# manifest). Nothing is downloaded here. Xcode's clang compiles the C code, the
+# Rust toolchain's rust-lld links.
+#   https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-<target>.tar.xz
+#   https://musl.libc.org/releases/musl-1.2.5.tar.gz
+linux_inputs=
+case "$server" in
+  aarch64-unknown-linux-musl) linux_inputs=2f3eb0d0610e2b7f6b2121d106e2490ac648decfa0c09b30873bdfc60de6c1ab ;;
+  x86_64-unknown-linux-musl) linux_inputs=1dd241eaeb19ff3b5180461c77bdee93d6cafc669eda9de834e7c06b0ec3ca95 ;;
+esac
+if [ -n "$linux_inputs" ]; then
+  linux_inputs="$linux_inputs  rust-std-1.99.1-$server.tar.xz
+a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz"
+  mkdir "$target/archives"
+  cp "${LARSAL_LINUX_ARCHIVES:?set LARSAL_LINUX_ARCHIVES to the folder that holds the two archives}/rust-std-1.99.1-$server.tar.xz" \
+    "$LARSAL_LINUX_ARCHIVES/musl-1.2.5.tar.gz" "$target/archives/"
+  cd "$target/archives"
+  shasum -a 256 -c - <<<"$linux_inputs"
+  export LARSAL_LINUX_SYSROOT=$target/linux
+  mkdir -p "$LARSAL_LINUX_SYSROOT/musl"
+  tar -xf "rust-std-1.99.1-$server.tar.xz" -C "$LARSAL_LINUX_SYSROOT" --strip-components 2
+  tar -xf musl-1.2.5.tar.gz -C "$LARSAL_LINUX_SYSROOT/musl" --strip-components 1
+  cd "$src"
+  make -s -C "$LARSAL_LINUX_SYSROOT/musl" "ARCH=${server%%-*}" "prefix=$LARSAL_LINUX_SYSROOT" install-headers
+  export RUSTFLAGS="$maps --sysroot $LARSAL_LINUX_SYSROOT -C linker=rust-lld"
+  export CFLAGS="$CFLAGS -nostdlibinc -isystem $LARSAL_LINUX_SYSROOT/include"
+  # Xcode's ar drops each member that is no Mac object when it writes an
+  # archive's index; with S it writes none, and rust-lld needs none. The cc
+  # crate calls `ar cq <archive> <objects>`, then `ar s <archive>`.
+  export TARGET_CC=/usr/bin/clang TARGET_AR=$LARSAL_LINUX_SYSROOT/ar
+  printf '%s\n' '#!/bin/sh' 'op=$1; shift; [ "$op" = s ] || exec /usr/bin/ar "${op}S" "$@"' >"$TARGET_AR"
+  chmod +x "$TARGET_AR"
+fi
+
 out=$target/repro
 rm -rf "$out" && mkdir -p "$out"
-cp "$target/release/larsal" "$target/release/liblarsal_ffi.a" "$target/release/larsal-bridge" "$target/release/larsal-sign" LICENSE "$out/"
+cp LICENSE "$out/"
+if [ -n "$server" ]; then
+  app=
+  commit="unknown, this tree has no .git"
+  if [ -e .git ]; then
+    commit=$(git rev-parse HEAD)
+    changes=$(git --no-optional-locks status --porcelain)
+    [ -z "$changes" ] || commit="$commit, with changes"
+  fi
+  build_server() {
+    cargo build --release --offline --locked -p larsal-server --target "$server" \
+      --message-format=json-render-diagnostics "$@" >>"$target/built.jsonl"
+  }
+  build_server
+  cp "$target/$server/release/larsal-server" "$out/"
+  # The paid folder's form (LD-266 (7)), once larsal-server has that feature.
+  if grep -q '^teams = ' crates/larsal-server/Cargo.toml; then
+    build_server --features teams
+    mkdir "$out/teams" && cp "$target/$server/release/larsal-server" "$out/teams/"
+  fi
+else
+  # Separate runs, as in build-core.sh: built together, cargo would unify
+  # larsal-ffi's `net` feature into the app tool.
+  cargo build --release --offline --locked -p larsal-cli
+  cargo build --release --offline --locked -p larsal-ffi ${core_features[@]+"${core_features[@]}"}
+  # E7-S6: the browsers' host program, also in its own run (libc only).
+  cargo build --release --offline --locked -p larsal-bridge
+  # E25-S6 (F-710, LD-673): no test-only crypto seam in the core or the tool,
+  # checked on the core built above, with its own arguments (none under
+  # --no-net, where the check also refuses any network code), so the archive
+  # copied below is the one checked (R2-1).
+  scripts/check-release-seams.sh --core ${core_features[@]+"${core_features[@]}"}
+  cp "$target/release/larsal" "$target/release/liblarsal_ffi.a" "$target/release/larsal-bridge" "$target/release/larsal-sign" "$out/"
+fi
 
 if [ -n "$app" ]; then
   scripts/build-core.sh --release ${core_args[@]+"${core_args[@]}"}
@@ -190,19 +297,46 @@ if [ -n "$app" ]; then
   ditto "$dd/Build/Products/Release/Larsal.app" "$out/Larsal.app"
 fi
 
-scripts/make-sbom.sh "$out"
+scripts/make-sbom.sh ${server:+--server "$server"} "$out"
+if [ -n "$server" ]; then
+  # Every crate cargo built for the target, by its own records, is in the bill
+  # of materials; none of ours has a test-only feature on (LD-673); and web.rs's
+  # TEST release key, a test build's, is in no server.
+  python3 -I - "$out" "$target/built.jsonl" "/$server/release/" <<'PY'
+import glob, json, sys
+out, records, folder = sys.argv[1:]
+listed = {(c["name"], c["version"]) for c in json.load(open(f"{out}/sbom.cdx.json"))["components"]}
+built = set()
+for r in map(json.loads, open(records)):
+    if r["reason"] == "compiler-artifact" and any(folder in f for f in r["filenames"]):
+        source, name = r["package_id"].split("#")  # ...#name@version, or .../name#version
+        built.add(tuple(name.split("@")) if "@" in name else (source.rsplit("/", 1)[1], name))
+        if "/crates/larsal-" in source and any(f.startswith("test") for f in r["features"]):
+            sys.exit(f"repro-build: {source.rsplit('/', 1)[1]} is built with a test feature: {r['features']}")
+if len(built) < 100 or built - listed:
+    sys.exit(f"repro-build: {len(built)} crates built, not in the bill of materials: {sorted(built - listed)}")
+key = open("crates/larsal-server/tests/data/web/test-release-key.pub", "rb").read()
+for f in glob.glob(f"{out}/**/larsal-server", recursive=True):
+    if key in open(f, "rb").read():
+        sys.exit(f"repro-build: {f} holds the TEST release key")
+print(f"repro-build: all {len(built)} crates built for larsal-server are in its bill of materials")
+PY
+fi
 
 # No build folder, tree or home folder (the user name) left in any output.
-if grep -rlF -e "$src" -e "${src#/private}" -e "$target" -e "${target#/private}" -e "$HOME" \
+if grep -rlF -e "$src" -e "${src#/private}" -e "$target" -e "${target#/private}" -e "$HOME" ${server:+-e "$toolchain"} \
   --exclude=xcodebuild.log "$out"; then
   echo "repro-build: the files above hold a build path" >&2; exit 1
 fi
-cd "$out"
 # The build environment, as Debian's .buildinfo: a rebuild needs the same.
-{ echo "Build path: $root"; echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"; rustc -vV; cargo -V
+# Asked inside the tree, where rustup takes the toolchain rust-toolchain.toml names.
+{ if [ -n "$server" ]; then echo "Source: commit $commit"; echo "Build path: any folder --server takes"; else echo "Build path: $root"; fi; echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"; rustc -vV; cargo -V
   if [ -n "$app" ]; then xcodebuild -version; echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-build-version)"; fi
-  echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"; } >BUILDINFO
+  if [ -n "$server" ]; then echo "Target: $server"; clang --version | head -1; echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-build-version)"; fi
+  if [ -n "$linux_inputs" ]; then echo "$linux_inputs"; fi
+  echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"; } >"$out/BUILDINFO"
+cd "$out"
 find . -type f ! -name SHA256SUMS ! -name xcodebuild.log -print0 | LC_ALL=C sort -z |
   xargs -0 shasum -a 256 >SHA256SUMS
-grep -E ' \./(larsal|liblarsal_ffi\.a|larsal-bridge|larsal-sign|Larsal\.app/Contents/MacOS/(Larsal|larsal-bridge|larsal-sign))$' SHA256SUMS
+grep -E ' \./(larsal|liblarsal_ffi\.a|larsal-bridge|larsal-sign|(teams/)?larsal-server|Larsal\.app/Contents/MacOS/(Larsal|larsal-bridge|larsal-sign))$' SHA256SUMS
 echo "repro-build: $(wc -l <SHA256SUMS | tr -d ' ') files hashed in $out/SHA256SUMS"
