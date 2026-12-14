@@ -81,6 +81,11 @@ async function opened(record) {
   };
 }
 
+/** INT-11.40: deletes the identification key after `disconnect`; the next proof makes a new one (INT-11.6). */
+export function forget() {
+  return run('readwrite', (s) => s.delete(RECORD));
+}
+
 /** The identification key pair; made and stored when no record of this package's shape exists. */
 export async function identification() {
   const kept = await run('readonly', (s) => s.get(RECORD));

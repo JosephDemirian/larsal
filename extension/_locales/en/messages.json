@@ -31,23 +31,163 @@
     "placeholders": { "vault": { "content": "$1" } }
   },
   "MI11_16": { "message": "Unlock it in Larsal. You confirm with Touch ID in Larsal, so your vault password never goes through the browser." },
+  "MI11_17": { "message": "Fills the username and password, then waits for you to press Sign in." },
+  "MI11_18": { "message": "Click again to copy" },
   "MI11_19": { "message": "Unlock in Larsal" },
   "MI11_20": {
     "message": "Other vaults: $NAMES$",
     "placeholders": { "names": { "content": "$1" } }
   },
+  "MI11_21": {
+    "message": "$HOST$ · $N$ matches",
+    "placeholders": { "host": { "content": "$1" }, "n": { "content": "$2" } }
+  },
+  "MI11_21_b": {
+    "message": "$HOST$ · 1 match",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "MI11_22": {
+    "message": "Lock $VAULT$",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_23": {
+    "message": "Search $VAULT$…",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_24": {
+    "message": "For $HOST$",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "MI11_25": { "message": "Fill" },
+  "MI11_26": { "message": "Copy password" },
+  "MI11_27": {
+    "message": "One-time code · $TITLE$",
+    "placeholders": { "title": { "content": "$1" } }
+  },
+  "MI11_28": { "message": "Fill code" },
+  "MI11_29": { "message": "Copy code" },
+  "MI11_30": { "message": "Recently used" },
+  "MI11_31": { "message": "Entries" },
+  "MI11_32": { "message": "Codes" },
+  "MI11_33": { "message": "Generator" },
+  "MI11_34": { "message": "Settings" },
+  "MI11_35": { "message": "Back" },
+  "MI11_36": { "message": "Open in Larsal" },
+  "MI11_37": { "message": "Copy username" },
+  "MI11_38": { "message": "Show password" },
+  "MI11_39": {
+    "message": "New code in $N$ s",
+    "placeholders": { "n": { "content": "$1" } }
+  },
+  "MI11_40": { "message": "Fill sign-in" },
+  "MI11_41": {
+    "message": "$N$ results in $VAULT$",
+    "placeholders": { "n": { "content": "$1" }, "vault": { "content": "$2" } }
+  },
+  "MI11_41_b": {
+    "message": "1 result in $VAULT$",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_42": { "message": "All entries" },
+  "MI11_43": {
+    "message": "These do not match $HOST$, so Larsal asks before filling them here.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "MI11_44": { "message": "Clear search" },
+  "MI11_45": {
+    "message": "$QUALITY_WORD$ · $BITS$ bits",
+    "placeholders": { "quality_word": { "content": "$1" }, "bits": { "content": "$2" } }
+  },
+  "MI11_47": { "message": "Fill on page" },
   "MI11_60": {
     "message": "This browser is too old for Larsal. Update $BROWSER$ to version $VERSION$ or later.",
     "placeholders": { "browser": { "content": "$1" }, "version": { "content": "$2" } }
   },
   "MI11_61": { "message": "Larsal did not allow this connection." },
   "MI11_64": { "message": "No vault is open in Larsal." },
+  "MI11_65": { "message": "Stopped in Larsal. Nothing was filled." },
+  "MI11_66": { "message": "Larsal has no entry for this page." },
+  "MI11_67": { "message": "This entry can't be used on this page." },
+  "MI11_68": { "message": "Larsal can't save a value that holds a placeholder or a reference." },
+  "MI11_69": { "message": "Larsal is busy. Try again in a moment." },
+  "MI11_70": { "message": "That is too long for Larsal." },
+  "MI11_71": { "message": "Something went wrong. Try again." },
+  "MI11_72": {
+    "message": "Larsal has no entry for $HOST$.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "MI11_84": {
+    "message": "Larsal for $BROWSER$",
+    "placeholders": { "browser": { "content": "$1" } }
+  },
+  "MI11_85": {
+    "message": "Version $VERSION$ · works with Larsal on this Mac",
+    "placeholders": { "version": { "content": "$1" } }
+  },
+  "MI11_86": {
+    "message": "Connected to Larsal $VERSION$ as “$NAME$”",
+    "placeholders": { "version": { "content": "$1" }, "name": { "content": "$2" } }
+  },
+  "MI11_87": { "message": "Connected" },
+  "MI11_88": { "message": "Not connected" },
+  "MI11_89": {
+    "message": "$VAULT$ unlocked · $VAULTS$ locked",
+    "placeholders": { "vault": { "content": "$1" }, "vaults": { "content": "$2" } }
+  },
+  "MI11_90": { "message": "Disconnect this browser" },
+  "MI11_91": { "message": "Larsal forgets this browser. You can connect again later." },
+  "MI11_92": { "message": "Disconnect" },
+  "MI11_93": { "message": "Off is safer: a page could hide fields to catch a fill." },
+  "MI11_94": {
+    "message": "$BROWSER$ asks Larsal first when a site wants a passkey.",
+    "placeholders": { "browser": { "content": "$1" } }
+  },
+  "MI11_95": { "message": "Change them in chrome://extensions/shortcuts" },
+  "MI11_96": { "message": "The extension stores no passwords" },
+  "MI11_97": { "message": "It asks Larsal for each fill over an encrypted channel and keeps nothing after the tab closes." },
+  "MI11_98_a": { "message": "Connection" },
+  "MI11_98_b": { "message": "Status" },
+  "MI11_98_c": { "message": "Vaults" },
+  "MI11_98_d": { "message": "Filling" },
+  "MI11_98_e": { "message": "Shortcuts" },
+  "MI11_98_f": { "message": "Privacy" },
+  "MI11_98_g": { "message": "Show the Larsal menu in sign-in fields" },
+  "MI11_98_h": { "message": "Fill when a page loads" },
+  "MI11_98_i": { "message": "Offer to save new sign-ins" },
+  "MI11_98_j": { "message": "Offer to update changed passwords" },
+  "MI11_98_k": { "message": "Use Larsal for passkeys" },
+  "MI11_98_l": { "message": "Open the Larsal popup" },
+  "MI11_98_m": { "message": "Fill the best match" },
+  "MI11_98_n": { "message": "Generate a password" },
+  "MI11_100_a": { "message": "Larsal · Options" },
+  "MI11_100_b": { "message": "Open" },
+  "MI11_100_c": { "message": "Username" },
+  "MI11_100_d": { "message": "Password" },
+  "MI11_100_e": { "message": "One-time code" },
+  "MI11_100_f": { "message": "Passkey" },
+  "MI11_100_k": { "message": "Passphrase" },
+  "MI11_100_l": { "message": "Length" },
+  "MI11_100_m": { "message": "Leave out look-alikes l I 1 O 0" },
+  "MI11_100_n": { "message": "Copy" },
+  "MI11_100_o": { "message": "New password" },
+  "MI11_101_a": { "message": "Larsal" },
+  "MI11_101_b": { "message": "Search entries" },
+  "MI11_101_c": { "message": "Password generator" },
+  "MI11_101_i": { "message": "Inline menu" },
+  "MI11_101_j": { "message": "Autofill on load" },
+  "MI11_101_k": { "message": "Save prompt" },
+  "MI11_101_l": { "message": "Update prompt" },
+  "MI11_101_m": { "message": "Passkeys" },
+  "MI11_102_a": { "message": "Poor" },
+  "MI11_102_b": { "message": "Weak" },
+  "MI11_102_c": { "message": "Good" },
+  "MI11_102_d": { "message": "Excellent" },
   "MI11_103": {
     "message": "Larsal does not open its unlock panel for browsers. Unlock $VAULT$ in Larsal.",
     "placeholders": { "vault": { "content": "$1" } }
   },
-  "MI11_101_a": { "message": "Larsal" },
-  "MI11_98_l": { "message": "Open the Larsal popup" },
-  "MI11_98_m": { "message": "Fill the best match" },
-  "MI11_98_n": { "message": "Generate a password" }
+  "MI11_104": {
+    "message": "Unlock $VAULT$ in Larsal, then disconnect again.",
+    "placeholders": { "vault": { "content": "$1" } }
+  }
 }

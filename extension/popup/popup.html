@@ -6,15 +6,16 @@
 <link rel="stylesheet" href="popup.css">
 <script type="module" src="popup.js"></script>
 </head>
-<!-- The toolbar popup (INT-11.23; story E7-S7d): Option A's frames extension-popup-app-not-reachable,
-     -first-connection and -vault-locked, and the no-vault line (D-INT11-2). It holds no words: popup.js
+<!-- The toolbar popup (INT-11.23; stories E7-S7d and E7-S7f): Option A's frames extension-popup-app-not-reachable,
+     -first-connection, -vault-locked, -matches-for-this-site, -entry, -search-everything and -generator, and the
+     no-vault line (D-INT11-2). It holds no words: popup.js
      sets each element's text from the message its data-msg names (INT-11.22), with textContent only. -->
 <body>
 <div class="xp" role="dialog" data-label="MI11_101_a">
 
 <div class="xcenter" data-frame="not-reachable" hidden>
   <span class="tile lg gray"><i class="ph-fill ph-plugs-connected" aria-hidden="true"></i></span>
-  <h3 data-msg="MI11_01"></h3>
+  <h1 class="title" data-msg="MI11_01"></h1>
   <p id="reach-text"></p>
   <div class="xchecks" id="checks">
     <div><i class="ph-fill mark" id="mark-0" aria-hidden="true"></i><span class="check"><span data-msg="MI11_03"></span><br><small id="hint-0"></small></span></div>
@@ -29,7 +30,7 @@
 
 <div class="xcenter" data-frame="first-connection" hidden>
   <span class="tile lg teal"><i class="ph-fill ph-plugs-connected" aria-hidden="true"></i></span>
-  <h3 id="connect-title"></h3>
+  <h1 class="title" id="connect-title"></h1>
   <p data-msg="MI11_12"></p>
   <div class="words" id="words"><span></span><span></span><span></span><span></span></div>
   <div class="help waiting" id="waiting"><i class="ph ph-hourglass" aria-hidden="true"></i> <span data-msg="MI11_13"></span></div>
@@ -42,7 +43,7 @@
 
 <div class="xcenter" data-frame="locked" hidden>
   <span class="tile xl teal"><i class="ph-fill ph-keyhole" aria-hidden="true"></i></span>
-  <h3 id="locked-title"></h3>
+  <h1 class="title" id="locked-title"></h1>
   <p data-msg="MI11_16"></p>
   <button class="btn xl primary wide" id="unlock"><i class="ph ph-fingerprint" aria-hidden="true"></i><span data-msg="MI11_19"></span></button>
   <p class="help bad line" id="unlock-refused" hidden></p>
@@ -55,7 +56,115 @@
   <button class="btn lg primary wide open" data-msg="MI11_10"></button>
 </div>
 
-<div data-frame="ready" hidden></div>
+<!-- E7-S7f: once a vault is open and this browser is connected, INT-11.23's last four rows: the entry frame, the
+     search frame, the generator frame and the matches frame (data-view). Rows come from the templates at the end;
+     every value from Larsal (titles, user names, codes, hosts, vault names) is set with textContent. Headings
+     (R2-5): the shown frame's title is h1 (here the header's vault name, or the entry's title) and its section
+     titles h2, drawn by class with the mockup's look (the mockup draws them as b and div). -->
+<div data-frame="ready" hidden>
+  <div class="xh" id="head">
+    <span class="tile md teal"><i class="ph-fill ph-keyhole" aria-hidden="true"></i></span>
+    <div class="who"><h1 class="title" id="vault"></h1><small id="sub"></small></div>
+    <button class="ibtn open" data-label="MI11_10"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>
+    <button class="ibtn" id="lock"><i class="ph ph-lock-simple" aria-hidden="true"></i></button>
+  </div>
+  <p class="help bad failed" id="failed" hidden></p>
+  <label class="search" id="search">
+    <i class="ph ph-magnifying-glass" aria-hidden="true"></i>
+    <input id="text" maxlength="256" autocomplete="off" spellcheck="false" data-label="MI11_101_b">
+    <button class="ibtn sm" id="clear" data-label="MI11_44" hidden><i class="ph ph-x-circle" aria-hidden="true"></i></button>
+  </label>
+
+  <div data-view="matches">
+    <div id="for-part">
+      <h2 class="xsec" id="for"></h2>
+      <div id="found"></div>
+    </div>
+    <p class="help line none" id="none" hidden></p>
+    <div id="codes"></div>
+    <div id="recent-part" hidden>
+      <h2 class="xsec" data-msg="MI11_30"></h2>
+      <div id="recent"></div>
+    </div>
+  </div>
+
+  <div data-view="search">
+    <h2 class="xsec" data-msg="MI11_42"></h2>
+    <div id="results"></div>
+    <p class="help outside" id="outside"></p>
+  </div>
+
+  <div data-view="entry">
+    <div class="xh">
+      <button class="ibtn" id="back" data-label="MI11_35"><i class="ph ph-arrow-left" aria-hidden="true"></i></button>
+      <span class="logo letter" id="entry-logo" aria-hidden="true"></span>
+      <div class="who"><h1 class="title" id="entry-title"></h1><small id="entry-host"></small></div>
+      <button class="ibtn open" data-label="MI11_36"><i class="ph ph-arrow-square-out" aria-hidden="true"></i></button>
+    </div>
+    <p class="help bad failed" hidden></p>
+    <div class="entry">
+      <div class="panel">
+        <div class="fld">
+          <div><span class="lb" data-msg="MI11_100_c"></span><span class="v" id="username"></span></div>
+          <button class="ibtn sm copy" data-copy="username" data-label="MI11_37"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button>
+        </div>
+        <div class="fld">
+          <div><span class="lb" data-msg="MI11_100_d"></span><span class="v"><span class="pw" id="password"></span></span></div>
+          <button class="ibtn sm" id="show" data-label="MI11_38" aria-pressed="false"><i class="ph ph-eye" aria-hidden="true"></i></button>
+          <button class="ibtn sm copy" data-copy="password" data-label="MI11_26"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button>
+        </div>
+        <div class="fld otp" id="otp">
+          <div><span class="lb" data-msg="MI11_100_e"></span><span class="big num" id="otp-code"></span><div class="secs num" id="otp-secs"></div></div>
+          <button class="ibtn sm copy" data-copy="code" data-label="MI11_29"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button>
+        </div>
+        <div class="fld" id="passkey">
+          <div><span class="lb" data-msg="MI11_100_f"></span><span class="v" id="passkey-text"></span></div>
+          <span class="ibtn sm still"><i class="ph ph-fingerprint" aria-hidden="true"></i></span>
+        </div>
+      </div>
+      <div class="fills">
+        <button class="btn lg primary fill" aria-disabled="true"><i class="ph ph-key-return" aria-hidden="true"></i><span data-msg="MI11_40"></span></button>
+        <button class="btn lg fill" id="fill-code" aria-disabled="true" data-msg="MI11_28"></button>
+      </div>
+      <p class="help" data-msg="MI11_17"></p>
+    </div>
+  </div>
+
+  <div data-view="generator">
+    <div class="gen" role="dialog" data-label="MI11_101_c">
+      <div class="gh"><h2 class="title" data-msg="MI11_33"></h2><span class="segc"><button id="kind-password" data-msg="MI11_100_d" aria-pressed="true"></button><button id="kind-passphrase" data-msg="MI11_100_k" aria-pressed="false"></button></span></div>
+      <div class="out"><span class="pw" id="generated"></span><button class="ibtn" id="regenerate" data-label="MI11_100_o"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i></button><button class="ibtn copy" data-copy="generated" data-label="MI11_100_n"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></div>
+      <div class="str num" id="strength"><span class="word" id="quality"></span><span class="bar"><i id="quality-bar"></i></span><span id="bits"></span></div>
+      <div id="password-options">
+        <div class="row2"><label for="length" data-msg="MI11_100_l"></label><input class="range" id="length" type="range" min="8" max="64" value="20"><span class="val num" id="length-value"></span></div>
+        <div class="sets" id="sets">
+          <button data-class="upper" aria-pressed="true"></button><button data-class="lower" aria-pressed="true"></button><button data-class="digits" aria-pressed="true"></button><button data-class="special" aria-pressed="true"></button><button data-class="extended" aria-pressed="false"></button>
+        </div>
+        <button class="chkrow" id="lookalike" data-label="MI11_100_m"><span class="cb" id="lookalike-box" role="checkbox" aria-checked="true"></span><span><span id="lookalike-text"></span> <span class="mono lookalikes" id="lookalike-marks"></span></span></button>
+      </div>
+      <div class="gf"><button class="btn copy" data-copy="generated"><i class="ph ph-copy" aria-hidden="true"></i><span data-msg="MI11_100_n"></span></button><button class="btn primary fill" aria-disabled="true"><i class="ph ph-key-return" aria-hidden="true"></i><span data-msg="MI11_47"></span></button></div>
+    </div>
+  </div>
+
+  <nav class="xn" id="tabs">
+    <button data-tab="entries"><i class="ph ph-key" aria-hidden="true"></i><span data-msg="MI11_31"></span></button>
+    <button data-tab="codes"><i class="ph ph-clock-countdown" aria-hidden="true"></i><span data-msg="MI11_32"></span></button>
+    <button data-tab="gen"><i class="ph ph-password" aria-hidden="true"></i><span data-msg="MI11_33"></span></button>
+    <button data-tab="settings"><i class="ph ph-gear-six" aria-hidden="true"></i><span data-msg="MI11_34"></span></button>
+  </nav>
+</div>
+
+<!-- One row of a list (matches, recent, results): the entry's letter tile, its title and user name, its buttons. -->
+<template id="row">
+  <div class="xr"><span class="logo letter" aria-hidden="true"></span><button class="who"><b></b><small></small></button></div>
+</template>
+<template id="fill"><button class="btn sm fill" aria-disabled="true" data-msg="MI11_25"></button></template>
+<template id="copy-password"><button class="ibtn sm copy" data-copy="password" data-label="MI11_26"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></template>
+<template id="copy-username"><button class="ibtn sm copy" data-copy="username" data-label="MI11_37"><i class="ph ph-user" aria-hidden="true"></i><span class="again"></span></button></template>
+<!-- One code section: MI11-27 with the entry's title, the code, its bar, Fill code and Copy code. -->
+<template id="code">
+  <div><h2 class="xsec"></h2><div class="xr"><span class="who"><span class="code num"></span><div class="bar tick"><i></i></div></span><button class="btn sm fill" aria-disabled="true" data-msg="MI11_28"></button><button class="ibtn sm copy" data-copy="code" data-label="MI11_29"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></div></div>
+</template>
 
 </div>
 </body>

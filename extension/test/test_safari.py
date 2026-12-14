@@ -162,6 +162,8 @@ SHIM = r"""(() => {
       for (const el of document.querySelectorAll('iframe')) if (el.contentWindow === w) el.remove();
     }
   });
+  // As the browsers substitute (R4-6): the placeholders' contents, then one pass over that text in which $$ is $ and
+  // $n is the n-th datum; the data go in once and are never read again (a vault named "$$" shows "$$").
   const getMessage = (name, subs) => {
     const m = messages[name];
     if (!m) return '';
@@ -170,7 +172,7 @@ SHIM = r"""(() => {
     return m.message.replace(/\$([A-Za-z0-9_@]+)\$/g, (all, k) => {
       const p = held.find(([n]) => n.toLowerCase() === k.toLowerCase());
       return p ? p[1].content : all;
-    }).replace(/\$(\d)/g, (all, n) => (list[n - 1] === undefined ? '' : String(list[n - 1]))).replace(/\$\$/g, '$');
+    }).replace(/\$(\$|\d)/g, (all, x) => (x === '$' ? '$' : list[x - 1] === undefined ? '' : String(list[x - 1])));
   };
   const api = {
     runtime: {
@@ -196,7 +198,8 @@ SHIM = r"""(() => {
       },
       set: async (items) => { Object.assign(bus.storage, JSON.parse(JSON.stringify(items))); },
     } },
-    i18n: { getMessage },
+    i18n: { getMessage, getUILanguage: () => 'en' },
+    commands: { getAll: async () => [] },
     action: { setBadgeText: async (d) => { bus.badge.push(JSON.parse(JSON.stringify(d))); } },
     tabs: { create: async (p) => { bus.tabs.push(JSON.parse(JSON.stringify(p))); return {}; }, query: async () => [] },
   };
@@ -241,6 +244,42 @@ RECORD = """
            iv: r.iv && r.iv.byteLength, wrapped: r.wrapped && r.wrapped.byteLength, public: r.public && b64(r.public) };"""
 # Rule 7 in the page itself: a second policy, so every load must also be from the test's server.
 OWN_ORIGIN = "default-src 'self' data: blob: 'unsafe-inline'"
+# R2-7 (C1-10), F-535: the focus ring each control under `root` draws, as WebKit computes it. The offscreen window
+# is never key (rule 10), so WebKit matches no :focus or :focus-visible there (`native`, read after a focus(): false
+# on this Mac); each :focus-visible rule of the page's style sheets is therefore copied, with a class in place of
+# the pseudo-class (the same weight), just after itself, and each control is read with that class: its name, its
+# ring (outline style, width, colour, offset) and corners, as test_popup.PopupParity.rings reads them in Chrome.
+RINGS = """return ((root) => {
+  const copies = [];
+  const copy = (owner) => {
+    let rules;
+    try { rules = owner.cssRules; } catch { return; }
+    for (let i = rules.length - 1; i >= 0; i--) {
+      const r = rules[i];
+      if (r.selectorText === undefined && r.cssRules) copy(r);
+      else if ((r.selectorText || '').includes(':focus-visible')) {
+        owner.insertRule(r.cssText.replace(/:focus-visible/g, '.r2-ring'), i + 1);
+        copies.push([owner, owner.cssRules[i + 1]]);
+      }
+    }
+  };
+  for (const sheet of document.styleSheets) copy(sheet);
+  const out = [...root.querySelectorAll('*')]
+    .filter((e) => e.getClientRects().length && e.tabIndex >= 0 && !e.disabled && !e.closest('[hidden]'))
+    .map((e) => {
+      e.focus({ preventScroll: true });
+      const native = e.matches(':focus-visible');
+      e.blur();
+      e.classList.add('r2-ring');
+      const s = getComputedStyle(e);
+      const ring = [e.getAttribute('aria-label') || e.textContent.replace(/\\s+/g, ' ').trim(), native,
+                    s.outlineStyle, s.outlineWidth, s.outlineColor, s.outlineOffset, s.borderTopLeftRadius];
+      e.classList.remove('r2-ring');
+      return ring;
+    });
+  for (const [owner, rule] of copies) owner.deleteRule([...owner.cssRules].indexOf(rule));
+  return { rules: copies.length, rings: out };
+})(%s)"""
 
 
 def setUpModule():
@@ -1170,7 +1209,7 @@ class SafariRoute(unittest.TestCase):
         mark = larsal.mark()
         self.show("locked")
         self.assertEqual(self.popup(popup_tests.SHOWN_TEXT.replace("(() => {", "return (() => {", 1)), [
-            self.message("MI11_15", "demo-vault"), self.message("MI11_16"), self.message("MI11_19")])
+            self.message("MI11_15", popup_tests.ISO("demo-vault")), self.message("MI11_16"), self.message("MI11_19")])
         self.click("unlock")
         larsal.wait(r"^request unlock ", mark)
         time.sleep(1)
@@ -1376,13 +1415,17 @@ class SafariParity(unittest.TestCase):
         os.makedirs(cls.out, exist_ok=True)
         cls.instance = os.path.join(cls.folder, "i")
         os.makedirs(os.path.join(cls.instance, "group"), 0o700)
-        cls.pages = Pages(safari_package(cls.folder, "fed-state"))
+        # E7-S7f: the copy recorder too, so no click here could reach the pasteboard (AGENTS.md rule 10);
+        # SafariRoute keeps the package exactly as build.py ships it (R2-1).
+        cls.pages = Pages(safari_package(cls.folder, "copy-recorder", *popup_tests.FED_SEAMS,
+                                         *popup_tests.OPTIONS_SEAMS))
         cls.addClassCleanup(cls.pages.close)
         os.makedirs(os.path.join(cls.folder, "bin"))
         cls.harness = Harness(compile_harness(os.path.join(cls.folder, "bin")), os.path.join(cls.folder, "run"),
                               cls.instance, cls.pages)
         cls.addClassCleanup(cls.harness.close)
         cls.rows = []
+        cls.ring_rows = []
 
     @classmethod
     def tearDownClass(cls):
@@ -1390,6 +1433,16 @@ class SafariParity(unittest.TestCase):
                 "| Largest box offset, pt (item 4) | Controls in tab order (item 7) | Result |",
                 "|---|---|---|---|---|---|---|---|---|---|"]
         rows += ["| %s | %s | %s | %s | %d of %d | %.3f | %s | %s | %s | %s |" % r for r in cls.rows]
+        rows += ["", "## Heading levels and focus ring (R2-5, R2-7)", "",
+                 "Heading levels: the shown frame's or page's headings in document order (test_popup.LEVELS: h1 first, "
+                 "no level skipped). Focus ring: WKWebView cannot report the ring by itself here: the offscreen window "
+                 "is never key (AGENTS.md rule 10), so after a focus() WebKit matches no :focus-visible (the column "
+                 "\"WebKit's own match\" counts the controls it matched). Each :focus-visible rule of the page's style "
+                 "sheets is copied with a class in place of the pseudo-class (the same weight), just after itself, and "
+                 "each control is read with that class, in the popup and in the mockup alike.", "",
+                 "| Frame | Theme | Heading levels | Controls compared with the mockup | WebKit's own match "
+                 "| Ring (outline style, width, colour, offset; corners) | Result |", "|---|---|---|---|---|---|---|"]
+        rows += ["| %s | %s | %s | %d | %d | %s | %s |" % r for r in cls.ring_rows]
         with open(os.path.join(cls.out, "PARITY.md"), "w") as f:
             f.write("# Popup parity in WKWebView, E7-S7e\n\nThe Safari build's popup drawn from demo states in an "
                     "offscreen WKWebView (macOS's WebKit, the engine Safari uses), against the same frame of "
@@ -1402,7 +1455,35 @@ class SafariParity(unittest.TestCase):
                     "known difference: MI11-20 (\"Other vaults\") is a line with no action, not a control, until "
                     "E7-S7f (D-INT11-3); the mockup draws the popup for Chrome, so its frame's word Chrome is set to "
                     "Safari before it is measured and drawn. Image sizes are device pixels at the Mac's scale.\n\n"
+                    "E7-S7f's frames (matches, entry, search, generator) and the options page are drawn from fed "
+                    "replies with the mockup's own data, the popup's clock frozen at the mockup's ?t=, with "
+                    "test_popup.py's known differences (brand marks: the letter tile, box compared, masked in item 5; "
+                    "a row's title is a control). The options frame: the mockup's browser window shows the page's "
+                    "top part, which item 5 compares; its last Shortcuts row (MI11-95) is Chromium's only and is "
+                    "taken out of the mockup's frame first. No copy runs here (the copy recorder is in the package "
+                    "all the same).\n\n"
                     + "\n".join(rows) + "\n")
+
+    def rings(self, root, frame="main"):
+        """R2-7: the focus ring of each control under `root` (RINGS); the page has at least one :focus-visible rule."""
+        got = self.harness.eval(RINGS % root, frame)
+        self.assertGreater(got["rules"], 0, "%s: no :focus-visible rule" % root)
+        return got["rings"]
+
+    def same(self, frame, theme, levels, rings, their_rings):
+        """R2-5 and R2-7 (C1-6, C1-10) in WebKit: the frame's heading levels as in Chrome (test_popup.LEVELS: h1 first,
+        no level skipped), and every control with a counterpart of the same name in the mockup draws the mockup's
+        ring and corners (F-535), as WebKit computes them; the ring table says whether WebKit matched
+        :focus-visible by itself."""
+        what = "%s %s" % (frame, theme)
+        theirs = {r[0]: r[2:] for r in their_rings}
+        pairs = [(r[0], r[2:], theirs[popup_tests.BARE(r[0])]) for r in rings if popup_tests.BARE(r[0]) in theirs]
+        ok = bool(pairs) and all(a == b for _, a, b in pairs) and levels == popup_tests.LEVELS[frame]
+        self.ring_rows.append((frame, theme, levels, len(pairs), sum(r[1] for r in rings),
+                               "; ".join(sorted({" ".join(a) for _, a, _ in pairs})), "PASS" if ok else "FAIL"))
+        popup_tests.PopupParity.headings(self, levels, popup_tests.LEVELS[frame], what)
+        self.assertTrue(pairs, "%s: no control to focus" % what)
+        self.assertEqual([(n, a) for n, a, _ in pairs], [(n, b) for n, _, b in pairs], "%s: focus ring" % what)
 
     def shot(self, rect, path):
         got = self.harness.call("shot", 60, rect=rect)
@@ -1435,6 +1516,8 @@ class SafariParity(unittest.TestCase):
         line = h.eval("return chrome.i18n.getMessage('MI11_20', ['Work, Family'])", POPUP)
         dialog = h.eval("const x = document.querySelector('.xp'); return [x.getAttribute('role'), "
                         "x.getAttribute('aria-label'), chrome.i18n.getMessage('MI11_101_a')]", POPUP)
+        levels = h.eval("return " + popup_tests.HEADINGS, POPUP)
+        rings = self.rings("document.querySelector('[data-frame]:not([hidden])')", POPUP)
         h.call("load", url=self.pages.origin + "/mockup/mockup.html?only=extension%s" % ("&theme=dark" if dark else ""))
         h.eval("await document.fonts.ready; return 1")
         found = h.eval("const f = [...document.querySelectorAll('figure.frame')].find((e) => "
@@ -1455,6 +1538,7 @@ class SafariParity(unittest.TestCase):
         box = h.eval("const r = document.querySelector('#parity-frame .xp').getBoundingClientRect(); "
                      "return [r.x, r.y, r.width, r.height]")
         b = self.shot(box, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
+        their_rings = self.rings("document.querySelector('#parity-frame .xp')")
         got = h.eval("return " + popup_tests.COMPARE % {"a": json.dumps(a), "b": json.dumps(b)}, timeout=120)
         with open(os.path.join(self.out, "%s-%s-diff.png" % (frame, theme)), "wb") as f:
             f.write(base64.b64decode(got["diff"]))
@@ -1484,6 +1568,7 @@ class SafariParity(unittest.TestCase):
         self.assertEqual(dialog[:2], ["dialog", dialog[2]], "the popup is one dialog named MI11-101 a")
         self.assertEqual(got["a"], got["b"], "%s %s: sizes" % (frame, theme))
         self.assertLessEqual(share, 3, "%s %s" % (frame, theme))
+        self.same(frame, theme, levels, rings, their_rings)
 
     def test_not_reachable_light(self):
         self.compare("extension-popup-app-not-reachable", False)
@@ -1502,6 +1587,311 @@ class SafariParity(unittest.TestCase):
 
     def test_vault_locked_dark(self):
         self.compare("extension-popup-vault-locked", True)
+
+    # ---- E7-S7f: the ready frame's four views and the options page in WKWebView ----
+
+    def mockup_frame(self, title, dark, at=None, words=(("Chrome", "Safari"),)):
+        """Loads the mockup's frame `title` (its clock frozen at `at`), its words for the Safari build."""
+        h = self.harness
+        h.call("load", url=self.pages.origin + "/mockup/mockup.html?only=extension%s%s" % (
+            "&t=%d" % at if at else "", "&theme=dark" if dark else ""))
+        h.eval("await document.fonts.ready; return 1")
+        found = h.eval("const f = [...document.querySelectorAll('figure.frame')].find((e) => "
+                       "e.querySelector('figcaption b').textContent === %s); if (!f) return null;"
+                       " f.id = 'parity-frame'; f.scrollIntoView(); return 1" % json.dumps(title))
+        self.assertEqual(found, 1, title)
+        for old, new in words:
+            h.eval("const w = document.createTreeWalker(document.getElementById('parity-frame'), NodeFilter.SHOW_TEXT);"
+                   " for (let n = w.nextNode(); n; n = w.nextNode()) n.nodeValue = n.nodeValue.replace(/\\b%s\\b/g, %s);"
+                   " return 1" % (old, json.dumps(new)))
+        self.assertEqual(h.eval("return getComputedStyle(document.querySelector('#parity-frame .zoom'))"
+                                ".getPropertyValue('--z').trim()"), "1")
+        h.eval("await new Promise((r) => setTimeout(r, 300)); return 1")
+
+    def check(self, frame, theme, got, mine, theirs, controls, their_controls, wrong, subs):
+        """Items 3, 4, 5 and 7 (DOM names; WebKit's accessibility tree is not read here) for an E7-S7f frame."""
+        with open(os.path.join(self.out, "%s-%s-diff.png" % (frame, theme)), "wb") as f:
+            f.write(base64.b64decode(got["diff"]))
+        share = 100 * got["changed"] / got["total"]
+        tokens = [k for k in theirs if k in mine and mine[k]["style"] == theirs[k]["style"]]
+        off = {k: max(abs(p - q) for p, q in zip(mine[k]["box"], theirs[k]["box"]))
+               for k in theirs if k in mine and "box" in theirs[k]}
+        far = sorted(k for k, d in off.items() if d > popup_tests.GEOMETRY)
+        names = [c["name"] for c in controls if not c["row"]]
+        want = [c["name"] for c in their_controls]
+        same = len(names) == len(want) and all(t in ("", popup_tests.BARE(n)) for n, t in zip(names, want))
+        unnamed = [(c["name"], c["message"] or subs.get(c["id"])) for c in controls
+                   if not c["data"] and (c["name"] != (c["message"] or subs.get(c["id"])) or c["tabindex"] != 0)]
+        order = popup_tests.in_reading_order(controls)
+        ok = (share <= 3 and got["a"] == got["b"] and len(tokens) == len(theirs) and set(mine) == set(theirs)
+              and not far and same and not unnamed and order and not wrong)
+        self.rows.append((frame, theme, "%d×%d" % tuple(got["a"]), "%d×%d" % tuple(got["b"]), got["changed"],
+                          got["total"], share, "%d equal of %d" % (len(tokens), len(theirs)),
+                          "%.1f" % max(off.values(), default=0), ", ".join(names) or "none",
+                          "PASS" if ok else "FAIL"))
+        self.assertEqual(sorted(mine), sorted(theirs), "%s %s: parts" % (frame, theme))
+        self.assertEqual({k: mine[k]["style"] for k in theirs}, {k: theirs[k]["style"] for k in theirs},
+                         "%s %s: tokens" % (frame, theme))
+        self.assertEqual(far, [], "%s %s: geometry over %d pt: %s" % (frame, theme, popup_tests.GEOMETRY, {
+            k: (mine[k]["box"], theirs[k]["box"]) for k in far}))
+        self.assertEqual(wrong, [], "%s %s: words" % (frame, theme))
+        self.assertEqual(unnamed, [], "%s %s: names" % (frame, theme))
+        self.assertTrue(same, "%s %s: the mockup's controls: %s against %s" % (frame, theme, names, want))
+        self.assertTrue(order, "%s %s: tab order" % (frame, theme))
+        self.assertEqual(got["a"], got["b"], "%s %s: sizes" % (frame, theme))
+        self.assertLessEqual(share, 3, "%s %s" % (frame, theme))
+
+    def compare_ready(self, frame, dark):
+        # E7-S7f: as test_popup.PopupParity.compare_ready, in WKWebView: the mockup's frame first (its data feeds
+        # the popup), then the popup's view from fed replies, its clock frozen at the mockup's ?t=.
+        title, view = popup_tests.FRAMES[frame]
+        theme = "dark" if dark else "light"
+        h = self.harness
+        h.call("appearance", dark=dark)
+        self.mockup_frame(title, dark, at=popup_tests.T0)
+        x = "document.querySelector('#parity-frame .xp')"
+        data = h.eval("return " + popup_tests.MOCKUP_DATA)
+        theirs = h.eval("return " + popup_tests.SPEC_READY % ", ".join([x] * 3))
+        their_controls = h.eval("return " + popup_tests.CONTROLS_IN % x)
+        their_logos = h.eval("return " + popup_tests.LOGOS % x)
+        box = h.eval("const r = %s.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]" % x)
+        b = self.shot(box, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
+        their_rings = self.rings(x)
+        h.call("load", url=self.pages.origin + BG)
+        h.eval(OPEN_POPUP)
+        state = popup_tests.PopupParity.ready_state(data)
+        h.eval("Date.now = () => %d; await document.fonts.ready; window.fed = %s; window.redraw(); return 1"
+               % (popup_tests.T0, json.dumps(state)), POPUP)
+        self.assertTrue(ext.wait_for(lambda: h.eval("return document.body.dataset.shown", POPUP) == "ready", 10))
+        go = {"entry": "document.querySelector('#found .who').click()",
+              "search": "const t = document.getElementById('text'); t.value = 'ne'; t.dispatchEvent(new Event('input'))",
+              "generator": "document.querySelector('[data-tab=gen]').click()"}
+        done = {"matches": "document.querySelectorAll('#found .xr').length === 2 && document.querySelectorAll("
+                           "'#recent .xr').length === 1 && (document.querySelector('#codes .code') || {}).textContent > ''",
+                "entry": "document.getElementById('username').textContent !== '' && "
+                         "document.getElementById('otp-code').textContent !== ''",
+                "search": "document.querySelectorAll('#results .xr').length === %d" % len(data["rows"]),
+                "generator": "document.getElementById('generated').textContent === %s" % json.dumps(data["generated"])}
+        self.assertTrue(ext.wait_for(lambda: h.eval("return " + done["matches"], POPUP), 10))
+        if view in go:
+            h.eval(go[view] + "; return 1", POPUP)
+            self.assertTrue(ext.wait_for(lambda: h.eval("return " + done[view], POPUP), 10), view)
+        h.eval("await document.fonts.ready; await new Promise((r) => setTimeout(r, 300)); return 1", POPUP)
+        inner = h.eval("const r = document.querySelector('.xp').getBoundingClientRect(); return [r.x, r.y, r.width, "
+                       "r.height]", POPUP)
+        outer = h.eval("const r = document.getElementById('popup').getBoundingClientRect(); return [r.x, r.y]")
+        a = self.shot([outer[0] + inner[0], outer[1] + inner[1], inner[2], inner[3]],
+                      os.path.join(self.out, "%s-%s-popup.png" % (frame, theme)))
+        root = "document.querySelector('[data-frame]:not([hidden])')"
+        mine = h.eval("return " + popup_tests.SPEC_READY % (root + ", document.body, document.querySelector('.xp')"), POPUP)
+        controls = h.eval("return " + popup_tests.CONTROLS_IN % root, POPUP)
+        logos = h.eval("return " + popup_tests.LOGOS % "document.querySelector('.xp')", POPUP)
+        wrong = h.eval("return " + popup_tests.FROM_MESSAGES, POPUP)
+        subs = {"lock": h.eval("return chrome.i18n.getMessage('MI11_22', %s)" % json.dumps([popup_tests.ISO("Personal")]),
+                               POPUP)}  # R4-3: the vault's name isolated
+        levels = h.eval("return " + popup_tests.HEADINGS, POPUP)
+        rings = self.rings(root, POPUP)
+        scale = h.eval("return devicePixelRatio")
+        got = h.eval("return " + popup_tests.COMPARE_MASKED % {"a": json.dumps(a), "b": json.dumps(b), "scale": scale,
+                                                                "masks": json.dumps(logos + their_logos)}, timeout=120)
+        self.assertEqual(len(logos), len(their_logos), "%s %s: brand marks" % (frame, theme))
+        self.check(frame, theme, got, mine, theirs, controls, their_controls, wrong, subs)
+        self.same(frame, theme, levels, rings, their_rings)
+
+    def test_matches_for_this_site_light(self):
+        self.compare_ready("extension-popup-matches-for-this-site", False)
+
+    def test_matches_for_this_site_dark(self):
+        self.compare_ready("extension-popup-matches-for-this-site", True)
+
+    def test_entry_light(self):
+        self.compare_ready("extension-popup-entry", False)
+
+    def test_entry_dark(self):
+        self.compare_ready("extension-popup-entry", True)
+
+    def test_search_everything_light(self):
+        self.compare_ready("extension-popup-search-everything", False)
+
+    def test_search_everything_dark(self):
+        self.compare_ready("extension-popup-search-everything", True)
+
+    def test_generator_light(self):
+        self.compare_ready("extension-popup-generator", False)
+
+    def test_generator_dark(self):
+        self.compare_ready("extension-popup-generator", True)
+
+    def compare_options(self, dark):
+        # E7-S7f, INT-11.40: the Safari build's options page against the mockup's options frame. The mockup draws it
+        # for Chrome: its word Chrome is Safari here, and its last Shortcuts row (MI11-95, chrome://extensions/
+        # shortcuts) is Chromium's only, so it is taken out of the mockup's frame before it is measured and drawn.
+        frame, theme = "extension-extension-options", "dark" if dark else "light"
+        h = self.harness
+        h.call("appearance", dark=dark)
+        self.mockup_frame("Extension options", dark)
+        h.eval("[...document.querySelectorAll('#parity-frame .srow')].find((r) => r.textContent.includes("
+               "'://extensions/shortcuts')).remove(); await new Promise((r) => setTimeout(r, 300)); return 1")
+        x = "document.querySelector('#parity-frame .xopts')"
+        theirs = h.eval("return " + popup_tests.SPEC % ("%s, %s.closest('.bpage'), %s" % (x, x, x)))
+        their_controls = h.eval("return " + popup_tests.CONTROLS_IN % x)
+        box = h.eval("const r = %s.getBoundingClientRect(), p = %s.closest('.bpage').getBoundingClientRect(); "
+                     "return [r.x, r.y, r.width, Math.floor(Math.min(r.bottom, p.bottom) - r.top)]" % (x, x))
+        b = self.shot(box, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
+        their_rings = self.rings(x)
+        h.call("load", url=self.pages.origin + "/" + popup_tests.OPTIONS)
+        fed = dict(popup_tests.OPTIONS_FED, check={"vaults": [{"id": popup_tests.VAULT_ID, "name": "Personal",
+                                                               "connection": "Safari on MacBook"}]})
+        h.eval("await document.fonts.ready; window.fed = %s; await window.redraw(); return 1" % json.dumps(fed))
+        say = lambda name, *subs: h.eval("return chrome.i18n.getMessage(%s, %s)"  # noqa: E731
+                                         % (json.dumps(name), json.dumps(subs)))
+        # R2-1: MI11-86 names Larsal's version (the hello's app), not the extension's (OPTIONS_FED's version).
+        status = say("MI11_86", popup_tests.OPTIONS_FED["app"], "Safari on MacBook")
+        self.assertTrue(ext.wait_for(lambda: h.eval("return document.getElementById('status').textContent") == status, 10))
+        theirs = popup_tests.options_header(theirs, say)
+        h.eval("await new Promise((r) => setTimeout(r, 300)); return 1")
+        mine_box = h.eval("const r = document.querySelector('.xopts').getBoundingClientRect(); "
+                          "return [r.x, r.y, r.width, %d]" % box[3])
+        a = self.shot(mine_box, os.path.join(self.out, "%s-%s-page.png" % (frame, theme)))
+        root = "document.querySelector('.xopts')"
+        mine = h.eval("return " + popup_tests.SPEC % ("%s, document.body, %s" % (root, root)))
+        controls = h.eval("return " + popup_tests.CONTROLS_IN % root)
+        wrong = h.eval("return " + popup_tests.FROM_MESSAGES.replace("MI11_101_a", "MI11_100_a"))
+        levels = h.eval("return " + popup_tests.HEADINGS)
+        rings = self.rings(root)
+        got = h.eval("return " + popup_tests.COMPARE % {"a": json.dumps(a), "b": json.dumps(b)}, timeout=120)
+        self.check(frame, theme, got, mine, theirs, controls, their_controls, wrong, {})
+        self.same(frame, theme, levels, rings, their_rings)
+
+    def test_extension_options_light(self):
+        self.compare_options(False)
+
+    def test_extension_options_dark(self):
+        self.compare_options(True)
+
+    def test_r3_4_the_vaults_line_shows_names_holding_replacement_patterns_exactly(self):
+        # R3-4 (C1R2-4; Checker 1's probe test_zz_w_r2_2_vault_names), MI11-89, as test_popup.py's test of this name:
+        # in WebKit too the names go in by split and join, never by String.replace.
+        vaults, want = popup_tests.DOLLARS
+        h = self.harness
+        h.call("load", url=self.pages.origin + "/" + popup_tests.OPTIONS)
+        h.eval("await document.fonts.ready; window.fed = %s; await window.redraw(); return 1"
+               % json.dumps(popup_tests.vaults_fed(vaults)))
+        line = lambda: h.eval("return document.getElementById('vaults').textContent")  # noqa: E731
+        self.assertTrue(ext.wait_for(lambda: line() == want, 10), line())
+
+    def r4_3_popup(self, state, shown):
+        """R4-3, R4-6: the popup from the fed state `state` (the background's page reloaded first), once it shows the
+        frame `shown`."""
+        h = self.harness
+        h.call("load", url=self.pages.origin + BG)
+        h.eval(OPEN_POPUP)
+        h.eval("await document.fonts.ready; window.fed = %s; window.redraw(); return 1" % json.dumps(state), POPUP)
+        self.assertTrue(ext.wait_for(lambda: h.eval("return document.body.dataset.shown || ''", POPUP) == shown, 10))
+
+    def r4_3_options(self, fed, reply=None):
+        """R4-3, R4-5, as test_popup.PopupParity.r4_3_options: the options page from the fed state `fed`; its Vaults
+        line (and Disconnect's words, when there are any) as read_lines gives them, Disconnect's words for `reply`,
+        and the messages Disconnect may show (STAND_IN for the vault's name)."""
+        h = self.harness
+        h.call("load", url=self.pages.origin + "/" + popup_tests.OPTIONS)
+        h.eval("await document.fonts.ready; window.fed = %s; await window.redraw(); return 1" % json.dumps(fed))
+        self.assertTrue(ext.wait_for(lambda: h.eval("return document.getElementById('vaults').textContent") != "", 10))
+        words = "" if reply is None else h.eval("return " + popup_tests.DISCONNECT % json.dumps(reply))
+        return (self.r4_3_lines("main", "#vaults", *(["#disconnect-failed"] if words else [])), words,
+                {k: self.r4_3_say("main", k, popup_tests.STAND_IN) for k in ("MI11_104", "MI11_64", "MI11_65", "MI11_71")})
+
+    def r4_3_lines(self, frame, *selectors):
+        """R4-3: test_popup.read_lines in WKWebView: each element's [text, units in logical order, units as shown]."""
+        return [self.harness.eval("return [document.querySelector(%s).textContent].concat(%s)" % (
+            json.dumps(s), popup_tests.ORDER % ("document.querySelector(%s)" % json.dumps(s))), frame) for s in selectors]
+
+    def r4_3_say(self, frame, name, *subs):
+        return self.harness.eval("return chrome.i18n.getMessage(%s, %s)" % (json.dumps(name), json.dumps(subs)), frame)
+
+    def test_r4_3_direction_controls_in_names_never_reorder_a_message(self):
+        # R4-3 (C1R3-1, C2R3-3, P-9), INT-11.22, in WKWebView, as test_popup.py's test of this name: for a name holding
+        # U+202E, a stray U+2069 or an unmatched U+2067, each message that carries a vault name or a title (MI11-15,
+        # MI11-20, MI11-103; MI11-22 and MI11-23, names only; MI11-27, MI11-41; the options page's MI11-89 and
+        # MI11-104) is the message with the name's cleaned copy isolated, and each line reads in order (ORDER);
+        # right-to-left names in a list keep its order.
+        h, iso = self.harness, popup_tests.ISO
+        h.call("appearance", dark=False)
+        for name, clean in popup_tests.BIDI:
+            vaults = [dict(popup_tests.VAULT, name=name, state="locked"), {"name": name, "state": "locked"},
+                      {"name": "Work", "state": "locked"}]
+            self.r4_3_popup({"reach": "ok", "check": {"error": 8}, "status": {"vaults": vaults},
+                             "replies": {"popup.unlock": {"error": 1}}}, "locked")
+            h.eval("document.getElementById('unlock').click(); return 1", POPUP)
+            self.assertTrue(ext.wait_for(lambda: h.eval("return !document.getElementById('unlock-refused').hidden",
+                                                        POPUP), 5))
+            got = self.r4_3_lines(POPUP, "#locked-title", "#others-text", "#unlock-refused")
+            self.assertEqual([g[0] for g in got], [self.r4_3_say(POPUP, "MI11_15", iso(clean)),
+                                                   self.r4_3_say(POPUP, "MI11_20", iso(clean) + ", " + iso("Work")),
+                                                   self.r4_3_say(POPUP, "MI11_103", iso(clean))], repr(name))
+            self.assertEqual([g[2] for g in got], [g[1] for g in got], repr(name))
+            e = popup_tests.summary(1, name, "alex-dev", code=True)
+            state = popup_tests.PopupParity.ready_state({"code": "123456", "generated": "x", "rows": []})
+            state["status"] = {"vaults": [dict(popup_tests.VAULT, name=name)]}
+            state["replies"].update({"popup.matches": {"entries": [e]}, "popup.search": {"entries": [e, popup_tests.BOT]}})
+            self.r4_3_popup(state, "ready")
+            self.assertTrue(ext.wait_for(lambda: h.eval("return (document.querySelector('#codes .xsec') || {})"
+                                                        ".textContent > ''", POPUP), 10))
+            names = h.eval("return [document.getElementById('vault').textContent, document.getElementById('lock')"
+                           ".getAttribute('aria-label'), document.getElementById('text').placeholder]", POPUP)
+            code = self.r4_3_lines(POPUP, "#codes .xsec")
+            h.eval("const t = document.getElementById('text'); t.value = 'x'; t.dispatchEvent(new Event('input')); return 1",
+                   POPUP)
+            self.assertTrue(ext.wait_for(lambda: h.eval("return document.querySelectorAll('#results .xr').length", POPUP)
+                                         == 2, 10))
+            sub = self.r4_3_lines(POPUP, "#sub")
+            self.assertEqual(names + [code[0][0], sub[0][0]], [
+                name, self.r4_3_say(POPUP, "MI11_22", iso(clean)), self.r4_3_say(POPUP, "MI11_23", iso(clean)),
+                self.r4_3_say(POPUP, "MI11_27", iso(clean)), self.r4_3_say(POPUP, "MI11_41", "2", iso(clean))], repr(name))
+            self.assertEqual([code[0][2], sub[0][2]], [code[0][1], sub[0][1]], repr(name))
+            got, words, _ = self.r4_3_options(popup_tests.vaults_fed([(name, "unlocked"), (name, "locked"), ("Work", "locked")]),
+                                              {"error": 1})
+            want = [iso(clean) + " unlocked · " + iso(clean) + " and " + iso("Work") + " locked",
+                    self.r4_3_say("main", "MI11_104", iso(clean))]
+            self.assertEqual([g[0] for g in got], want, repr(name))
+            self.assertEqual(words, want[1], repr(name))
+            self.assertEqual([g[2] for g in got], [g[1] for g in got], repr(name))
+        a, b, c = popup_tests.RTL
+        self.r4_3_popup({"reach": "ok", "check": {"error": 8}, "status": {"vaults": [
+            dict(popup_tests.VAULT, state="locked"), {"name": a, "state": "locked"}, {"name": b, "state": "locked"}]}},
+            "locked")
+        got = self.r4_3_lines(POPUP, "#others-text")
+        self.assertEqual(got[0][0], self.r4_3_say(POPUP, "MI11_20", iso(a) + ", " + iso(b)))
+        self.assertEqual(got[0][2], got[0][1])
+        got, _, _ = self.r4_3_options(popup_tests.vaults_fed([("Personal", "unlocked"), (a, "locked"), (b, "locked"),
+                                                               (c, "locked")]))
+        self.assertEqual(got[0][0], "%s unlocked · %s, %s, and %s locked" % tuple(map(iso, ("Personal", a, b, c))))
+        self.assertEqual(got[0][2], got[0][1])
+
+    def test_r4_5_disconnect_shows_the_words_for_each_answer(self):
+        # R4-5 (C2R3-6), INT-11.40, in WKWebView, as test_popup.py's test of this name (test_popup.DISCONNECTS).
+        self.harness.call("appearance", dark=False)
+        for fed, reply, want in popup_tests.DISCONNECTS:
+            got, words, say = self.r4_3_options(fed, reply)
+            self.assertEqual(words, say[want[0]].replace(popup_tests.STAND_IN, want[1]) if want else "", reply)
+
+    def test_r4_6_vaults_named_with_dollar_signs_show_as_named(self):
+        # R4-6 (C2R3-8): the stand-in getMessage substitutes as the browsers do (SHIM: $$ in the message's own text is
+        # $, each datum goes in once, unchanged), so the vaults named "$$", "$1" and "$&" show as named in MI11-15,
+        # MI11-20 and MI11-103 here, as in Chrome (test_popup.py's test of this name). The expected lines are the
+        # messages with STAND_IN, the names put in here.
+        h, iso, stand_in = self.harness, popup_tests.ISO, popup_tests.STAND_IN
+        h.call("appearance", dark=False)
+        self.r4_3_popup({"reach": "ok", "check": {"error": 8}, "replies": {"popup.unlock": {"error": 1}}, "status": {
+            "vaults": [dict(popup_tests.VAULT, name="$$", state="locked"), {"name": "$1", "state": "locked"},
+                       {"name": "$&", "state": "locked"}]}}, "locked")
+        h.eval("document.getElementById('unlock').click(); return 1", POPUP)
+        self.assertTrue(ext.wait_for(lambda: h.eval("return !document.getElementById('unlock-refused').hidden", POPUP), 5))
+        got = self.r4_3_lines(POPUP, "#locked-title", "#others-text", "#unlock-refused")
+        say = [self.r4_3_say(POPUP, k, stand_in) for k in ("MI11_15", "MI11_20", "MI11_103")]
+        self.assertEqual([g[0] for g in got], [say[0].replace(stand_in, iso("$$")),
+                                               say[1].replace(stand_in, iso("$1") + ", " + iso("$&")),
+                                               say[2].replace(stand_in, iso("$$"))])
 
 
 if __name__ == "__main__":

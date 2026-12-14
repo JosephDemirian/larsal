@@ -22,8 +22,11 @@
 //!   line per event: `ready`; `request <type> url=… top_url=… identity=…`
 //!   before a request runs and `reply <type> ok` or `reply <type> error <n>`
 //!   after; `question <id> connect <words>` when the Connect dialog shows;
-//!   `sessions <n>` when the number of live sessions changes.
-//!   Standard input takes `allow <id> <name>`, `deny <id>`, `lock` and
+//!   `question <id> access <rows>` when the site access prompt shows
+//!   (INT-02.18; E7-S7f); `sessions <n>` when the number of live sessions
+//!   changes. Standard input takes `allow <id> <name>`, `deny <id>`,
+//!   `grant <id> <rows>` (the site access prompt's Allow Selected with every
+//!   row checked and no Remember; E7-S7f), `lock` and
 //!   `unlock` (each sends Larsal's notice, INT-01.46), and `skip <seconds>`,
 //!   which moves Larsal's clock on (the Safari idle end of INT-01.14 and the
 //!   dialog's 120 s of INT-01.45 without the wait; E7-S7e's T17 and T78), and
@@ -237,11 +240,16 @@ fn run(folder: &str, site: &str) -> Result<()> {
     std::thread::spawn(move || {
         let (mut last, mut sessions) = (None, 0);
         loop {
-            if let Some((id, Question::Connect(c))) = shown.current()
-                && last != Some(id)
-            {
-                last = Some(id);
-                say(&format!("question {id} connect {}", c.words));
+            match shown.current() {
+                Some((id, Question::Connect(c))) if last != Some(id) => {
+                    last = Some(id);
+                    say(&format!("question {id} connect {}", c.words));
+                }
+                Some((id, Question::Access(a))) if last != Some(id) => {
+                    last = Some(id);
+                    say(&format!("question {id} access {}", a.rows.len()));
+                }
+                _ => {}
             }
             let now = bridge.lock().map_or(sessions, |b| b.sessions());
             if now != sessions {
@@ -262,6 +270,15 @@ fn run(folder: &str, site: &str) -> Result<()> {
             }
             ["deny", id] => {
                 let done = prompts.answer(id.parse()?, Answer::Deny { remember: false });
+                say(&format!("answered {id} {done}"));
+            }
+            ["grant", id, rows] => {
+                let checked = vec![true; rows.parse()?];
+                let answer = Answer::Allow {
+                    checked,
+                    remember: false,
+                };
+                let done = prompts.answer(id.parse()?, answer);
                 say(&format!("answered {id} {done}"));
             }
             [event @ ("lock" | "unlock")] => {

@@ -26,12 +26,13 @@ import shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Every file a package ships besides its manifest and words.txt (INT-11.2: only the files it uses).
 FILES = (
-    "background.js", "channel.js", "idkey.js", "routes.js", "target.js", "wire.js", "words.js",
+    "background.js", "channel.js", "idkey.js", "lookup.js", "routes.js", "target.js", "wire.js", "words.js",
     "_locales/en/messages.json",
     "popup/popup.html", "popup/popup.css", "popup/popup.js", "popup/state.js",
     "popup/fonts/ibm-plex-sans-latin-400-normal.woff2", "popup/fonts/ibm-plex-sans-latin-500-normal.woff2",
     "popup/fonts/ibm-plex-sans-latin-600-normal.woff2", "popup/fonts/ibm-plex-mono-latin-400-normal.woff2",
-    "popup/fonts/Phosphor.woff2", "popup/fonts/Phosphor-Fill.woff2",
+    "popup/fonts/ibm-plex-mono-latin-500-normal.woff2", "popup/fonts/Phosphor.woff2", "popup/fonts/Phosphor-Fill.woff2",
+    "options/options.html", "options/options.css", "options/options.js",
 )
 # The fonts' licences (OFL 1.1 and MIT ask that each copy carries them).
 LICENCES = ("popup/fonts/IBM-Plex-OFL.txt", "popup/fonts/Phosphor-LICENSE.txt")

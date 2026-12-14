@@ -1,7 +1,9 @@
 // The extension's pure modules under macOS's own JavaScript shell (INT-11.43;
-// stories E7-S7c, E7-S7d, E7-S7e): wire.js (strict base64, the request table), routes.js
-// (the sender classes), words.js (the pairing words' step, T68) and
-// popup/state.js (the popup frame of INT-11.23, T51; INT-11.24's marks) and
+// stories E7-S7c, E7-S7d, E7-S7e, E7-S7f): wire.js (strict base64, the request table), routes.js
+// (the sender classes), words.js (the pairing words' step, T68),
+// popup/state.js (the popup frame of INT-11.23, T51; INT-11.24's marks; E7-S7f's views, error words,
+// quality bands, codes and countdowns), lookup.js (E7-S7f's routing rows: P senders only, the proof first,
+// at most 256 search characters, Disconnect's key deletion) and
 // target.js (which build a manifest is, INT-11.2). No
 // browser and no outside package. Run:
 //
@@ -13,7 +15,10 @@
 import { MAX_IN_FLIGHT, Requests, decode, encode, same } from '../wire.js';
 import { classify, webOrigin } from '../routes.js';
 import { PAIRING, WORDS, pairingWords } from '../words.js';
-import { choose, marks } from '../popup/state.js';
+import {
+  choose, coded, countdown, entries, failure, isolated, marks, quality, runs, spaced, strength, vaultNames, view,
+} from '../popup/state.js';
+import { MAX_SEARCH, clip, generation, lookups, webPage } from '../lookup.js';
 import { target } from '../target.js';
 
 const failed = [];
@@ -287,9 +292,140 @@ test('INT-11.23: error 8 with the shown vault unlocked is the first connection, 
   eq(choose({ ...first, connecting: true, refused: true }).connecting, true);
   eq(choose({ ...first, refused: true }).refused, true);
   eq(choose({ ...first, words: undefined }).words, []);
-  eq(choose(ok([vault('Personal', 'unlocked', true)], { vaults: [{ id: 'x' }] })), { frame: 'ready' });
+  eq(choose(ok([vault('Personal', 'unlocked', true)], { vaults: [{ id: 'x' }] })), { frame: 'ready', vault: 'Personal' });
   // The shown vault decides; with none marked shown, the first one.
   eq(choose(ok([vault('Personal', 'unlocked'), vault('Work', 'locked')], { error: 8 })).frame, 'first-connection');
+});
+
+// E7-S7f: INT-11.23's last four rows, the popup's words for errors, codes and the generator.
+test('INT-11.23: the picked entry, then the search text, then the Generator tab, else the matches', () => {
+  const e = { vault: 'v', id: 'i' };
+  eq(view({ entry: e, text: 'ne', tab: 'gen' }), 'entry');
+  eq(view({ entry: null, text: 'ne', tab: 'gen' }), 'search');
+  eq(view({ entry: null, text: ' ', tab: 'entries' }), 'search');
+  eq(view({ entry: null, text: '', tab: 'gen' }), 'generator');
+  eq(view({ entry: null, text: '', tab: 'codes' }), 'matches');
+  eq(view({ entry: null, text: '', tab: 'entries' }), 'matches');
+  eq(view(undefined), 'matches');
+});
+
+test("INT-11.22's error words, and the errors that read the state again", () => {
+  eq(failure({ entries: [] }), null);
+  eq(failure({}), null);
+  for (const n of [1, 3, 4, 8, 41, 44, 45]) eq(failure({ error: n }), 'again');
+  for (const why of ['not-reachable', 'ended', 'too-old']) eq(failure({ error: why }), 'again');
+  eq(failure(undefined), 'again');
+  eq([6, 15, 18, 34, 42, 43].map((n) => failure({ error: n })), ['MI11_65', 'MI11_66', 'MI11_67', 'MI11_68', 'MI11_69', 'MI11_70']);
+  for (const n of [10, 12, 13, 14, 16, 17, 20, 33, 99]) eq(failure({ error: n }), 'MI11_71');
+});
+
+test('INT-11.27: summaries, and the code sections only for allowed matches with a code', () => {
+  eq(entries({ entries: [{ id: 'a' }, null, 3] }), [{ id: 'a' }]);
+  eq(entries({ error: 15 }), []);
+  const a = { id: 'a', code: true, access: 'allowed' };
+  eq(coded([a, { id: 'b', code: true, access: 'ask' }, { id: 'c', code: false, access: 'allowed' }]), [a]);
+});
+
+test("INT-11.30: FEA-02.15's bands, the bar and MI11-45's bits", () => {
+  eq([0, 39, 40, 74, 75, 99, 100, 126].map(quality),
+     ['MI11_102_a', 'MI11_102_a', 'MI11_102_b', 'MI11_102_b', 'MI11_102_c', 'MI11_102_c', 'MI11_102_d', 'MI11_102_d']);
+  eq([strength(0), strength(65), strength(130), strength(500)], [0, 50, 100, 100]);
+});
+
+test('A code in two halves; a value in runs, each digit and sign alone', () => {
+  eq([spaced('123456'), spaced('12345678'), spaced('1234'), spaced(undefined)], ['123\u2009456', '1234\u20095678', '1234', '']);
+  eq(runs('ab12!c d'), [['', 'ab'], ['d', '1'], ['d', '2'], ['s', '!'], ['', 'c d']]);
+  eq(runs(''), []);
+});
+
+test('MI11-39: the seconds left and the bar of a code', () => {
+  eq(countdown(30_000, 30, 10_000), { left: 20, share: 2 / 3 });
+  eq(countdown(30_000, 30, 29_001), { left: 1, share: 999 / 30_000 });
+  eq(countdown(30_000, 30, 31_000), { left: 0, share: 0 });
+});
+
+test("INT-11.40: the Vaults line's open and locked names", () => {
+  const status = { vaults: [vault('Personal', 'unlocked', true), vault('Work', 'locked'), vault('Family', 'locked')] };
+  eq(vaultNames(status), { unlocked: ['Personal'], locked: ['Work', 'Family'] });
+  eq(vaultNames(undefined), { unlocked: [], locked: [] });
+});
+
+test("R4-3: a name in a message: its direction controls removed, wrapped in U+2068 and U+2069", () => {
+  eq(isolated('Personal'), '\u2068Personal\u2069');
+  eq(isolated('\u202Eevil'), '\u2068evil\u2069'); // an override (C1R3-1, C2R3-3)
+  eq(isolated('x\u2069\u202Eevil'), '\u2068xevil\u2069'); // a stray PDI would close the wrapper early (C1R3-1)
+  eq(isolated('x\u2067evil'), '\u2068xevil\u2069'); // an unmatched isolate would run to the end of the line
+  eq(isolated('a\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069b'), '\u2068ab\u2069'); // every one of them
+  eq(isolated('\u200E\u200F\u061C\u05D0 $$ $1'), '\u2068\u200E\u200F\u061C\u05D0 $$ $1\u2069'); // the rest stays
+  eq([isolated(''), isolated(null), isolated(undefined), isolated(7)], ['\u2068\u2069', '\u2068\u2069', '\u2068\u2069', '\u20687\u2069']);
+});
+
+test('INT-01.33: the search text is cut to 256 characters, as Larsal counts them', () => {
+  eq(MAX_SEARCH, 256);
+  eq(clip('x'.repeat(300)).length, 256);
+  eq(clip('x'.repeat(256)), 'x'.repeat(256));
+  const astral = '😀'.repeat(300); // 300 characters, 600 UTF-16 units
+  eq([...clip(astral)].length, 256);
+  eq(clip(undefined), '');
+});
+
+test('The page URL a request carries: http or https only', () => {
+  eq(webPage('https://site-a.test/login?x=1'), 'https://site-a.test/login?x=1');
+  eq(webPage('http://site-a.test/'), 'http://site-a.test/');
+  for (const url of ['chrome://extensions/', 'file:///etc/hosts', 'about:blank', 'https://', '', null, 3]) eq(webPage(url), null);
+});
+
+test("INT-01.34: password.generate's fields: the chips' options, or a passphrase with none", () => {
+  eq(generation({ kind: 'passphrase', options: { length: 9 } }), { kind: 'passphrase' });
+  eq(generation({ kind: 'password', options: { length: 20, classes: ['digits', 'upper', 'x'], exclude_lookalike: true, y: 1 } }),
+     { kind: 'password', options: { length: 20, classes: ['upper', 'digits'], exclude_lookalike: true } });
+  eq(generation({}), { kind: 'password', options: {} });
+});
+
+// The routing table's rows of lookup.js, with a stand-in request that records what goes to Larsal. Larsal answers
+// the three `disconnect`s with a reply, error 1, then error 8 (R4-4).
+const sent = [];
+let forgot = 0;
+const session = { proven: false };
+const disconnects = [{ type: 'disconnect' }, { error: 1 }, { error: 8 }];
+const rows = new Map(lookups({
+  request: (type, fields = {}, how = {}) => {
+    sent.push([type, fields, how]);
+    if (type === 'check') session.proven = true;
+    return Promise.resolve(type === 'disconnect' ? disconnects[sent.filter((s) => s[0] === 'disconnect').length - 1] : { type });
+  },
+  ready: () => Promise.resolve(session),
+  forget: () => {
+    forgot++;
+    return Promise.resolve();
+  },
+}));
+const route = (name, m) => rows.get(name)[1](m);
+await route('popup.search', { text: 'y'.repeat(300) });
+await route('popup.search', { text: '' });
+await route('popup.matches', { url: 'https://site-a.test/login' });
+await route('popup.matches', { url: 'chrome://extensions/' });
+await route('popup.get', { url: 'https://site-a.test/', vault: 'V', id: 'I', password: 'no' });
+await route('popup.code', { url: 'https://site-a.test/', vault: 'V', id: 'I' });
+const forgets = []; // the keys deleted after each `disconnect`'s answer (R4-4)
+for (const _ of disconnects) {
+  const before = forgot;
+  await route('options.disconnect', {});
+  forgets.push(forgot - before);
+}
+test('lookup.js: P senders only; the proof first; each request with its fields and nothing else', () => {
+  eq([...rows].map(([name, [who]]) => [name, who]), [
+    ['popup.matches', ['P']], ['popup.recent', ['P']], ['popup.search', ['P']], ['popup.get', ['P']],
+    ['popup.code', ['P']], ['popup.generate', ['P']], ['popup.lock', ['P']], ['options.disconnect', ['P']]]);
+  eq(sent[0], ['check', {}, { prove: true }]);
+  eq(sent[1][0], 'logins.search');
+  eq([...sent[1][1].text].length, 256); // INT-01.33: a 300-character search sends 256
+  eq(sent[2], ['logins.find', { url: 'https://site-a.test/login', top_url: 'https://site-a.test/login' }, {}]);
+  eq(sent[3], ['logins.get', { url: 'https://site-a.test/', top_url: 'https://site-a.test/', ids: [{ vault: 'V', id: 'I' }] }, { waits: true }]);
+  eq(sent[4], ['code.get', { url: 'https://site-a.test/', top_url: 'https://site-a.test/', vault: 'V', id: 'I' }, { waits: true }]);
+  eq(sent.slice(5).map((s) => s[0]), ['disconnect', 'disconnect', 'disconnect']);
+  eq(sent.length, 8); // no request for an empty search or a page that is not http or https
+  eq(forgets, [1, 0, 1]); // INT-11.40 (R4-4): the reply deletes the key, error 1 keeps it, error 8 deletes it
 });
 
 if (failed.length) throw new Error(`pure: ${failed.length} failed: ${failed.join('; ')}`);

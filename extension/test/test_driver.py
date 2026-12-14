@@ -1204,6 +1204,84 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(driver.service_rows(log, {8298, 4322, 8259}), [rows[3]])
         self.assertEqual(driver.service_rows(log, {4322, 8259}), [])
 
+    def test_r2_6_controlcenters_battery_state_names_no_pid_of_the_run(self):
+        # R2-6 (C1-8): ControlCenter's battery state as macOS logged it on 2026-12-08 21:53:42; its numbers (97,
+        # 1080, 100) are no PIDs, so a run whose PIDs hold them is not stopped for it. A JSON "pid" still counts.
+        line = ('2026-12-08 21:53:42.046 Df ControlCenter[662:2cb1bdc] [com.apple.controlcenter:battery] power state: '
+                '{"currentCapacity":97,"isServiceRecommended":false,"isCharged":false,"timeToFull":1080,'
+                '"powerSourceCount":0,"isCharging":true,"maxCapacity":100,"type":"battery","isPluggedIn":true}')
+        self.assertEqual(driver.service_rows(line, {97, 1080, 100, 0}), [])
+        self.quiet_run_end(temp_folder(self), line)
+        with mock.patch.object(driver, "RUN_PIDS", driver.RUN_PIDS | {97, 1080, 100}):
+            driver.check_run_end(1793479500.0)  # no STOP
+        named = line.replace('"timeToFull":1080', '"pid":1080')
+        self.assertEqual(driver.service_rows(named, {1080}), [named])
+
+    def test_r2_6_controlcenters_brightness_banner_names_no_pid_of_the_run(self):
+        # R2-6 again: ControlCenter's brightness banner as macOS logged it on 2026-12-13 00:51:54, during E7-S7f's
+        # final test_driver run (the owner's brightness keys); its msecUntilFade 4000 was the PID of a renderer of the
+        # run, and the run was stopped for it. A plain 'key: number' counts only when the key says pid or process.
+        log = "\n".join(
+            "2026-12-13 00:51:%s Df ControlCenter[662:180d] [com.apple.controlcenter:system-banners] showOSD: "
+            "displayID: 1, imageID: continuousBrightness, priority: 500, msecUntilFade: 4000, value: %s, max: 1.000000"
+            % row for row in (("54.868", "0.562500"), ("55.120", "0.500000"), ("55.167", "0.437500"),
+                              ("55.203", "0.375000"), ("55.241", "0.312500")))
+        self.assertEqual(driver.service_rows(log, {1, 500, 4000}), [])
+        self.quiet_run_end(temp_folder(self), log)
+        with mock.patch.object(driver, "RUN_PIDS", driver.RUN_PIDS | {500, 4000}):
+            driver.check_run_end(1797119460.0)  # no STOP
+        named = log.splitlines()[0].replace("msecUntilFade: 4000", "pid: 4000")
+        self.assertEqual(driver.service_rows(named, {4000}), [named])
+        # The key's own text stays: a status item's PID before a plain key still counts.
+        item = ("2026-12-13 00:51:56.000 Df ControlCenter[662:180d] [com.apple.controlcenter:appStatusItems] Host "
+                "properties initialized; (bid:org.chromium.Chromium-Item-0-4000 count: 3)")
+        self.assertEqual(driver.service_rows(item, {4000}), [item])
+        self.assertEqual(driver.service_rows(item, {3}), [])
+
+    def test_r3_1_a_process_handle_names_its_pid_whatever_stands_before_it(self):
+        # R3-1 (C1R2-1): Checker 1's lines (r2/c1/r26/r2_6_frontboard.py) in the shapes of ControlCenter's FrontBoard
+        # ProcessWorkspace and Scene lines: an anon handle (the WKWebView harness has no bundle id), app handles whose
+        # bundle is no browser of the run (org.python.python, the browser's own org.chromium.Chromium), a Scene's handle
+        # with a uid, an osservice handle. The number after ">:" is the PID, under no key: a PID of the run takes the
+        # row and stops the run; another takes none. BUNDLES is held empty for these: in the whole test_driver.py
+        # earlier tests start Chromium, and its bundle id takes the Chromium line whatever the PID (F1, below).
+        at = "2026-12-13 03:00:00.000 Df ControlCenter[662:180d] [com.apple.FrontBoard:"
+        handles = [at + "ProcessWorkspace] Process [anon<webkit_safari>:%d] state",
+                   at + "ProcessWorkspace] Process [app<application.org.python.python.1.2>:%d] state",
+                   at + "ProcessWorkspace] Process [app<application.org.chromium.Chromium.1.2>:%d] state",
+                   at + "Scene] Scene: [app<application.org.example.Harness.1.2(501)>:%d]",
+                   at + "ProcessWorkspace] Process [osservice<com.example.helper>:%d] state"]
+        other = max(driver.RUN_PIDS | {os.getpid(), 4242}) + 100000
+        self.quiet_run_end(temp_folder(self), "")
+        with mock.patch.object(driver, "BUNDLES", set()), \
+                mock.patch.object(driver, "RUN_PIDS", driver.RUN_PIDS | {4242}):
+            for shape in handles:
+                ours, theirs = shape % 4242, shape % other
+                with self.subTest(line=ours):
+                    self.assertEqual(driver.service_rows(ours, {4242}), [ours])
+                    self.assertEqual(driver.service_rows(theirs, {4242}), [])
+                    with mock.patch.object(driver, "service_log", lambda start, end: ours), \
+                            self.assertRaisesRegex(driver.OwnerFilesChanged, r"STOP \(rule 10\).*>:4242\]"):
+                        driver.check_run_end(1797130800.0)
+                    with mock.patch.object(driver, "service_log", lambda start, end: theirs):
+                        driver.check_run_end(1797130800.0)  # another app's process: no STOP
+        # A browser the run started is still named by its bundle id too, whatever its PID (F1), in check_run_end too.
+        chromium = handles[2] % other
+        self.assertEqual(driver.service_rows(chromium, {4242}, {"org.chromium.Chromium"}), [chromium])
+        with mock.patch.object(driver, "BUNDLES", {"org.chromium.Chromium"}), \
+                mock.patch.object(driver, "service_log", lambda start, end: chromium), \
+                self.assertRaisesRegex(driver.OwnerFilesChanged, r"STOP \(rule 10\).*Chromium\.1\.2>:%d\]" % other):
+            driver.check_run_end(1797130800.0)
+
+    def test_r3_2_a_pid_inside_a_json_key_counts(self):
+        # R3-2 (C1R2-3): Checker 1's line (r2/c1/r26/r2_6_diff.py), a status item named in a JSON key. Only the value
+        # under a key that says neither pid nor process goes; the key's own text stays, as in plain text.
+        line = ('2026-12-13 03:00:00.000 Df ControlCenter[633:1909] [com.apple.controlcenter:appStatusItems] '
+                '{"org.chromium.Chromium-Item-0-%d":1}')
+        self.assertEqual(driver.service_rows(line % 4242, {4242}), [line % 4242])
+        self.assertEqual(driver.service_rows(line % 4243, {4242}), [])
+        self.assertEqual(driver.service_rows(line % 4243, {1}), [])  # the value still goes
+
     def test_service_log_reads_controlcenter_and_location_lines_for_the_whole_window(self):
         calls = []
 

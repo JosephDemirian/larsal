@@ -677,8 +677,12 @@ def service_rows(log, pids, bundles=()):
     """The lines of service_log that show a menu bar item, a location client or a Handoff activity of the run
     (F1, F2): a ControlCenter line that names a PID in `pids` or a bundle id in `bundles`, or a locationd,
     CoreLocationAgent or useractivityd line that names a PID in `pids` ("Item-0-4242", "peer[4242]", "pid:4242",
-    "<private>/4242": a number on its own, never part of a longer number, a hex id, a UUID or a decimal).
-    Compact style: "<time> <type> name[PID:TID] text"."""
+    "<private>/4242": a number on its own, never part of a longer number, a hex id, a UUID or a decimal; after a
+    key, in JSON or in plain text, only a value whose key says pid or process, '"pid":4242', 'pid: 4242', while the
+    key's own text always counts, '...-Item-0-4242 count: 3', '{"...-Item-0-4242":1}' (R3-2)).
+    A process handle names its PID whatever stands before it: every number right after ">:", as FrontBoard's lines
+    end a handle, '[app<bundle>:4242]', '[anon<name>:4242]', '[osservice<name>:4242]' and a Scene's
+    '[app<bundle(501)>:4242]' (R3-1). Compact style: "<time> <type> name[PID:TID] text"."""
     found = []
     for line in log.splitlines():
         row = re.match(r"^\S+ \S+\s+\S+\s+(ControlCenter|locationd|CoreLocationAgent|useractivityd)\[\d+:[0-9a-f]+\] (.*)$",
@@ -689,6 +693,22 @@ def service_rows(log, pids, bundles=()):
         # Round 4 (starts30): a UUID's all-digit groups are no numbers. ControlCenter's Now Playing requests for the
         # owner's players ("resolvePlayerPath<219BFE0B-8298-4322-...>") named a PID of the run that way.
         text = UUID.sub(" ", text)
+        # E7-S7f R3-1 (C1R2-1): a process handle's PID stands under no key. ControlCenter's FrontBoard lines name each
+        # process that way ('Process [anon<webkit_safari>:4242] state'), the WKWebView harness by that PID alone (it
+        # has no bundle id), so the key rules below never drop the number after ">:".
+        text = re.sub(r">:(?=[0-9])", "> ", text)
+        # E7-S7f R2-6 (C1-8): a JSON number names a PID only under a key that says so. ControlCenter's battery state
+        # ('power state: {"currentCapacity":97,...,"timeToFull":1080,...}') named a PID of the run that way.
+        # R3-2 (C1R2-3): only the value goes; the key's own text stays, as in plain text below, so a status item named
+        # in a JSON key still counts ('{"org.chromium.Chromium-Item-0-4242":1}').
+        text = re.sub(r'("[^"]*")\s*:\s*-?[0-9][0-9.eE+-]*',
+                      lambda m: m.group(0) if re.search(r"pid|process", m.group(1), re.I) else m.group(1) + " ", text)
+        # R2-6 again (2026-12-13 00:51:54): the same in plain text, 'key: 4000' or 'key=4000', the key being the
+        # words since the last , ; : = ( ) [ ] { } or quote. ControlCenter's brightness banner ('showOSD: displayID:
+        # 1, ..., priority: 500, msecUntilFade: 4000, value: 0.562500') named a renderer of the run (4000) that way.
+        # Only the value goes: the key's own text stays, so a PID in it still counts ('...-Item-0-4242 count: 3').
+        text = re.sub(r'(?:^|(?<=[,;:=(){}\[\]"]))([^,;:=(){}\[\]"]+)([:=]\s*)-?[0-9][0-9.eE+-]*',
+                      lambda m: m.group(0) if re.search(r"pid|process", m.group(1), re.I) else m.group(1) + " ", text)
         numbers = {int(n) for n in re.findall(r"(?<![0-9A-Za-z.])[0-9]+(?![0-9A-Za-z.])", text)}
         if numbers & set(pids) or (process == "ControlCenter" and any(b in text for b in bundles)):
             found.append(line)

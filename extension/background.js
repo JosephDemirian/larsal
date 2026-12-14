@@ -6,7 +6,8 @@
 // adds the popup's first routes (status, connect, cancel, unlock) and the
 // pairing words (words.js); E7-S7e adds the Safari route (INT-11.9): in the
 // Safari build each message goes alone with sendNativeMessage to Larsal's app
-// extension, through the stand-in port of nativeMessages().
+// extension, through the stand-in port of nativeMessages(); E7-S7f adds the
+// popup's and the options page's requests to Larsal (lookup.js).
 //
 // What it holds (INT-11 "Parts"): the port; the session (its non-extractable
 // keys, `sid` and requests in flight) until it ends (the port closes, a new
@@ -17,7 +18,8 @@
 // identification key lives in IndexedDB (idkey.js).
 
 import * as channel from './channel.js';
-import { identification } from './idkey.js';
+import { forget, identification } from './idkey.js';
+import { lookups } from './lookup.js';
 import { classify } from './routes.js';
 import { target } from './target.js';
 import { Requests, decode, encode, same } from './wire.js';
@@ -410,6 +412,7 @@ const ROUTES = new Map([
   ['popup.cancel', [['P'], cancel]],
   ['popup.unlock', [['P'], unlock]],
   ['fields.found', [['C'], fieldsFound]],
+  ...lookups({ request, ready, forget }),
 ]);
 
 browser.runtime.onMessage.addListener((message, sender, reply) => {

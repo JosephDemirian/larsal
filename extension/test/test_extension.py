@@ -64,6 +64,12 @@ SEAMS = {
     "no-x25519": ("background.js", "// INT-11.5: without X25519",
                   "crypto.subtle.generateKey = () => Promise.reject(new DOMException('%s', 'NotSupportedError'));\n"
                   "// INT-11.5: without X25519" % SEAM),
+    # E7-S7f, INT-11.15, AGENTS.md rule 10: the popup's one clipboard write goes to a recorder, never to the
+    # system pasteboard; it keeps the value, whether the user activation was live, and whether the write ran
+    # inside a trusted click's dispatch. Every Chrome test package has it (test_package), and SafariParity's.
+    "copy-recorder": ("popup/popup.js", "  navigator.clipboard.writeText(value).catch(() => {});\n",
+                      "  (globalThis.copied ??= []).push({ value, active: navigator.userActivation.isActive, "
+                      "click: window.event?.type === 'click' && window.event.isTrusted }); // %s\n" % SEAM),
 }
 URL = re.compile(r"\b(?:https?|wss?|ftp)://[^\s'\"`<>)]*")
 
@@ -305,6 +311,15 @@ OPTIONS_IN_A_FRAME = """new Promise((resolve) => {
   frame.src = 'options.html';
   document.body.append(frame);
 })"""
+# R2-4 (C1-5): an extension frame (F, INT-11.12: a page under frames/ in a frame of a tab; the test package's
+# frames/probe.html) in the options page's tab sends one message: "none" when refused.
+AS_FRAME = """new Promise((resolve) => {
+  const frame = document.createElement('iframe');
+  frame.onload = () => frame.contentWindow.chrome.runtime.sendMessage(%s).then(
+    (reply) => resolve(reply === undefined ? 'none' : reply), () => resolve('none')).finally(() => frame.remove());
+  frame.src = '../frames/probe.html';
+  document.body.append(frame);
+})"""
 
 RUN = {}
 
@@ -367,12 +382,16 @@ def package(folder, dev=False):
     return build.build("chrome", os.path.join(folder, "chrome"), dev)
 
 
-def test_package(folder, *seams):
-    """The development package with the test options page (it stands in for E7-S7f's) and `seams`."""
+def test_package(folder, *seams, test_page=True):
+    """The development package with `seams` and the copy recorder; with `test_page`, the test options page over
+    the real one (a P sender with no script of its own, so a test's requests are the only ones it sends), and the
+    same page as frames/probe.html (an F sender in a frame of a tab, R2-4)."""
     pkg = package(folder, dev=True)
-    os.makedirs(os.path.join(pkg, "options"))
-    shutil.copyfile(os.path.join(HERE, "page", "options.html"), os.path.join(pkg, "options", "options.html"))
-    for name in seams:
+    if test_page:
+        shutil.copyfile(os.path.join(HERE, "page", "options.html"), os.path.join(pkg, "options", "options.html"))
+        os.makedirs(os.path.join(pkg, "frames"))
+        shutil.copyfile(os.path.join(HERE, "page", "options.html"), os.path.join(pkg, "frames", "probe.html"))
+    for name in ("copy-recorder",) + seams:
         file, old, new = SEAMS[name]
         with open(os.path.join(pkg, file)) as f:
             text = f.read()
@@ -440,7 +459,7 @@ class PackageChecks(unittest.TestCase):
         files = sorted(os.path.relpath(os.path.join(d, f), out) for d, _, fs in os.walk(out) for f in fs)
         # The service worker and the popup, and every file they load: modules they import, the popup's
         # script and stylesheet, the stylesheet's fonts; words.txt, which the background reads (INT-11.39).
-        used, todo = set(), ["background.js", "popup/popup.html"]
+        used, todo = set(), ["background.js", "popup/popup.html", "options/options.html"]
         while todo:
             name = todo.pop()
             used.add(name)
@@ -546,7 +565,20 @@ class PackageChecks(unittest.TestCase):
         self.assertEqual(writers(code), [])
         said = set(re.findall(r"say\('(\w+)'", code))
         self.assertEqual(sorted(said - set(messages)), [])
-        self.assertEqual(len(re.findall(r"\.textContent = ", code)), 9)  # each place a text is set
+        # each place a text is set (round 4: leave() empties the entry frame's fields with one more, R4-1)
+        self.assertEqual(len(re.findall(r"\.textContent = ", code)), 39)
+        # E7-S7f: the options page holds no text either, and sets each with textContent and the aria-label only.
+        self.assertEqual(popup_text(os.path.join(EXTENSION, "options", "options.html")), [])
+        with open(os.path.join(EXTENSION, "options", "options.html")) as f:
+            page = f.read()
+        self.assertEqual(re.findall(r"<script[^>]*>", page), ['<script type="module" src="options.js">'])
+        self.assertEqual(re.findall(r"\son\w+=", page), [])
+        self.assertEqual(sorted(set(re.findall(r'data-(?:msg|label)="(\w+)"', page)) - set(messages)), [])
+        with open(os.path.join(EXTENSION, "options", "options.js")) as f:
+            options = f.read()
+        self.assertEqual(writers(options), [])
+        self.assertEqual(sorted(set(re.findall(r"say\('(\w+)'", options)) - set(messages)), [])
+        self.assertEqual(len(re.findall(r"\.textContent = ", options)), 8)
         for text in ("el.innerText = x", "el.outerText = x", "document.createTextNode(x)", "el.append(x)",
                      "el.insertAdjacentText('a', x)", "node.nodeValue = x", "el.prepend(x)", "el.after(x)",
                      "el.before(x)", "el.replaceChildren(x)", "el.replaceWith(x)", "range.createContextualFragment(x)",
@@ -564,7 +596,8 @@ class PackageChecks(unittest.TestCase):
         for name, message in messages.items():
             self.assertRegex(name, r"^MI11_\d+(?:_[a-z])?$")
             card_id = re.sub(r"^MI11_(\d+)(?:_([a-z]))?$", lambda m: "MI11-" + m.group(1) + (" " + m.group(2) if m.group(2) else ""), name)
-            text = re.sub(r"\$(\w+)\$", lambda m: "‹%s›" % m.group(1).lower(), message["message"])
+            # A message name holds no space: "_" stands for it ($QUALITY_WORD$ for ‹quality word›, MI11-45).
+            text = re.sub(r"\$(\w+)\$", lambda m: "‹%s›" % m.group(1).lower().replace("_", " "), message["message"])
             if card_id.startswith("MI11-98 "):  # no table row: the locked frame's labels (text under the table)
                 continue
             if card_id in rows:
@@ -857,15 +890,20 @@ class ChromeWithLarsal(unittest.TestCase):
         self.assertEqual(self.page.eval(OPTIONS_IN_A_FRAME), "none")
         time.sleep(1)
         self.assertEqual(self.larsal.since(mark), [])
-        # Every route of the popup and the options page (P only, INT-11.12) is refused from a content script:
-        # no reply, nothing done.
+        # Every route of the popup and the options page (P only, INT-11.12) is refused from a content script and,
+        # R2-4 (C1-5), from an extension frame (F): no reply, nothing done. E7-S7f's eight rows (lookup.js) carry
+        # a web page's URL and the fields each takes, so a row that took the sender would ask Larsal.
         for route in ("popup.status", "popup.connect", "popup.cancel", "popup.unlock", "options.status",
-                      "no.such.route"):
+                      "popup.matches", "popup.recent", "popup.search", "popup.get", "popup.code", "popup.generate",
+                      "popup.lock", "options.disconnect", "no.such.route"):
             mark = self.larsal.mark()
-            body = json.dumps({"route": route, "url": self.page_url(), "origin": "chrome-extension://" + self.id})
+            body = json.dumps({"route": route, "url": self.site, "origin": "chrome-extension://" + self.id,
+                               "text": "a", "vault": "v", "id": "i", "kind": "passphrase"})
             got = self.page.eval(AS_CONTENT % {"match": "https://site-a.test/*", "message": body})
+            self.assertTrue(got["frames"], route)
             for frame in got["frames"]:
-                self.assertEqual(frame.get("reply", "none"), "none", frame)  # refused, or no reply at all
+                self.assertEqual(frame.get("reply", "none"), "none", (route, frame))  # refused, or no reply at all
+            self.assertEqual(self.page.eval(AS_FRAME % body), "none", route)
             time.sleep(1)
             self.assertEqual(self.larsal.since(mark), [], route)
         # A content script's "page" port is closed at once: only the popup and the options page pace hellos.

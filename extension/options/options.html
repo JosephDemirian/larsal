@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title></title>
+<link rel="stylesheet" href="../popup/popup.css">
+<link rel="stylesheet" href="options.css">
+<script type="module" src="options.js"></script>
+</head>
+<!-- The options page (INT-11.40; story E7-S7f): Option A's frame extension-extension-options. It holds no
+     words: options.js sets each element's text from the message its data-msg names (INT-11.22), and Larsal's
+     data (its version, the connection's name, vault names) with textContent only. -->
+<body>
+<main class="xopts">
+  <div class="top">
+    <span class="tile lg teal"><i class="ph-fill ph-keyhole" aria-hidden="true"></i></span>
+    <div><h1 class="title" id="title"></h1><p id="version"></p></div>
+  </div>
+
+  <div class="grp">
+    <h2 class="title" data-msg="MI11_98_a"></h2>
+    <div class="box">
+      <div class="srow"><div><span class="t" data-msg="MI11_98_b"></span><span class="d" id="status"></span></div>
+        <div class="ctl"><span class="pill pos" id="connected"><i class="ph-fill ph-check-circle" aria-hidden="true"></i><span data-msg="MI11_87"></span></span></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_c"></span><span class="d" id="vaults"></span></div>
+        <div class="ctl"><button class="btn sm open" data-msg="MI11_10"></button></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_90"></span><span class="d" data-msg="MI11_91"></span><span class="d bad" id="disconnect-failed" hidden></span></div>
+        <div class="ctl"><button class="btn sm danger-text" id="disconnect" data-msg="MI11_92"></button></div></div>
+    </div>
+  </div>
+
+  <div class="grp">
+    <h2 class="title" data-msg="MI11_98_d"></h2>
+    <div class="box">
+      <div class="srow"><div><span class="t" data-msg="MI11_98_g"></span></div>
+        <div class="ctl"><button class="sw" role="switch" data-option="menu" data-label="MI11_101_i"></button></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_h"></span><span class="d" data-msg="MI11_93"></span></div>
+        <div class="ctl"><button class="sw" role="switch" data-option="load" data-label="MI11_101_j"></button></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_i"></span></div>
+        <div class="ctl"><button class="sw" role="switch" data-option="save" data-label="MI11_101_k"></button></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_j"></span></div>
+        <div class="ctl"><button class="sw" role="switch" data-option="update" data-label="MI11_101_l"></button></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_k"></span><span class="d" id="passkeys"></span></div>
+        <div class="ctl"><button class="sw" role="switch" data-option="passkeys" data-label="MI11_101_m"></button></div></div>
+    </div>
+  </div>
+
+  <div class="grp">
+    <h2 class="title" data-msg="MI11_98_e"></h2>
+    <div class="box">
+      <div class="srow"><div><span class="t" data-msg="MI11_98_l"></span></div><div class="ctl"><span class="kbd" data-command="_execute_action"></span></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_m"></span></div><div class="ctl"><span class="kbd" data-command="fill-best-match"></span></div></div>
+      <div class="srow"><div><span class="t" data-msg="MI11_98_n"></span></div><div class="ctl"><span class="kbd" data-command="generate-password"></span></div></div>
+      <div class="srow" id="shortcuts"><div><span class="t" data-msg="MI11_95"></span></div>
+        <div class="ctl"><button class="btn sm" id="shortcuts-open" data-msg="MI11_100_b"></button></div></div>
+    </div>
+  </div>
+
+  <div class="grp">
+    <h2 class="title" data-msg="MI11_98_f"></h2>
+    <div class="box">
+      <div class="srow"><div><span class="t" data-msg="MI11_96"></span><span class="d" data-msg="MI11_97"></span></div>
+        <div class="ctl"><i class="ph-fill ph-shield-check" aria-hidden="true"></i></div></div>
+    </div>
+  </div>
+</main>
+</body>
+</html>
