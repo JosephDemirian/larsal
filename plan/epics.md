@@ -579,7 +579,7 @@ Goal: anyone runs Larsal's server on their own machine from one download. Starts
 
 **E19-S1 Reproducible server binary.** Later (LD-262 (2)). `scripts/repro-build.sh` also builds `larsal-server`, with and without `teams`, and its bill of materials; a Linux target needs the owner's yes to install.
 - Checks: two clean builds give equal SHA-256 for every file (as AT-J04); the bill of materials lists every crate in the binary; the licences are in the third-party notices.
-- Status: todo
+- Status: **In progress**, 2026-12-14. Round 2's code is on Main since m44 (commit 040c28f9b8c45591f72c1589619bd1c18adc1d36, its patch line for line, 81 paths), without a sign-off: its Checker refused it while m44's run of record was in its second part (LD-1524). Open: F-1393 (High: a folder typed in another letter case gives another server, with no message), F-1394 and F-1395 (Medium), F-1396 to F-1402. Nothing calls the new mode yet. Round 3 (the Checker's own tested fixes) lands with m45, with a Checker and a Verify of its own; the story's decisions, card words and page land then.
 
 **E19-S2 Run, configure and back up.** LD-327 (8) amends this story (a rate limiter built for hosting before any outside bind). Later (LD-262 (2)). Flags and a config file, the admin's own TLS certificate, backup (SQLite online backup plus the blob folder) and restore, an admin command (accounts, groups, devices; never vault content).
 - Checks: a backup taken during uploads restores to a server that serves the same versions; a client warns when a restore moves a version backwards (P4); the admin command prints no secret and no vault byte.
