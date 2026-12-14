@@ -186,7 +186,7 @@ The lead's rulings are in builds/records-m44/lead-rows.md, E20-S4's block (e). V
 | C1-03 (Low): the header test reads nine statuses | Yes; the code is right (1,676 replies of a server with the web vault on, all nine fields on each) | Open row to E20-S5, which changes these routes |
 | C1-04 (Low): no test notices when the web vault's main limit leaves the page | Yes; today's words are the card's | Open row to E20-S8a, WEB-02 T12 as a standing test |
 | C1-05 (nit): no test started the web vault without `--origin` | Yes; the code was right | Closed by 20348320; the undone rule is red |
-| C1-06 and C2-03 (nit): six small rules of the start that no test holds (both name the manifest's limit) | Yes; the code is right in all six | One open Info row to E19-S2 |
+| C1-06 and C2-03 (nit): six small rules of the start that no test holds (both name the manifest's limit) | Yes; the code is right in all six | One open Info row to E19-S2 (V-2 left out: the lead's correction, under Verify's own notes) |
 | C1-07 (nit): a host with a dot behind it is refused with the wrong reason | Yes; the refusal is right | Open Info row to E19-S2 |
 | C1-08 (nit): a sentence of spec/research/browser-and-web.md:221 is out of date | Yes | Closed by card edit 12 of the proposed rows |
 | C1-09 (Info): the Builder's findings file repeats rows that exist | Yes: seven of them | Closed by the proposed rows: F-961, F-1309, F-1310 and F-1314 closed and F-1342 brought up to date in place; F-1343 and F-1344 already name E20-S8a and E20-S8b and stay as they are |
@@ -209,7 +209,7 @@ The Builder's proposed-findings.md has ten rows. Four close old rows (the build 
 | The main limit's words have no test (C1-04) → E20-S8a | Low | Yes: the page's words are the card's, and E20-S8a rewrites that page |
 | A web file is looked at and then opened by its path (C2-01) → E19-S2 | Low | Yes: only someone who can write to the web folder can do it, the SHA-256 or the signature still decides, and nothing listens meanwhile |
 | The start line names the wrong address with `--origin` (C2-02) → E19-S2 | Low | Yes: no secret is at risk; a Mac added by that address gets 401 |
-| Rules of the start without a test (C1-06, C2-03) → E19-S2 | Info | Yes: the code is right in all of them |
+| Rules of the start without a test (C1-06, C2-03; V-2 left out by the lead's correction) → E19-S2 | Info | Yes: the code is right in all of them |
 | A SEC1 key's number is left in freed memory; a 31-byte number is refused without a reason (V-1, V-3) → E19-S2 | Info | Yes: the server holds that key for its whole life anyway, and a key given as PKCS#8 leaves no such piece |
 | The wrong reason for a host with a dot behind it (C1-07) → E19-S2 | Info | Yes |
 | Other build variables reach the web mode (C1-10) → before the public release | Info | Yes: every build of record ran from a clean environment |
