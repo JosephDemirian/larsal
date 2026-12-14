@@ -17,7 +17,7 @@ use larsal_server::{Server, TestSeams};
 use rcgen::KeyPair;
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Read as _};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -230,6 +230,13 @@ fn web02_1_t01_some_of_the_settings_are_refused() {
         let text = refused(port, &origin(port), &some);
         assert_eq!(text, settings_message(setting), "{some:?}");
     }
+    // Without `--origin` sign-ins sign https://127.0.0.1:<port>, which no web
+    // origin may name.
+    let data = demo.root.0.join("data");
+    let start = Server::start_web(&data, port, Config::default(), None, &all);
+    let text = block_on(start).map(|_| ()).unwrap_err().to_string();
+    let setting = "the web origin must name this server's host and port";
+    assert_eq!(text, settings_message(setting));
 }
 
 /// WEB-02 T02 (the browser run reads the RP ID's hash): the seven bad web
@@ -500,8 +507,9 @@ fn binary(demo: &Demo, tls: &demo::TestCertificate, port: u16) -> Stop {
 }
 
 /// Starts the binary on a folder it must refuse: what it wrote on standard
-/// error. It ends by itself with a nonzero status and no other word, makes no
-/// data folder, and nothing listens on its port.
+/// error. It ends by itself with a nonzero status and no other word, and makes
+/// no data folder. A process that has ended listens on no port; to connect to
+/// it here could meet another test's [`free_port`].
 fn refused_by_the_binary(demo: &Demo) -> String {
     let port = free_port();
     let mut server = binary(demo, &demo.tls, port);
@@ -519,8 +527,6 @@ fn refused_by_the_binary(demo: &Demo) -> String {
     stderr.unwrap().read_to_string(&mut err).unwrap();
     assert!(!status.success() && out.is_empty(), "{status} {out}{err}");
     assert!(!demo.root.0.join("data").exists(), "{err}");
-    let listens = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
-    assert!(listens.is_err(), "{err}");
     err
 }
 
@@ -637,6 +643,17 @@ fn web02_9_t09_the_check_at_start_refuses_a_changed_folder() {
     let demo = web();
     std::fs::remove_file(demo.file("release-manifest.txt")).unwrap();
     assert_eq!(refused_by_the_binary(&demo), MANIFEST_MESSAGE);
+
+    // Two faults at once: the certificate counts before the manifest, and the
+    // signature before the folder's entries.
+    std::fs::write(&demo.tls.key, b"x").unwrap();
+    let err = refused_by_the_binary(&demo);
+    assert!(err.starts_with("MSG-WEB-START-CERT: "), "{err}");
+    let demo = web();
+    std::fs::write(demo.file("x.txt"), b"x").unwrap();
+    std::fs::write(demo.file("release-manifest.sig"), b"x").unwrap();
+    let err = refused_by_the_binary(&demo);
+    assert!(err.starts_with("MSG-WEB-START-SIGNATURE: "), "{err}");
 }
 
 /// WEB-02.4, WEB-02.9 (2): the manifest lists the fonts that `app.css` names
