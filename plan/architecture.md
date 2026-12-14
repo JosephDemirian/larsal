@@ -440,7 +440,7 @@ Additions to existing crates (new files, no existing row changed):
 - `larsal-crypto`: signatures (ECDSA P-256 verify, Ed25519 sign and verify) in `sign.rs`; `hpke.rs` (HPKE base mode with CRY-04.5's classical suite, single-shot seal and open; from E25-S3 in test builds only, CRY-04.15: P8's wraps are `wrap_record.rs`'s hybrid records); `wrap.rs` (AES-256-GCM key wrap, and the two-secret key: Argon2id over the account password combined with the account secret through HKDF, P6).
 - `larsal-platform`: `device_key.rs` (the P-256 sign-in key in the Secure Enclave through `security-framework`, this device only; a software P-256 key in the data protection keychain where there is no Secure Enclave. Before W-02 gives the entitlement, neither store works (TN3137): cargo tests use a software key behind a test seam, and the app keeps a software key in the login keychain; the this-device-only checks stay open until W-02); `net.rs` gains PUT, request headers (If-Match, If-None-Match, the session token) and a pinned-certificate path for the demo server (SN-03 review).
 - `larsal-ffi`: feature `sync` (needs `net`), additive; without it no sync code is linked and `sync_off.rs` and `sync_seam_off.rs` keep the exported surface the same (G1: scripts/check-ffi-surface.sh), so the no-network build (SN-05) remains.
-- `scripts/check.sh`: a "server blind" line that fails when `cargo tree -p larsal-server` holds `larsal-format`, `larsal-core`, `larsal-platform`, `larsal-ffi` or `larsal-sync` (P16).
+- `scripts/check.sh`: a "server blind" line that fails when `cargo tree -p larsal-server` holds `larsal-format`, `larsal-core`, `larsal-platform`, `larsal-ffi`, `larsal-sync` or `larsal-web` (P16).
 
 ### How data flows
 
