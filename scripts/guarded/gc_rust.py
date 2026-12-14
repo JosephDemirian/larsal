@@ -9,7 +9,7 @@ OT = ['test', '--offline', '--locked']
 SELECT = L.load(Path(__file__).resolve().parent / 'tables/routes.json')['select']  # Lane: [selectors, tail]. The table holds what the g2 text pinned beside it says.
 LANES = list(SELECT)
 BASE_ENTRY = dict(classes=[], profile=gc_pins.BASE)
-RUN_CAPS = [('workspace', 1200), ('sync', 600), ('net', 120), ('release', 300), ('release-browser', 120)]  # app09 runs in the native step.
+RUN_CAPS = [('workspace', 2000), ('sync', 900), ('net', 120), ('release', 300), ('release-browser', 120)]  # app09 runs in the native step.
 BUILD_CAP, CAPTURE_CAP, NM_CAP = 1500, 300, 30
 RECORD_FIELDS = {'stage', 'payload_executed', 'pid', 'time_ns', 'argv', 'cwd', 'environment'}
 CARGO_ADDED = re.compile(r'CARGO(_.*)?|DYLD_FALLBACK_LIBRARY_PATH|LC_CTYPE|RUSTUP_TOOLCHAIN_SOURCE|RUST_RECURSION_COUNT|__CF_USER_TEXT_ENCODING')

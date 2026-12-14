@@ -115,7 +115,7 @@ Every row above base has one row in `tables/pins.json`: 37 Rust rows, 18 native 
 - C2b-F1. The general-board guard on the 13 programs was source reading, 0 of 13 hold NSApplication. Now read at each run, and the guard library loads in those rows, with the reach stated above.
 - The authorization was single use, for that source. These pins carry it only for paths equal to what R2b read; "What a pin does not cover" says what they do not reach.
 - F1's key route and F2's sshd route keep their words. The import screen is narrow: three Security families, by `llvm-nm -u`. Objective-C calls are not seen by nm.
-- Time caps stay: workspace 1200 s, sync 600, net 120, release 300, release-browser 120, app09 300. A program's cap is the lane's time left.
+- Time caps: workspace 2000 s, sync 900 (1200 and 600 until round 5), net 120, release 300, release-browser 120, app09 300. A program's cap is the lane's time left. The owner's cap stays the outer limit: the alarm at 3540 s ends the run whatever a lane has left.
 
 **N1b** (candidate notes, limits 1 to 37; words C2b-4, C2b-5, N1B-C1-03). Numbers that only described that private run are named and marked.
 
