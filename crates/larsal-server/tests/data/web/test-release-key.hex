@@ -1,0 +1,3 @@
+# The TEST release key of Larsal web vault releases: demo test data, not a secret (E20-S4, CRY-05.20).
+# Its public half, test-release-key.pub, is built into test builds of larsal-server only. E14 replaces both (D7).
+029cd31f69298c8ac2643a68e662460aac2058103b898a09d50b6d7eee0bf795b1e64b58bfd9e40478bf8998ac256820744908ad98edb773b78c5b95d21871b0

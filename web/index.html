@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- Larsal's web vault (E20-S4; WEB-01.6, WEB-02.7). No inline script or style: the server's CSP refuses both.
+     scripts/repro-build.sh --web writes each integrity value over its sha384-<file> here. E20-S8a brings the pages. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larsal</title>
+<link rel="stylesheet" href="app.css" integrity="sha384-app.css">
+<script type="module" src="app.js" integrity="sha384-app.js"></script>
+</head>
+<body>
+<main>
+<p id="state" role="status">Opening Larsal…</p>
+<noscript><p>The web vault needs JavaScript. Turn it on for this site, or use Larsal on your Mac.</p></noscript>
+<p id="stuck">If Larsal does not open, reload the page. If it still does not open, its files on the server may have changed: use Larsal on your Mac.</p>
+<p>We can't see your passwords, files or keys. Only you hold them. The main limit of this web vault: its code comes from the server each time you open it, so whoever runs the server, or someone who breaks into it, could send code that reads what you type and what you open here. Larsal on your Mac and Larsal's browser extension do not have this limit.</p>
+</main>
+</body>
+</html>

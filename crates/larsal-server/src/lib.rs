@@ -22,6 +22,11 @@
 //! requests past their 15 minutes at the start. E18-S2 adds the signed
 //! member list's routes (`groups.rs`; SHR-02.7, SHR-02.8, SHR-02.15).
 //!
+//! E20-S4 serves the web vault, off unless its start settings are given
+//! ([`web`]; WEB-02): the files of one folder, checked at the start against
+//! their signed release manifest and served from memory, with the certificate
+//! given at the start and strict headers on every reply.
+//!
 //! Guarantees: the server listens on 127.0.0.1 only (architecture "Rules for
 //! this part" 5); every request is untrusted, and no reply holds text from
 //! a request. Its network and TLS code is the exception of P20 (LD-263 (18)):
@@ -38,6 +43,8 @@
     clippy::arithmetic_side_effects
 )]
 #![deny(missing_docs)]
+
+pub mod web;
 
 mod accounts;
 mod approvals;
@@ -92,6 +99,7 @@ pub struct Server {
     config: Arc<http::Config>,
     blobs: Arc<blobs::Blobs>,
     auth: Arc<auth::Auth>,
+    web: Option<Arc<web::Site>>,
 }
 
 impl Server {
@@ -111,9 +119,38 @@ impl Server {
         port: u16,
         config: http::Config,
     ) -> Result<Self, Error> {
+        Self::start_web(data, port, config, None, &web::Settings::default()).await
+    }
+
+    /// [`Server::start`] with the origin a sign-in signs (`sign_in`, SYN-04.4;
+    /// `None` is the one of `start`) and the web vault's settings (WEB-02.1).
+    /// With the web vault on, its folder, its manifest and its certificate are
+    /// checked first, before the data folder and the port are touched
+    /// (WEB-02.9), and the server presents the certificate given to it.
+    ///
+    /// # Errors
+    /// As `start`; `sign_in` is not `https://<host>:<port>`; or the first
+    /// failed check of WEB-02.9, with its message's id and words.
+    pub async fn start_web(
+        data: &std::path::Path,
+        port: u16,
+        config: http::Config,
+        sign_in: Option<&str>,
+        web: &web::Settings,
+    ) -> Result<Self, Error> {
+        if sign_in.is_some_and(|origin| !web::is_sign_in_origin(origin)) {
+            return Err(Error::new(
+                "the sign-in origin must be https://<host>:<port>, the host in lower case and the port written",
+            ));
+        }
+        let local = larsal_proto::signin::origin("127.0.0.1", port);
+        let (given, site) = web::check(web, sign_in.unwrap_or(&local))?.unzip();
         let folder = data::open(data).await?;
         let blobs = Arc::new(blobs::Blobs::open(&folder)?);
-        let certificate = tls::Certificate::load_or_make(&folder)?;
+        let certificate = match given {
+            Some(given) => given,
+            None => tls::Certificate::load_or_make(&folder)?,
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|e| Error::new(format!("cannot listen on 127.0.0.1:{port}: {e}")))?;
@@ -121,6 +158,7 @@ impl Server {
             .local_addr()
             .map_err(|e| Error::new(format!("cannot read the bound address: {e}")))?;
         let origin = larsal_proto::signin::origin(&bound.ip().to_string(), bound.port());
+        let origin = sign_in.map_or(origin, str::to_owned);
         let auth = Arc::new(auth::Auth::new(origin)?);
         // E17-S3 (ruling (10) (f)): every approval request past its 15
         // minutes ends at the start, with the pending device it registered.
@@ -131,6 +169,7 @@ impl Server {
             config: Arc::new(config),
             blobs,
             auth,
+            web: site.map(Arc::new),
         })
     }
 
@@ -156,7 +195,8 @@ impl Server {
     /// The certificate's key does not fit rustls.
     pub async fn serve(self) -> Result<(), Error> {
         let tls = self.certificate.server_config()?;
-        http::serve(self.listener, tls, self.config, self.blobs, self.auth).await;
+        let web = self.web;
+        http::serve(self.listener, tls, self.config, self.blobs, self.auth, web).await;
         Ok(())
     }
 

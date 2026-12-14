@@ -1,0 +1,23 @@
+/* Larsal's web vault page (E20-S4; WEB-01.6). It names no font file, so none is served; E20-S8a brings Option A's
+   look and its fonts (WEB-02.4). */
+:root {
+  color-scheme: light dark;
+  font: 15px/1.5 system-ui, sans-serif;
+}
+
+main {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+/* MSG-WEB-LOAD-STUCK stays hidden for the first 15 s; app.js takes it out when it runs. */
+#stuck {
+  animation: stuck 15s step-end;
+}
+
+@keyframes stuck {
+  from {
+    visibility: hidden;
+  }
+}

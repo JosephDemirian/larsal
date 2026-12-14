@@ -36,8 +36,7 @@ const PHRASES: [&str; 16] = [
 /// Ruling (5b)'s places under the source tree's root `root`, as relative
 /// paths: README.md and ABOUT.md, the website's page and its scripts, the
 /// option-a mockup (its page and script) and proposals, every Swift file and
-/// string catalog of macos/Larsal, every file of extension/ and of web/
-/// (absent at this base).
+/// string catalog of macos/Larsal, every file of extension/ and of web/.
 fn places(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut out = Vec::new();
     for rel in [
@@ -113,8 +112,7 @@ fn yes(word: &str) -> Option<bool> {
 }
 
 /// C1-09, ruling R9: every line of ruling (5b)'s places that holds a promise
-/// word is classified in promise.tsv, and every row of it matches a line;
-/// web/ is absent at this base.
+/// word is classified in promise.tsv, and every row of it matches a line.
 #[test]
 fn e13s8_c1_09_r9_promise_places_match_the_table() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -162,10 +160,6 @@ fn e13s8_c1_09_r9_promise_places_match_the_table() {
             wrong.push(format!("{}:{}: not in promise.tsv", key.0, key.1));
         }
     }
-    assert!(
-        !root.join("web").exists(),
-        "web/ is there: E20 added it, so its rows are due"
-    );
     assert!(
         rows > 0 && places.len() > 6,
         "{rows} rows, {} places",

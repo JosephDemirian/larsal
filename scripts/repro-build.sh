@@ -9,6 +9,9 @@
 #   scripts/repro-build.sh --rust     larsal tool, core library, larsal-bridge and larsal-sign only
 #   scripts/repro-build.sh --no-net   the core with no network code (SN-05, F-093);
 #                                     combines with --rust
+#   LARSAL_WASM_SYSROOT=<sysroot> scripts/repro-build.sh --web <folder>
+#                                     the web vault's files and their manifest
+#                                     only (E20-S4, WEB-02.11), built in <folder>
 #
 # Output in ${CARGO_TARGET_DIR:-target}/repro/ of the tree it was started
 # from: the four, the bill of materials and notices (scripts/make-sbom.sh),
@@ -17,6 +20,64 @@
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 command -v cargo >/dev/null || . "$HOME/.cargo/env"
+
+# E20-S4 (WEB-02.7, WEB-02.8, WEB-02.11): the web vault's files and nothing
+# else, from a copy of this tree in <folder>, new or empty. Any folder gives
+# the same bytes: the compiler maps the tree and cargo's home out of
+# vault.wasm. It names no developer folder and runs no Swift tool.
+# <folder>/web then holds vault.wasm, the files of web/ with their integrity
+# values and release-manifest.txt; <folder>/BUILDINFO says what built them.
+# Signing the manifest is the release key's own step.
+if [ "${1:-}" = --web ]; then
+  [ $# -eq 2 ] || { echo "repro-build: --web takes one folder, new or empty" >&2; exit 2; }
+  sysroot=$(cd -P "${LARSAL_WASM_SYSROOT:?set LARSAL_WASM_SYSROOT to the private wasm32 sysroot}" && pwd -P)
+  cargo_home=$(mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && cd -P "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+  mkdir -p "$2" && dir=$(cd -P "$2" && pwd -P)
+  [ -z "$(ls -A "$dir")" ] || { echo "repro-build: $dir is not empty" >&2; exit 1; }
+  rsync -a --exclude /target --exclude /fuzz/target --exclude /larsal-shots ./ "$dir/src/"
+  cd "$dir/src"
+  # RUSTFLAGS would replace the wasm target's own flags (.cargo/config.toml).
+  unset DEVELOPER_DIR RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  export CARGO_TARGET_DIR=$dir/target CARGO_INCREMENTAL=0
+  maps="\"--remap-path-prefix=$dir/src=/larsal\", \"--remap-path-prefix=$cargo_home=/cargo\""
+  # The build of scripts/web-jsc.sh's release.wasm, with the same link step
+  # (its linker mode), so vault.wasm has exactly WEB-01.3's exports.
+  cargo rustc --offline --locked -j 3 -p larsal-web --lib --release \
+    --target wasm32-unknown-unknown --crate-type cdylib \
+    --config "target.wasm32-unknown-unknown.rustflags=[\"--sysroot\", \"$sysroot\", $maps]" \
+    --config "target.wasm32-unknown-unknown.linker=\"$dir/src/scripts/web-jsc.sh\""
+  out=$dir/web
+  rsync -a --exclude .DS_Store web/ "$out/"
+  cp "$dir/target/wasm32-unknown-unknown/release/larsal_web.wasm" "$out/vault.wasm"
+  # WEB-01 T03 on the file that ships: three imports, nine exports.
+  LARSAL_WEB_WASM=$out/vault.wasm scripts/web-jsc.sh abi
+  # integrity <file> <name>: WEB-02.7's value of <name> goes into <file> where
+  # its source says sha384-<name>, in one place.
+  integrity() {
+    local sri
+    [ "$(grep -oF "\"sha384-$2\"" "$out/$1" | wc -l)" -eq 1 ] ||
+      { echo "repro-build: web/$1 does not name sha384-$2 once" >&2; exit 1; }
+    sri=$(openssl dgst -sha384 -binary "$out/$2" | openssl base64 -A)
+    sed -i '' "s|\"sha384-$2\"|\"sha384-$sri\"|" "$out/$1"
+  }
+  integrity app.js vault.wasm
+  integrity index.html app.js
+  integrity index.html app.css
+  (cd "$out" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256) >"$dir/manifest"
+  mv "$dir/manifest" "$out/release-manifest.txt"
+  if grep -rlF -e "$dir" -e "${dir#/private}" -e "$cargo_home" -e "$sysroot" -e "$HOME" "$out"; then
+    echo "repro-build: the files above hold a build path" >&2; exit 1
+  fi
+  { rustc -vV; cargo -V
+    echo "wasm32 sysroot: MANIFEST.json SHA-256 $(shasum -a 256 "$sysroot/MANIFEST.json" | cut -d' ' -f1)"
+    echo "rustflags: $(sed -n 's/^rustflags = //p' .cargo/config.toml), --sysroot <sysroot>, --remap-path-prefix of the tree to /larsal and of cargo's home to /cargo"
+    echo "linker: scripts/web-jsc.sh (rust-lld without --export __getrandom_v03_custom)"
+    echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"; } >"$dir/BUILDINFO"
+  cat "$out/release-manifest.txt"
+  echo "repro-build: $out, manifest SHA-256 $(shasum -a 256 "$out/release-manifest.txt" | cut -d' ' -f1), not signed (WEB-02.8)"
+  exit 0
+fi
+
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 
 app=yes net=yes core_args=()

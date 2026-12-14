@@ -4,7 +4,9 @@
 //! a P-256 key, subject names `localhost` and `127.0.0.1`. It keeps the
 //! certificate and its key in `tls/cert.der` and `tls/key.der` (mode 0600,
 //! SYN-02.1) and loads them at every later start, so the fingerprint a user
-//! compared stays the same. TLS is rustls on ring, TLS 1.3 and 1.2 only,
+//! compared stays the same. With the web vault on (WEB-02.3) it presents the
+//! certificate given at its start instead ([`Certificate::given`]) and leaves
+//! those two files alone. TLS is rustls on ring, TLS 1.3 and 1.2 only,
 //! with the key exchange groups of CRY-05.11 ([`groups`]): Larsal's own
 //! X25519MLKEM768 from larsal-crypto first. The certificate and its pin
 //! are unchanged by them (CRY-05.13, U10).
@@ -15,16 +17,18 @@
 
 use crate::Error;
 use crate::data::DataFolder;
+use larsal_crypto::base64::{self, Form};
 use larsal_crypto::secret::SecretBytes;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use tokio_rustls::rustls::crypto::ring::{default_provider, kx_group, sign::any_supported_type};
 use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio_rustls::rustls::{NamedGroup, ServerConfig, version};
 
@@ -53,8 +57,8 @@ fn provider() -> CryptoProvider {
 
 /// CRY-05.11: the log line of a handshake that did not agree
 /// X25519MLKEM768, or `None` for one that did. It names the group only, from
-/// rustls's list, never anything about the client (SYN-01.13). `None` in
-/// is rustls's answer for a resumed TLS 1.2 session, which has no key
+/// rustls's list, never anything about the client (SYN-01.13). A `group` of
+/// `None` is rustls's answer for a resumed TLS 1.2 session, which has no key
 /// exchange of its own.
 #[must_use]
 pub fn classical_line(group: Option<NamedGroup>) -> Option<String> {
@@ -68,6 +72,8 @@ pub fn classical_line(group: Option<NamedGroup>) -> Option<String> {
 /// The server's certificate and its key.
 pub struct Certificate {
     der: CertificateDer<'static>,
+    /// The certificates that follow `der` in a given chain; none of its own.
+    chain: Vec<CertificateDer<'static>>,
     key: SecretBytes,
 }
 
@@ -95,6 +101,7 @@ impl Certificate {
         ) {
             (Ok(_), Ok(_)) => Self {
                 der: CertificateDer::from(read(&cert_path)?),
+                chain: Vec::new(),
                 key: SecretBytes::new(read(&key_path)?),
             },
             (Err(_), Err(_)) => {
@@ -117,6 +124,28 @@ impl Certificate {
         Ok(cert)
     }
 
+    /// The certificate and key given at start for the web vault (WEB-02.3):
+    /// PEM files (RFC 7468), the server's own certificate first in its chain,
+    /// the key as PKCS#8, SEC1 or PKCS#1. `None` when a file cannot be read,
+    /// when the group or others can read or write the key file (SYN-02.1), or
+    /// when the key is not the certificate's.
+    #[must_use]
+    pub fn given(cert: &Path, key: &Path) -> Option<Self> {
+        if fs::metadata(key).ok()?.mode() & 0o066 != 0 {
+            return None;
+        }
+        let key = key_der(&SecretBytes::new(read(key).ok()?))?;
+        let chain: Result<Vec<_>, _> = CertificateDer::pem_file_iter(cert).ok()?.collect();
+        let mut chain = chain.ok()?.into_iter();
+        let cert = Self {
+            der: chain.next()?,
+            chain: chain.collect(),
+            key,
+        };
+        cert.certified_key().ok()?;
+        Some(cert)
+    }
+
     /// The certificate's DER bytes, as the server presents them.
     #[must_use]
     pub fn der(&self) -> &[u8] {
@@ -136,10 +165,12 @@ impl Certificate {
     }
 
     fn certified_key(&self) -> Result<CertifiedKey, Error> {
-        let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.expose()));
+        let der = PrivateKeyDer::try_from(self.key.expose())
+            .map_err(|e| Error::new(format!("tls/key.der is not a usable key: {e}")))?;
         let key = any_supported_type(&der)
             .map_err(|e| Error::new(format!("tls/key.der is not a usable key: {e}")))?;
-        let certified = CertifiedKey::new(vec![self.der.clone()], key);
+        let chain = std::iter::once(&self.der).chain(&self.chain).cloned();
+        let certified = CertifiedKey::new(chain.collect(), key);
         certified
             .keys_match()
             .map_err(|_| Error::new("tls/key.der does not belong to tls/cert.der"))?;
@@ -173,8 +204,25 @@ fn make() -> Result<Certificate, Error> {
     let cert = params.self_signed(&key).map_err(failed)?;
     Ok(Certificate {
         der: cert.der().clone(),
+        chain: Vec::new(),
         key: SecretBytes::new(key.serialize_der()),
     })
+}
+
+/// The DER bytes of the first private key of a PEM text (RFC 7468). Every
+/// copy is in a buffer that is wiped, which rustls's own PEM reader does not do.
+fn key_der(pem: &SecretBytes) -> Option<SecretBytes> {
+    let text = std::str::from_utf8(pem.expose()).ok()?;
+    let (_, body) = text.split_once("PRIVATE KEY-----")?;
+    let (body, _) = body.split_once("-----END ")?;
+    let mut joined = SecretBytes::zeroed(body.len());
+    let mut len = 0usize;
+    let kept = body.bytes().filter(|b| !b.is_ascii_whitespace());
+    for (to, b) in joined.expose_mut().iter_mut().zip(kept) {
+        *to = b;
+        len = len.saturating_add(1);
+    }
+    base64::decode_secret(Form::Padded, joined.expose().get(..len)?).ok()
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -526,6 +574,61 @@ mod tests {
             assert_eq!(got, refused(), "{key:02X?}");
             assert!(one_fatal_alert(&sent), "{sent:02X?}");
         }
+    }
+
+    /// WEB-02.3: the given key is read from PEM as PKCS#8 and as SEC1 (with
+    /// the curve's block before it, as openssl writes it), and the given
+    /// chain is presented whole, the server's own certificate first. A key
+    /// that the group or others can read or write, another certificate's
+    /// key, a missing file and a file with no key are refused.
+    #[test]
+    fn web02_3_given_chain_and_key_forms() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new();
+        let (cert, key) = (scratch.0.join("cert.pem"), scratch.0.join("key.pem"));
+        let pem = |label: &str, der: &[u8]| {
+            let text = base64::encode(Form::Padded, der);
+            format!("-----BEGIN {label}-----\n{text}\n-----END {label}-----\n")
+        };
+        let mode = |bits| fs::set_permissions(&key, fs::Permissions::from_mode(bits)).unwrap();
+        let (made, issuer) = (make().unwrap(), make().unwrap());
+        let chain = [&made, &issuer].map(|c| pem("CERTIFICATE", c.der()));
+        fs::write(&cert, chain.concat()).unwrap();
+        // A P-256 PKCS#8 key ends with its SEC1 form, 109 bytes (RFC 5915).
+        let pkcs8 = made.key.expose();
+        let sec1 = pkcs8.last_chunk::<109>().unwrap();
+        let curve = pem("EC PARAMETERS", &[0x06, 0x01, 0x00]);
+        for good in [
+            pem("PRIVATE KEY", pkcs8),
+            curve + &pem("EC PRIVATE KEY", sec1),
+        ] {
+            fs::write(&key, &good).unwrap();
+            mode(0o600);
+            let given = Certificate::given(&cert, &key).unwrap();
+            assert_eq!(given.fingerprint(), made.fingerprint());
+            let sent: Vec<Vec<u8>> = given
+                .certified_key()
+                .unwrap()
+                .cert
+                .iter()
+                .map(|c| c.to_vec())
+                .collect();
+            assert_eq!(sent, [made.der(), issuer.der()]);
+            for bits in [0o640, 0o604, 0o620, 0o602] {
+                mode(bits);
+                assert!(Certificate::given(&cert, &key).is_none(), "{bits:o}");
+            }
+        }
+        for bad in [pem("PRIVATE KEY", issuer.key.expose()), chain.concat()] {
+            fs::write(&key, &bad).unwrap();
+            mode(0o600);
+            assert!(Certificate::given(&cert, &key).is_none(), "{bad}");
+        }
+        assert!(Certificate::given(&cert, &scratch.0.join("none")).is_none());
+        fs::write(&key, pem("PRIVATE KEY", pkcs8)).unwrap();
+        assert!(Certificate::given(&cert, &key).is_some());
+        assert!(Certificate::given(&scratch.0.join("none"), &key).is_none());
+        assert!(Certificate::given(&key, &key).is_none());
     }
 
     #[test]

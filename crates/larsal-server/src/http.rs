@@ -29,6 +29,10 @@
 //! Never the path, a header, a token, a nonce, a signature, a code or a
 //! body. A handshake that agreed a classical key exchange group gets one
 //! line with the group's name only (CRY-05.11).
+//!
+//! With the web vault on (WEB-02, `web.rs`), the paths of its files are
+//! answered after the same rate limit and body limit, from the files checked
+//! at the start, and every reply has the header fields of WEB-02.5.
 
 use crate::Error;
 use crate::accounts;
@@ -143,6 +147,7 @@ pub(crate) async fn serve(
     config: Arc<Config>,
     blobs: Arc<Blobs>,
     auth: Arc<Auth>,
+    web: Option<Arc<crate::web::Site>>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
     loop {
@@ -161,6 +166,7 @@ pub(crate) async fn serve(
                     blobs: blobs.clone(),
                     auth: auth.clone(),
                     ip: peer.ip(),
+                    web: web.clone(),
                 };
                 tokio::spawn(connection(tcp, acceptor.clone(), state));
             }
@@ -179,6 +185,8 @@ struct State {
     auth: Arc<Auth>,
     /// The client's IP address, for the rate limits.
     ip: IpAddr,
+    /// The web vault's files, `None` with the web vault off (WEB-02.1).
+    web: Option<Arc<crate::web::Site>>,
 }
 
 async fn connection(tcp: tokio::net::TcpStream, acceptor: TlsAcceptor, state: State) {
@@ -202,6 +210,7 @@ async fn connection(tcp: tokio::net::TcpStream, acceptor: TlsAcceptor, state: St
             let started = std::time::Instant::now();
             let method = method_name(req.method());
             let (r, route) = answer(req, &state).await;
+            let r = crate::web::protect(state.web.as_deref(), r);
             log_request(&state, method, route, &r, started.elapsed());
             Ok::<_, Infallible>(r)
         }
@@ -269,6 +278,8 @@ async fn answer(req: Request<Incoming>, state: &State) -> (Response<Body>, &'sta
         Match::NotFound => "not_found",
         Match::MethodNotAllowed(_) => "method_not_allowed",
     };
+    let file = state.web.as_ref().and_then(|w| w.file(req.uri().path()));
+    let name = if file.is_some() { "web" } else { name };
     let (bucket, limit) = match found {
         Match::Route(route) if route.is_signin() => (Bucket::SignIn, state.config.rate.signin),
         _ if req.method() == Method::GET => (Bucket::Read, state.config.rate.reads),
@@ -279,6 +290,8 @@ async fn answer(req: Request<Incoming>, state: &State) -> (Response<Body>, &'sta
         rate_limited(wait)
     } else if body.size_hint().lower() > state.config.max_body {
         error(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
+    } else if let Some(file) = file {
+        crate::web::reply(file, &head.method)
     } else {
         match found {
             Match::Route(route) => run(route, &head.headers, &mut body, state).await,
