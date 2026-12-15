@@ -2,17 +2,18 @@
 //! input fields and statuses. `abi` calls them with the input buffer it owns
 //! and wipes. Here the vault's (E20-S3); in [`signin`] the sign-in, the add
 //! and the account's unlock (E20-S7), which give the session its account:
-//! until then `vault_open` returns status 7 (out of order).
+//! until then `vault_open` returns status 7 (out of order); in [`browse`] the
+//! open vault's search, entries and codes (E20-S8b).
 //!
 //! The rest of the table comes with its story, not as stubs (LD-881):
-//! - E20-S9 (the PRF blob): `prf_keep`, `prf_open`, `prf_wrap`.
-//! - E20-S8b (larsal-core in wasm): `vault_search`, `entry_detail`,
-//!   `entry_value`, `otp_code`.
+//! E20-S9's `prf_keep`, `prf_open` and `prf_wrap` (the PRF blob).
 #![forbid(unsafe_code)]
 
+pub mod browse;
 pub mod signin;
 
 use crate::host;
+use larsal_core::{expiry, view};
 use larsal_crypto::kdf::KdfParams;
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_crypto::{hash, pq, wrap_record};
@@ -20,11 +21,12 @@ use larsal_format::keyfile::read_key_file;
 use larsal_format::keys::Credentials;
 use larsal_format::limits::Limit;
 use larsal_format::{Opened, OpenedVault};
-use larsal_model::json::{Map, Value};
-use larsal_model::{Entry, Group, Icon, Time, Uuid};
+use larsal_model::json::Value;
+use larsal_model::{Group, Icon, Time, Uuid, json};
 use larsal_proto::account::{keypart_info, upload_message, upload_signature};
 use larsal_proto::messages::{AccountId, VaultId};
 use larsal_proto::routes::etag_version;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -52,7 +54,7 @@ pub enum Status {
     TooCostly = 4,
     /// A file version this build does not read.
     NeedsUpdate = 5,
-    /// A search query over FEA-01.32's limit (E20-S8b).
+    /// A search query over FEA-01.32's limit.
     SearchTooLong = 6,
     /// Anything else: out of order, the random import failed.
     Other = 7,
@@ -79,6 +81,9 @@ pub struct Session {
     pub account: Option<Account>,
     /// The open vault, one at a time.
     pub vault: Option<Box<OpenedVault>>,
+    /// The strength `is:weak` rated the open vault's passwords with, by
+    /// entry id and change time (larsal-core's `Ratings`): numbers only.
+    pub ratings: HashMap<(Uuid, Time), f64>,
     /// What the sign-in, the add and the unlock keep (E20-S7).
     pub signin: signin::Signin,
     /// The Argon2 memory ceiling in bytes (WEB-01.10).
@@ -93,6 +98,7 @@ impl Default for Session {
         Self {
             account: None,
             vault: None,
+            ratings: HashMap::new(),
             signin: signin::Signin::default(),
             ceiling: WEB_ARGON2_MAX_MEMORY,
             #[cfg(feature = "selftest")]
@@ -146,6 +152,7 @@ fn text(bytes: &[u8]) -> Option<&str> {
 /// for a format this build does not read.
 pub fn vault_open(s: &mut Session, input: &[u8]) -> Reply {
     s.vault = None;
+    s.ratings.clear();
     let account = s.account.as_ref().ok_or(Status::Other)?;
     let [vault, etag, file, signature, signer, wrap, password] = fields::<7>(input)?;
     let vault = text(vault)
@@ -252,14 +259,15 @@ pub fn format_status(e: larsal_format::Error) -> Status {
 }
 
 /// `vault_tree` (WEB-01.3, WEB-01.11). No fields. Reply, as JSON:
-/// `{"groups":[{"id","name","parent"}],"entries":[{"id","group","title",
-/// "username","icon","code","expired"}]}` with every group and live entry
-/// in tree order (each group, then its entries, then its subgroups; the
-/// recycle bin is a group). Ids are 32 lowercase hex digits; the root's
+/// `{"groups":[{"id","name","parent","icon"}],"entries":[{"id","group",
+/// "title","username","icon","code","expired"}]}` with every group and live
+/// entry in tree order (each group, then its entries, then its subgroups;
+/// the recycle bin is a group). Ids are 32 lowercase hex digits; the root's
 /// parent is null. A title or user name the vault protects (its own flag or
-/// the vault's protection setting, WEB-01.5) is null; a custom icon is
-/// icon 0 (WEB-01.11); `code` marks one-time password settings (the fields
-/// of FEA-04.20); `expired` is `Expires` with an expiry before `now`.
+/// the vault's protection setting, WEB-01.5) is null. A group's icon is its
+/// standard icon's number, null for a custom one (a folder); an entry's
+/// custom icon is icon 0 (WEB-01.11). `code` marks one-time password
+/// settings and `expired` an entry past its expiry, as in the Mac's list.
 /// Never a password, a protected value, a passkey field, a one-time password
 /// secret or an attachment.
 ///
@@ -278,64 +286,51 @@ pub fn vault_tree(s: &Session, input: &[u8], now: Duration) -> Reply {
 /// [`vault_tree`]'s JSON of `vault` at `now`.
 #[must_use]
 pub fn tree(vault: &larsal_model::Vault, now: Duration) -> String {
-    let protect = &vault.meta.memory_protection;
-    let now = i64::try_from(now.as_secs())
-        .ok()
-        .and_then(Time::from_unix)
-        .unwrap_or_default();
-    let shown = |e: &Entry, name: &str| -> Value {
-        match e.field(name) {
-            Some(f) if f.protected || protect.for_field(name) => Value::Null,
-            Some(f) => Value::String(f.value.expose().to_owned()),
-            None => Value::String(String::new()),
-        }
-    };
+    let now = seconds(now).into();
+    let or_null = |text: Option<&str>| text.map_or(Value::Null, Value::from);
     let mut groups = Vec::new();
     let mut entries = Vec::new();
     // Pre-order, without recursion: a deep vault cannot overflow the stack.
     let mut todo: Vec<(&Group, Option<Uuid>)> = vec![(&vault.root, None)];
     while let Some((g, parent)) = todo.pop() {
-        let mut item = Map::new();
-        item.insert("id".into(), hex(g.uuid).into());
-        item.insert("name".into(), g.name.clone().into());
-        item.insert(
-            "parent".into(),
-            parent.map_or(Value::Null, |p| hex(p).into()),
-        );
-        groups.push(Value::Object(item));
+        groups.push(json!({
+            "id": hex(g.uuid),
+            "name": g.name.as_str(),
+            "parent": parent.map_or(Value::Null, |p| hex(p).into()),
+            "icon": standard(g.icon).map_or(Value::Null, Value::from),
+        }));
         for e in &g.entries {
-            let mut item = Map::new();
-            item.insert("id".into(), hex(e.uuid).into());
-            item.insert("group".into(), hex(g.uuid).into());
-            item.insert("title".into(), shown(e, "Title"));
-            item.insert("username".into(), shown(e, "UserName"));
-            let icon = match e.icon {
-                Icon::Standard(n) => i64::from(n),
-                Icon::Custom(_) => 0,
-            };
-            item.insert("icon".into(), icon.into());
-            item.insert("code".into(), has_code(e).into());
-            item.insert(
-                "expired".into(),
-                (e.times.expires && e.times.expiry < now).into(),
-            );
-            entries.push(Value::Object(item));
+            entries.push(json!({
+                "id": hex(e.uuid),
+                "group": hex(g.uuid),
+                "title": or_null(view::shown(vault, e, "Title")),
+                "username": or_null(view::shown(vault, e, "UserName")),
+                "icon": standard(e.icon).unwrap_or(0),
+                "code": view::has_totp_fields(e),
+                "expired": expiry::is_expired(&e.times, now),
+            }));
         }
         todo.extend(g.groups.iter().rev().map(|c| (c, Some(g.uuid))));
     }
-    let mut tree = Map::new();
-    tree.insert("groups".into(), Value::Array(groups));
-    tree.insert("entries".into(), Value::Array(entries));
-    larsal_model::json::to_string(&Value::Object(tree))
+    json!({ "groups": groups, "entries": entries }).to_string()
 }
 
-/// One-time password settings (FEA-04.20's fields: forms U and K's `otp`,
-/// form L's `TOTP Seed`, form T's secret). ponytail: a field check; E20-S8b
-/// takes larsal-core's reader with `otp_code`.
-fn has_code(e: &Entry) -> bool {
-    ["otp", "TOTP Seed", "TimeOtp-Secret-Base32"]
-        .iter()
-        .any(|name| e.field(name).is_some())
+/// The number of a standard icon; `None` for a custom one, which the web
+/// never draws (WEB-01.11).
+fn standard(icon: Icon) -> Option<i32> {
+    match icon {
+        Icon::Standard(n) => Some(n),
+        Icon::Custom(_) => None,
+    }
+}
+
+/// `now` ([`host::clock`]) in the model's whole seconds, as the Mac's lists
+/// and searches take the clock.
+fn seconds(now: Duration) -> Time {
+    i64::try_from(now.as_secs())
+        .ok()
+        .and_then(Time::from_unix)
+        .unwrap_or_default()
 }
 
 /// 32 lowercase hex digits.

@@ -12,16 +12,63 @@
 //! Buffers are `SecretBytes` kept by address, so every buffer is wiped
 //! when it is freed, and a pointer this module did not give out is never
 //! freed or read: an operation takes its input buffer out of the map, runs,
-//! and drops it (wiped) before it returns, whatever its status.
+//! and drops it (wiped) before it returns, whatever its status. The stack an
+//! operation used is wiped when it ends (WEB-01.4; 256 KiB of it), and every
+//! block Rust frees is wiped by the module's allocator, `Zeroing` (LD-133).
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::host;
 use crate::ops::{self, Reply, Session, Status};
 use larsal_crypto::random::BackendError;
-use larsal_crypto::secret::SecretBytes;
+use larsal_crypto::secret::{SecretBytes, scrubbed_deep, wipe_block};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
+
+/// LD-133's zeroing allocator, in vault.wasm (C2-F2): the wrapper larsal-ffi
+/// installs on the Mac (larsal-platform's `Zeroing`), with larsal-crypto's
+/// volatile wipe in place of `memset_s`, which wasm32 lacks. Every block
+/// Rust frees is zeroed before `A` gets it back, so the plain copies a crate
+/// frees without a wipe (zxcvbn's copies of a password it rates, F-048) do
+/// not stay in linear memory, where the page can read them. `realloc` is the
+/// trait's default on purpose: allocate, copy, free through `dealloc`, so
+/// the old block of a buffer that grew is zeroed too.
+struct Zeroing<A>(A);
+
+#[global_allocator]
+static ALLOC: Zeroing<System> = Zeroing(System);
+
+// SAFETY: every method passes the caller's pointer and layout unchanged to
+// `A`, which keeps the GlobalAlloc contract; `dealloc` only writes zeros into
+// the block the caller is giving up, before `A` gets it. Nothing here
+// allocates, panics or unwinds (`wipe_block` cannot panic).
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Zeroing<A> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract for `alloc` is passed on unchanged.
+        unsafe { self.0.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as for `alloc`.
+        unsafe { self.0.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller guarantees `ptr` came from this allocator with
+        // `layout`, so `layout.size()` bytes at `ptr` (non-null, at most
+        // `isize::MAX`) are one block of ours, which nothing else uses until
+        // `A::dealloc` takes it back; as `MaybeUninit` bytes they may hold
+        // anything, set or not.
+        let block = unsafe {
+            core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), layout.size())
+        };
+        wipe_block(block);
+        // SAFETY: the same pointer and layout go to `A`, which made the block.
+        unsafe { self.0.dealloc(ptr, layout) }
+    }
+}
 
 // SAFETY: the page's import object gives these three functions in the
 // module `larsal` with exactly these signatures (WEB-01.3; app.js and the
@@ -33,16 +80,8 @@ use std::collections::BTreeMap;
 unsafe extern "C" {
     fn random(ptr: *mut u8, len: usize) -> i32;
     pub(crate) safe fn now_ms() -> f64;
-    safe fn zone_offset(ms: f64) -> i32;
+    pub(crate) safe fn zone_offset(ms: f64) -> i32;
 }
-
-/// `zone_offset` is WEB-01.3's third import, for larsal-core's `Zone` from
-/// E20-S8b (`is:expired` by calendar day, WEB-01.12). Nothing in E20-S3
-/// calls it, and the linker drops an import no code names, so this pointer
-/// keeps it in vault.wasm's import list (WEB-01 T03). ponytail: goes when
-/// E20-S8b's search calls it.
-#[used]
-static ZONE_OFFSET: extern "C" fn(f64) -> i32 = zone_offset;
 
 /// The random crate's custom error code for a failed `random` import.
 const RANDOM_FAILED: u16 = 1;
@@ -150,8 +189,9 @@ pub extern "C" fn reply_free() {
 
 /// One operation (WEB-01.4): frees an unread reply, takes the input buffer
 /// at `ptr` (or none, for `ptr` and `len` 0), runs `op`, keeps its reply,
-/// and wipes and frees the input before it returns. A pointer `alloc` did
-/// not give out, or a length that is not its buffer's, is status 1.
+/// and wipes the stack `op` used and frees the input, wiped, before it
+/// returns. A pointer `alloc` did not give out, or a length that is not its
+/// buffer's, is status 1.
 fn run(ptr: usize, len: usize, op: fn(&mut Session, &[u8]) -> Reply) -> i32 {
     STATE.with_borrow_mut(|st| {
         st.reply = None;
@@ -161,13 +201,15 @@ fn run(ptr: usize, len: usize, op: fn(&mut Session, &[u8]) -> Reply) -> i32 {
             st.buffers.remove(&ptr)
         };
         match input {
-            Some(buf) if buf.len() == len => match op(&mut st.session, buf.expose()) {
-                Ok(reply) => {
-                    st.reply = reply;
-                    0
+            Some(buf) if buf.len() == len => {
+                match scrubbed_deep(|| op(&mut st.session, buf.expose())) {
+                    Ok(reply) => {
+                        st.reply = reply;
+                        0
+                    }
+                    Err(status) => status as i32,
                 }
-                Err(status) => status as i32,
-            },
+            }
             _ => Status::Unreadable as i32,
         }
     })
@@ -197,6 +239,10 @@ export_ops! {
     device_sign => ops::signin::device_sign,
     vault_open => ops::vault_open,
     vault_tree => |s, input| ops::vault_tree(s, input, host::clock()),
+    vault_search => |s, input| ops::browse::vault_search(s, input, &host::clock, &host::WebZone),
+    entry_detail => |s, input| ops::browse::entry_detail(s, input, host::clock()),
+    entry_value => |s, input| ops::browse::entry_value(s, input, host::clock(), &host::WebZone),
+    otp_code => |s, input| ops::browse::otp_code(s, input, host::clock()),
     lock => ops::lock,
 }
 
@@ -224,4 +270,5 @@ export_ops! {
     st_kept_open => st::kept_open,
     st_drop_keys => st::drop_keys,
     st_stack_mark => st::stack_mark,
+    st_bits => st::bits,
 }

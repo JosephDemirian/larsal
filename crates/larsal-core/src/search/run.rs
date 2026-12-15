@@ -518,6 +518,8 @@ impl Scan<'_> {
                 .iter()
                 .take_while(|_| self.step())
                 .any(|a| self.hit(main, &a.name)),
+            // INT-04.55: no search reads a passkey field, by name neither.
+            Field::Named(name) if passkey_field(name) => false,
             Field::Named(name) => e
                 .field(name)
                 .is_some_and(|f| self.hit(main, f.value.expose())),
@@ -564,14 +566,16 @@ const PASSWORD: usize = 3;
 const RESOLVED: [&str; 4] = ["Title", "UserName", "URL", "Password"];
 
 /// The prefix of passkey fields (INT-04), which `attribute` skips.
-pub(crate) const PASSKEY: &str = "KPEX_PASSKEY";
+pub const PASSKEY: &str = "KPEX_PASSKEY";
 /// The foreign passkey user name field (INT-04), as bytes (name rule).
 const FOREIGN_PASSKEY_USER: [u8; 21] = [
     0x4B, 0x50, 0x58, 0x43, 0x5F, 0x50, 0x41, 0x53, 0x53, 0x4B, 0x45, 0x59, 0x5F, 0x55, 0x53, 0x45,
     0x52, 0x4E, 0x41, 0x4D, 0x45,
 ];
 
-pub(crate) fn passkey_field(name: &str) -> bool {
+/// A passkey field of INT-04.1: the prefix, or the foreign user name.
+#[must_use]
+pub fn passkey_field(name: &str) -> bool {
     name.starts_with(PASSKEY) || name.as_bytes() == FOREIGN_PASSKEY_USER
 }
 

@@ -37,6 +37,12 @@
 //!    recent-year pattern, the two maybe-date patterns and the three
 //!    repeat patterns. (matching/mod.rs, Cargo.toml)
 //! 10. No build script runs (`build = false`, LD-255 (1)). (Cargo.toml)
+//! 11. The reference year comes from the caller (LD-866): `omnimatch_in` and
+//!     `estimate_guesses` take it and read no clock, so they run where the
+//!     standard library has none (wasm32-unknown-unknown). `zxcvbn` and the
+//!     two-argument `omnimatch` pass `REFERENCE_YEAR`, change 8's year, which
+//!     is public for App's own callers. (scoring.rs, matching/mod.rs,
+//!     lib.rs)
 //!
 //! Left out of the copy (F-050; not built, not shipped): README,
 //! CHANGELOG, benches, CI files, dev-dependencies and package metadata
@@ -63,6 +69,7 @@ extern crate quickcheck;
 pub use scoring::Score;
 pub use scoring::estimate_guesses; // App change (LD-136, LD-140) 5.
 pub use scoring::utc_year; // App change (LD-136) 8.
+pub use scoring::REFERENCE_YEAR; // App change (LD-136) 11.
 use time_estimates::CrackTimes;
 
 pub use crate::matching::Match;
@@ -181,7 +188,7 @@ pub fn zxcvbn(password: &str, user_inputs: &[&str]) -> Entropy {
             .collect();
 
         let matches = matching::omnimatch(&password, &sanitized_inputs);
-        scoring::most_guessable_match_sequence(&password, &matches, false)
+        scoring::most_guessable_match_sequence(&password, &matches, false, *REFERENCE_YEAR)
     });
     let (crack_times, score) = time_estimates::estimate_attack_times(result.guesses);
     let feedback = feedback::get_feedback(score, &result.sequence);

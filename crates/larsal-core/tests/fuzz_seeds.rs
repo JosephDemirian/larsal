@@ -9,7 +9,9 @@
 //! Seed format (see fuzz/fuzz_targets/references.rs): the text, then
 //! records separated by 0x1E, each an entry byte, a field code and a value.
 
-mod common;
+#[allow(dead_code)]
+#[path = "common/ico.rs"]
+mod ico;
 
 use std::path::PathBuf;
 
@@ -131,12 +133,12 @@ fn write_icon_seeds() {
             .iter()
             .map(|&s| [10, 20, 30, 255].repeat((s * s) as usize))
             .collect();
-        let images: Vec<common::ico::Image> = sizes
+        let images: Vec<ico::Image> = sizes
             .iter()
             .zip(&pixels)
             .map(|(&s, p)| (s, s, p.as_slice()))
             .collect();
-        common::ico::ico(&images)
+        ico::ico(&images)
     };
     for (i, sizes) in [&[16u32][..], &[16, 32][..], &[128][..]].iter().enumerate() {
         std::fs::write(dir.join(format!("seed-ico-{i}")), ico(sizes)).unwrap();

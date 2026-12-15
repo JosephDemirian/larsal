@@ -8,6 +8,10 @@
 //             and the later visits up to an open vault, every refusal and
 //             every order, what memory holds after each call, and no secret
 //             in any reply. Its SIGNED line is for the native check.
+//   browse    E20-S8b's four operations on the release vault.wasm, after a
+//             sign-in by the kit: every call of browse.json gives the native
+//             operation's status and bytes, FEA-01's queries among them; what
+//             a value leaves in memory; the times on 10,000 entries.
 //   selftest  the jsc build: known answers, the listing against the native
 //             one entry by entry, vault_open's statuses, a failing random
 //             import, T26's values, T27c's residue and T27d's depth.
@@ -104,7 +108,7 @@ function json(name) { return JSON.parse(readFile(fixtures + "/" + name)); }
 // it (0: none).
 const rng = { fail: false, failAt: 0, queue: [], lens: [], state: 0x2545f491 };
 let inst = null;
-let nowMs = 0;
+let nowMs = 0; // null: the real clock
 function memory() { return new Uint8Array(inst.exports.memory.buffer); }
 function random(ptr, len) {
     ptr >>>= 0; len >>>= 0;
@@ -128,8 +132,9 @@ function random(ptr, len) {
 const imports = {
     larsal: {
         random,
-        now_ms: () => nowMs,
-        zone_offset: (ms) => 0,
+        now_ms: () => nowMs === null ? Date.now() : nowMs,
+        // As the page gives it (WEB-01.3); web-jsc.sh sets the zone to Berlin.
+        zone_offset: (ms) => -60 * new Date(ms).getTimezoneOffset(),
     },
 };
 const module = new WebAssembly.Module(readFile(wasmPath, "binary"));
@@ -180,13 +185,15 @@ function openInput(name, password) {
 
 // ---- abi ------------------------------------------------------------------
 const RELEASE_IMPORTS = ["larsal.now_ms:function", "larsal.random:function", "larsal.zone_offset:function"];
-// WEB-01.3's fixed exports, E20-S3's operations and E20-S7's (the rest of the
-// table comes with E20-S8b and E20-S9).
+// WEB-01.3's fixed exports and the operations of E20-S3, E20-S7 and E20-S8b
+// (the rest of the table comes with E20-S9).
 const RELEASE_EXPORTS = ["alloc:function", "free:function", "lock:function", "memory:memory",
     "reply_free:function", "reply_len:function", "reply_ptr:function", "vault_open:function",
     "vault_tree:function"].concat(["account_unlock:function", "compare_code:function",
     "compare_commit:function", "device_sign:function", "kit_read:function", "passkey_key:function",
-    "recovery_sign:function", "seal_open:function", "signin_key:function"]).sort();
+    "recovery_sign:function", "seal_open:function", "signin_key:function"]).concat([
+    "vault_search:function", "entry_detail:function", "entry_value:function",
+    "otp_code:function"]).sort();
 
 function abi() {
     const im = WebAssembly.Module.imports(module).map((i) => i.module + "." + i.name + ":" + i.kind).sort();
@@ -198,6 +205,9 @@ function abi() {
     fresh();
     check(call("vault_tree", null).status === 7, "vault_tree with no open vault: 7");
     check(call("vault_open", ["a"]).status === 7, "vault_open with no account (no account_unlock yet): 7");
+    for (const [op, input] of [["vault_search", ["a"]], ["entry_detail", ["0".repeat(32)]], ["entry_value", ["0".repeat(32), "Password"]], ["otp_code", ["0".repeat(32)]]]) {
+        check(call(op, input).status === 7, op + " with no open vault: 7");
+    }
     check(call("lock", null).status === 0, "lock: 0");
     check(call("lock", ["x"]).status === 1, "lock with an input: 1");
     check(inst.exports.alloc(0) === 0, "alloc(0) is 0");
@@ -285,6 +295,13 @@ function kats() {
     const ct0 = unhex(e0.ct);
     const record = call("st_seal_record", [ikmE, pkR, info, unhex(e0.aad), pt]);
     check(record.status === 0 && equal(record.reply, concat(encV, ct0)), "e20_s3_r2_3 hybrid HPKE record: wasm's seal of encryptions[0] with its aad (" + JSON.stringify(text(unhex(e0.aad))) + ") and ikmE gives the record's enc and its " + ct0.length + "-byte ct byte for byte");
+    // E20-S8b, WEB-01 T12: FEA-05's estimate, bit for bit the native one, in
+    // this UTC year and in 2040.
+    for (const [password, at, bits] of json("browse.json").bits) {
+        nowMs = at * 1000;
+        const r = call("st_bits", [password]);
+        check(r.status === 0 && hex(r.reply) === bits, "e20_s8b the estimate of " + password + " in " + new Date(nowMs).getUTCFullYear() + ": " + hex(r.reply) + " (native " + bits + ")");
+    }
     const a = acvp();
     rng.queue.push(concat(a.seed, new Uint8Array(32).fill(7)));
     const id = call("st_identity_keypair", null);
@@ -306,7 +323,7 @@ function listing(name, start = () => { fresh(); setAccount(); }) {
     let same = got.entries.length === want.entries.length && got.groups.length === want.groups.length;
     for (let i = 0; same && i < want.groups.length; i++) {
         const g = got.groups[i], w = want.groups[i];
-        same = g.id === w[0] && g.name === w[1] && g.parent === w[2];
+        same = g.id === w[0] && g.name === w[1] && g.parent === w[2] && g.icon === w[3];
         if (!same) print("  group " + i + " differs: " + JSON.stringify(g) + " vs " + JSON.stringify(w));
     }
     for (let i = 0; same && i < want.entries.length; i++) {
@@ -393,9 +410,11 @@ const EXPORT_DRAWS = {
     compare_commit: "ops::signin::compare_commit -> pq::xwing_keypair: random::bytes(32) (the one-request seed); then compare::Committer::new: random::bytes(32) (n_C)",
     account_unlock: "ops::signin::account_unlock -> unlock::bound -> account::check_kem_binding -> pq::check_public: bridge::Secret::generate (random::bytes(32), the X25519 check of the record's key); then unlock::pinned -> account::pins_match -> pq::check_public: the same",
     device_sign: "ops::signin::device_sign -> pq::composite_sign -> sign_with: random::bytes(32)",
+    // E20-S8b's operations.
+    vault_search: null, entry_detail: null, entry_value: null, otp_code: null,
     // The jsc build's seams (selftest.rs).
     st_account: null, st_ceiling: null, st_crypto_selftest: null, st_ed25519: null, st_gcm: null,
-    st_xwing_public: null,
+    st_xwing_public: null, st_bits: null,
     st_seal: "selftest::seal -> " + SEAL_PATH,
     st_seal_record: "selftest::seal_record -> pq::seal_scripted -> public_key: bridge::Secret::generate (random::bytes(32)); its 64 encapsulation bytes are an input",
     st_open: null,
@@ -439,6 +458,11 @@ function exportCases() {
     const after = (...ops) => () => { for (const op of ops) if (step(op).status !== 0) throw new Error("setup " + op); };
     const fixed = (f) => () => { f(); return { status: 0, reply: null }; };
     const ex = () => inst.exports;
+    // The first entry `pick` takes of the open demo vault, with `rest`.
+    const entry = (name, pick, ...rest) => () => {
+        setup("vault_open", openInput(name).input)();
+        return [JSON.parse(text(call("vault_tree", null).reply)).entries.find(pick).id, ...rest];
+    };
     return {
         alloc: [["alloc(16)", none, fixed(() => ex().free(ex().alloc(16), 16)), []]],
         free: [["free(alloc(16))", none, fixed(() => ex().free(ex().alloc(16), 16)), []]],
@@ -448,6 +472,10 @@ function exportCases() {
         vault_open: READ_DRAWS.map(([name, lens]) => [name, none, openInput(name).input, lens, ["vault_tree", null]]),
         vault_tree: [["after an open", setup("vault_open", openInput("draw-none").input), null, []]],
         lock: [["no input", none, null, []]],
+        vault_search: [["after an open", setup("vault_open", openInput("draw-none").input), ["demo is:weak"], []]],
+        entry_detail: [["after an open", entry("draw-none", () => true), undefined, []]],
+        entry_value: [["a password", entry("personal", () => true, "Password"), undefined, []]],
+        otp_code: [["an entry with a code", entry("personal", (e) => e.code), undefined, []]],
         kit_read: [["the demo kit", none, opInput("kit_read"), []]],
         recovery_sign: [["after kit_read", after("kit_read"), opInput("recovery_sign"), []]],
         passkey_key: [["vector 16.2", none, opInput("passkey_key"), []]],
@@ -463,6 +491,7 @@ function exportCases() {
         st_ed25519: [["RFC 8032 vector 1", none, [unhex(RFC8032[0][0]), new Uint8Array(0)], []]],
         st_gcm: [["CRY-04.13 vector 3", none, [unhex(GCM_SPEC[2][0]), unhex(GCM_SPEC[2][1]), new Uint8Array(0), unhex(GCM_SPEC[2][2])], []]],
         st_xwing_public: [["a seed", none, [new Uint8Array(32).fill(1)], []]],
+        st_bits: [["a password", none, ["summer2019"], []]],
         st_seal: [["to a public key", none, [pk, "i", "demo"], [32, 64]]],
         st_seal_record: [["the HPKE record", none, [unhex(rec.ikmE), unhex(rec.pkRm), unhex(rec.info), unhex(rec.encryptions[0].aad), unhex(rec.encryptions[0].pt)], [32]]],
         st_open: [["a value sealed to a seed", () => { const r = call("st_seal", [pk, "i", "demo"]).reply; return [new Uint8Array(32).fill(1), r.slice(0, 1120), "i", r.slice(1120)]; }, undefined, []]],
@@ -575,7 +604,8 @@ function painted(f) {
     return { status, depth: mark - low, low, mark };
 }
 
-// `depths`: those of E20-S7's operations (signinT25), checked with these.
+// `depths`: those of the operations themselves (signinT25, browseT25),
+// checked with these.
 function t25(wipe, depths) {
     fresh();
     nowMs = 0;
@@ -1139,21 +1169,207 @@ function unlockCap() {
     check(step("account_unlock").status === 0, "e20_s7 account_unlock with its memory back: 0");
 }
 
+// ---- E20-S8b: search, the entry view, values and codes (WEB-01.11 to .15) ----
+// Mode browse, on the release vault.wasm: no seam. browse.json
+// (tests/web_open.rs) holds an account, and each call with the status and the
+// reply the same operation gave natively on the same vault.
+function browse() {
+    const b = demo = json("browse.json");
+    const signIn = () => steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+    const names = [...new Set(b.cases.map(([vault]) => vault))];
+    check(names.join() === "s1,s2,kept,deep,flags,slow", "e20_s8b the vaults: " + names);
+    for (const name of names) {
+        listing("browse-" + name, signIn);
+        const done = {}, hidden = b.withheld[name];
+        let wrong = 0, shown = 0, scanned = 0;
+        for (const [, op, input, at, status, reply] of b.cases.filter(([vault]) => vault === name)) {
+            nowMs = at * 1000;
+            const r = call(op, input);
+            done[op] = (done[op] || 0) + 1;
+            // WEB-01.5, C7: no reply but a value's or a code's holds a value
+            // the view hides (its own flag, the vault's flag, the Password
+            // always), a one-time password field or an attachment's bytes,
+            // by the rule the fixture writes out, not by the native replies.
+            if (r.status === 0 && op !== "entry_value" && op !== "otp_code") {
+                scanned++;
+                const body = text(r.reply);
+                for (const s of hidden) {
+                    const [kind, val] = [s.slice(0, 3), s.slice(4)];
+                    if (kind === "raw" ? count(r.reply, unhex(val)) > 0 : body.includes(val)) {
+                        shown++;
+                        print("  " + op + " " + JSON.stringify(input).slice(0, 80) + " holds a hidden " + kind + " value (demo data): " + val.slice(0, 64));
+                    }
+                }
+            }
+            if (r.status === status && (r.reply === null ? null : hex(r.reply)) === reply) continue;
+            wrong++;
+            print("  " + op + " " + JSON.stringify(input).slice(0, 160) + " differs: status " + r.status + " (native " + status + "), " + (r.reply && text(r.reply).slice(0, 300)) + " (native " + (reply && text(unhex(reply)).slice(0, 300)) + ")");
+        }
+        check(wrong === 0, "e20_s8b " + name + ": every reply is the native operation's, byte for byte: " + JSON.stringify(done));
+        check(scanned > 0 && shown === 0, "e20_s8b " + name + ": none of " + hidden.length + " hidden values (raw, hex, base64) in any of " + scanned + " replies but entry_value's and otp_code's");
+    }
+    const holding = names.filter((n) => b.withheld[n].length > 0).join();
+    check(holding === "s1,kept,flags,slow", "e20_s8b the vaults with hidden values of 8 bytes or more (s2's one Password has 7, deep has none): " + holding);
+    valuesLeave(signIn);
+    weakLeaves(signIn);
+    browseTimes(signIn);
+}
+
+// WEB-01.4, WEB-01.5: a value is in memory once more while its reply is held,
+// and not after reply_free; the vault keeps its own copy until the lock.
+function valuesLeave(signIn) {
+    signIn();
+    const { v, input } = openInput("browse-kept");
+    // Its values as bytes, with how often each stands in the module's own
+    // data: a reference's name, as {DT_SIMPLE}, is also a word of the code.
+    const raw = v.secrets.filter((s) => s.startsWith("raw:")).map((s) => unhex(s.slice(4)));
+    const own = raw.map((s) => count(whole(), s));
+    const more = () => raw.filter((s, i) => count(whole(), s) > own[i]);
+    check(call("vault_open", input).status === 0, "e20_s8b the vault of the passkeys, codes and SSH key opens");
+    const id = (n) => n.repeat(16), ex = inst.exports;
+    const held = (what, op, list, value, kept) => {
+        const needle = utf8(value), before = count(whole(), needle), bytes = fields(list);
+        const ptr = ex.alloc(bytes.length) >>> 0;
+        new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+        const status = ex[op](ptr, bytes.length), during = count(whole(), needle);
+        ex.reply_free();
+        const after = count(whole(), needle);
+        check(status === 0 && before === kept && during === kept + 1 && after === kept, "e20_s8b " + what + ": " + before + " times in memory, " + during + " while the reply is held, " + after + " after reply_free (want " + kept + ", " + (kept + 1) + ", " + kept + ")");
+    };
+    nowMs = 59000;
+    held("a stored password", "entry_value", [id("3a"), "Password"], "demo-ssh-pass", 1);
+    held("a password its reference changes", "entry_value", [id("3c"), "Password"], "DEMO-SSH-PASS", 0);
+    held("a code through {TOTP}", "entry_value", [id("3c"), "Code"], "287082", 0);
+    held("a code", "otp_code", [id("34")], "287082", 0);
+    // A search of the passwords and their rating leave no more than was there.
+    for (const query of ["pw:demo-ssh", "*pw:^demo", "is:weak"]) {
+        const r = call("vault_search", [query]);
+        const ssh = count(whole(), utf8("demo-ssh-pass")), back = count(whole(), utf8("ssap-hss-omed"));
+        check(r.status === 0 && text(r.reply).includes(id("3a")) && ssh === 1 && back === 0, "e20_s8b after " + query + ", which finds it: the password " + ssh + " time in memory, backwards " + back);
+    }
+    // All but the note with a U+007F, which no vault file keeps (FMT-12.25).
+    const there = more().length;
+    check(call("lock", null).status === 0, "e20_s8b lock");
+    const left = more();
+    check(raw.length > 30 && there >= raw.length - 1 && left.length === 0, "e20_s8b " + raw.length + " values of the vault, " + there + " in memory before the lock, " + left.length + " after it" + (left.length ? ": " + left.map((s) => text(s).slice(0, 40)) : ""));
+}
+
+// C2-F2, LD-133 on wasm32: vault.wasm's zeroing allocator wipes every block
+// Rust frees, so is:weak's plain copies of a password (zxcvbn's lower-cased,
+// reversed and l33t copies and its tokens) leave nothing in linear memory.
+// Counted by 10-byte windows of six passwords of 100 characters, and of their
+// reverses, since the allocator writes its own words over the first bytes of
+// a freed block: none before the open; after it, one copy of each password,
+// the vault's own; as many after is:weak and after a search of the passwords;
+// none once another vault opens in its place, and none after the lock.
+function weakLeaves(signIn) {
+    signIn();
+    const { v, input } = openInput("browse-slow");
+    const slow = v.secrets.filter((s) => s.startsWith("raw:") && s.length === 4 + 200).map((s) => text(unhex(s.slice(4))));
+    const windows = new Set();
+    for (const p of slow) for (let i = 0; i + 10 <= p.length; i++) windows.add(p.slice(i, i + 10));
+    const forward = [...windows].map(utf8), back = [...windows].map((w) => utf8(w.split("").reverse().join("")));
+    const sum = (list) => { const m = whole(); return list.reduce((n, w) => n + count(m, w), 0); };
+    const left = () => [sum(forward), sum(back)];
+    const one = slow.length * (100 - 10 + 1);
+    const seen = { before: left() };
+    check(call("vault_open", input).status === 0, "e20_s8b the vault of the six slow passwords opens");
+    seen.open = left();
+    nowMs = 0;
+    const weak = call("vault_search", ["is:weak"]);
+    seen.weak = left();
+    const regex = call("vault_search", ["*pw:^4@8"]);
+    seen.regex = left();
+    check(call("vault_open", openInput("browse-kept").input).status === 0, "e20_s8b another vault opens in its place");
+    seen.switched = left();
+    check(call("lock", null).status === 0, "e20_s8b lock");
+    seen.locked = left();
+    print("WINDOWS " + JSON.stringify(seen));
+    const none = (n) => n[0] === 0 && n[1] === 0;
+    check(slow.length === 6 && windows.size > 0 && none(seen.before) && seen.open[0] === one && seen.open[1] === 0, "e20_s8b " + windows.size + " windows of 10 bytes of the six passwords: none before the open, " + seen.open[0] + " after it (one copy of each: " + one + "), " + seen.open[1] + " reversed");
+    check(weak.status === 0 && regex.status === 0 && seen.weak[0] === one && seen.weak[1] === 0 && seen.regex[0] === one && seen.regex[1] === 0, "e20_s8b after is:weak, which rates all six, and after *pw:^4@8: " + seen.weak + " and " + seen.regex + " (want " + one + ",0)");
+    check(none(seen.switched) && none(seen.locked), "e20_s8b no window once another vault opens in its place (" + seen.switched + ") and after the lock (" + seen.locked + ")");
+}
+
+// WEB-01 T25 for these four, on the jsc build: the depth of the deepest call
+// of each, of all in browse.json, for T27d.
+function browseT25() {
+    const b = demo = json("browse.json"), depths = {};
+    let open = "";
+    for (const [vault, op, input, at] of b.cases) {
+        if (vault !== open) {
+            steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+            check(call("vault_open", openInput("browse-" + vault).input).status === 0, "e20_s8b T25 " + vault + " opens");
+            open = vault;
+        }
+        nowMs = at * 1000;
+        const p = painted(() => call(op, input).status);
+        if (!depths[op] || depths[op].depth < p.depth) depths[op] = { ...p, input };
+    }
+    for (const [op, d] of Object.entries(depths)) print("DEEPEST " + op + " " + d.depth + " " + JSON.stringify(d.input).slice(0, 80));
+    check(Object.keys(depths).sort().join() === "entry_detail,entry_value,otp_code,vault_search,vault_tree", "e20_s8b T25 the operations: " + Object.keys(depths));
+    return depths;
+}
+
+// WEB-01.2 and FEA-01.34: every call is synchronous, so the page stands still
+// for these times. Printed for the report; only the replies are checked.
+function browseTimes(signIn) {
+    listing("browse-big", signIn);
+    const timed = (what, op, list) => {
+        const runs = [1, 2, 3].map(() => {
+            const t0 = preciseTime(), r = call(op, list);
+            if (r.status !== 0) throw new Error(op + " gives status " + r.status);
+            timed.reply = r.reply;
+            return +((preciseTime() - t0) * 1000).toFixed(1);
+        });
+        print("TIME " + what + " ms " + JSON.stringify(runs));
+        return text(timed.reply);
+    };
+    const tree = JSON.parse(timed("10,000 entries, vault_tree", "vault_tree", null));
+    check(tree.entries.length === 10000, "e20_s8b 10,000 entries in the tree");
+    const all = JSON.parse(timed("10,000 entries, *", "vault_search", ["*"]));
+    check(all.ids.length === 10000, "e20_s8b * finds them all");
+    timed("10,000 entries, a word", "vault_search", ["entry"]);
+    timed("10,000 entries, is:weak (the first run rates them all)", "vault_search", ["is:weak"]);
+    timed("10,000 entries, FEA-01 T64's query", "vault_search", ["user:alex -tag:work *n:\\d{4} is:weak g:/Vault"]);
+    timed("10,000 entries, the last one's entry_detail", "entry_detail", [tree.entries[9999].id]);
+    timed("10,000 entries, the last one's entry_value", "entry_value", [tree.entries[9999].id, "Password"]);
+    listing("browse-deep", signIn);
+    timed("FEA-01.32, *t:(a+)+$ on 40 letters and a !", "vault_search", ["*t:(a+)+$"]);
+
+    // The slowest passwords known (LD-137), with a clock that runs: the rating
+    // comes in steps, so no call holds the page for much over one estimate.
+    listing("browse-slow", signIn);
+    nowMs = null;
+    const took = [];
+    let r;
+    do {
+        const t0 = preciseTime();
+        r = call("vault_search", ["is:weak"]);
+        took.push(Math.round((preciseTime() - t0) * 1000));
+    } while (r.status === 0 && JSON.parse(text(r.reply)).more && took.length < 100);
+    print("TIME six passwords of 100 l33t characters, is:weak, ms for each call " + JSON.stringify(took));
+    nowMs = 0;
+    const whole = call("vault_search", ["is:weak"]);
+    check(r.status === 0 && took.length > 1 && hex(r.reply) === hex(whole.reply) && !JSON.parse(text(r.reply)).more, "e20_s8b is:weak comes in " + took.length + " calls, the longest " + Math.max(...took) + " ms, and ends as one call that rates nothing does");
+}
+
 try {
     if (mode === "abi") abi();
     else if (mode === "signin") signin();
+    else if (mode === "browse") browse();
     else if (mode === "selftest") {
         kats();
         listing("personal");
         listing("rich");
         statuses();
         failingRandom();
-        t25(true, signinT25(true));
+        t25(true, { ...signinT25(true), ...browseT25() });
     } else if (mode === "kat") kats();
     else if (mode === "listing") { listing("personal"); listing("rich"); }
     else if (mode === "random") failingRandom();
-    else if (mode === "t25") t25(true, signinT25(true));
-    else if (mode === "nowipe") t25(false, signinT25(false));
+    else if (mode === "t25") t25(true, { ...signinT25(true), ...browseT25() });
+    else if (mode === "nowipe") t25(false, { ...signinT25(false), ...browseT25() });
     else if (mode === "t10cap") { t10cap(); unlockCap(); }
     else if (mode === "sweep") sweep();
     else if (mode === "time") timing();

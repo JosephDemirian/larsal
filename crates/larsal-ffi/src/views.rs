@@ -28,17 +28,21 @@ use larsal_core::refs;
 use larsal_core::search::{self, Options};
 use larsal_core::time::{Instant, Zone};
 use larsal_core::totp::{self, Problem};
+use larsal_core::view;
 use larsal_model::entry::STANDARD_FIELDS;
 use larsal_model::{Entry, Group, Icon, Time, Uuid, Vault};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+// The rules of the detail that the web vault follows too (larsal-core's view).
+pub(crate) use larsal_core::view::{
+    PASSKEY, has_passkey, has_totp_fields, is_protected, otp_field as is_totp_field,
+};
+
 /// The tag that marks a favorite (FEA-08.9). It shows as the star and in
 /// Favorites, never in the tag list or the chips.
 pub const FAVORITE: &str = "Favorite";
-/// Passkey fields start with this name (MOD-01.8, INT-04).
-pub(crate) const PASSKEY: &str = "KPEX_PASSKEY";
 /// The most ids one [`Session::codes`] call takes.
 const MAX_CODES: usize = 200;
 
@@ -639,32 +643,15 @@ pub(crate) fn is_favorite(e: &Entry) -> bool {
 /// The detail's and the editor's passkey row (INT-04.51), for an entry
 /// that has a passkey by INT-04.2's test.
 pub(crate) fn passkey(v: &Vault, e: &Entry) -> Option<PasskeyView> {
-    has_passkey(e).then(|| PasskeyView {
-        site: plain(e, "KPEX_PASSKEY_RELYING_PARTY"),
-        user: passkey_user(v, e),
+    view::passkey(v, e).map(|(site, user)| PasskeyView {
+        site: site.to_owned(),
+        user: user.to_owned(),
     })
 }
 
-/// The foreign user-name field's name (INT-04.4), from its stored bytes.
-fn foreign_user() -> &'static str {
-    core::str::from_utf8(&larsal_core::export::passkey::FOREIGN_USER).unwrap_or("")
-}
-
-/// INT-04.4: the passkey user name is the foreign field's when that field
-/// exists, else `KPEX_PASSKEY_USERNAME`'s; an empty one falls back to the
-/// entry's user name (LD-207: the vault's flag for UserName counts too).
+/// [`view::passkey_user`] (INT-04.4), as text of its own.
 pub(crate) fn passkey_user(v: &Vault, e: &Entry) -> String {
-    let name = if e.field(foreign_user()).is_some() {
-        foreign_user()
-    } else {
-        "KPEX_PASSKEY_USERNAME"
-    };
-    let user = plain(e, name);
-    if user.is_empty() {
-        plain_in(v, e, "UserName")
-    } else {
-        user
-    }
+    view::passkey_user(v, e).to_owned()
 }
 
 /// INT-04.46 (D-INT04-11): the fields Remove passkey deletes: every field
@@ -672,7 +659,7 @@ pub(crate) fn passkey_user(v: &Vault, e: &Entry) -> String {
 pub(crate) fn passkey_fields(e: &Entry) -> Vec<String> {
     e.fields()
         .map(|(n, _)| n)
-        .filter(|n| n.starts_with(PASSKEY) || *n == foreign_user())
+        .filter(|n| view::passkey_field(n))
         .map(str::to_owned)
         .collect()
 }
@@ -758,20 +745,6 @@ pub(crate) fn ssh_public_line(e: &Entry) -> Option<String> {
     ssh_public(e)?.line
 }
 
-/// The fields that hold one-time password settings are there (rows; the
-/// detail and [`Session::codes`] parse them, FEA-04.6).
-pub(crate) fn has_totp_fields(e: &Entry) -> bool {
-    let filled = |n: &str| e.field(n).is_some_and(|f| !f.value.is_empty());
-    e.field(totp::SETTINGS).is_some() || filled(totp::OTP) || filled(totp::FORM_T[0])
-}
-
-/// INT-04.2: an entry has a passkey when one of its field names starts
-/// with [`PASSKEY`] (case-sensitive); the foreign user-name field alone
-/// does not count.
-pub(crate) fn has_passkey(e: &Entry) -> bool {
-    e.fields().any(|(n, _)| n.starts_with(PASSKEY))
-}
-
 fn kind(e: &Entry) -> EntryKind {
     let wifi = e.field("Security").is_some_and(|f| {
         let v = f.value.expose().trim_start().to_ascii_uppercase();
@@ -803,15 +776,6 @@ pub(crate) fn live(vault: &Vault) -> Vec<&Entry> {
     let mut out = Vec::new();
     live_under(&vault.root, larsal_core::recycle::bin_id(vault), &mut out);
     out
-}
-
-/// The one-time password fields: never in a view (FEA-04.1).
-pub(crate) fn is_totp_field(name: &str) -> bool {
-    name == totp::OTP
-        || name == totp::SEED
-        || name == totp::SETTINGS
-        || totp::FORM_T.contains(&name)
-        || name.starts_with("TimeOtp-")
 }
 
 pub(crate) fn now() -> Time {
@@ -865,28 +829,14 @@ pub(crate) fn icon_number(icon: Icon) -> i32 {
     }
 }
 
-/// Hidden from the screen until Show (MOD-01.7, LD-207): the field's own
-/// protected flag, or the vault's flag for a standard field (as larsal-core
-/// `refs` masks).
-pub(crate) fn is_protected(v: &Vault, name: &str, f: &larsal_model::Field) -> bool {
-    f.protected || v.meta.memory_protection.for_field(name)
-}
-
-/// A field's value when not protected by [`is_protected`]; empty otherwise.
+/// [`view::shown`] as text of its own; empty for a hidden field.
 pub(crate) fn plain_in(v: &Vault, e: &Entry, name: &str) -> String {
-    match e.field(name) {
-        Some(f) if !is_protected(v, name, f) => f.value.expose().to_owned(),
-        _ => String::new(),
-    }
+    view::shown(v, e, name).unwrap_or_default().to_owned()
 }
 
-/// A field's value when its own flag is off; empty otherwise. Only for
-/// fields the vault flags never cover; standard fields use [`plain_in`].
+/// [`view::plain`] as text of its own.
 pub(crate) fn plain(e: &Entry, name: &str) -> String {
-    match e.field(name) {
-        Some(f) if !f.protected => f.value.expose().to_owned(),
-        _ => String::new(),
-    }
+    view::plain(e, name).to_owned()
 }
 
 /// The host of a URL as the mockup shows it, or the text itself.
@@ -1143,40 +1093,26 @@ fn detail_of(vault: &Vault, id: &str, rated: &Rated) -> Result<EntryDetail, Lars
     let mut chain = Vec::new();
     let e = find(&vault.root, uuid, &mut chain).ok_or(LarsalError::UnknownEntry)?;
     let bin = larsal_core::recycle::bin_id(vault);
-    let field = |name: &str, kind: FieldKind, f: &larsal_model::Field| FieldView {
-        name: name.to_owned(),
-        kind,
-        value: if is_protected(vault, name, f) {
-            String::new()
-        } else {
-            f.value.expose().to_owned()
-        },
-        protected: is_protected(vault, name, f),
-    };
-    let mut fields = Vec::new();
-    // FEA-10.1: a protected title is not in the head, so it is a row with its action.
-    if let Some(f) = e
-        .field("Title")
-        .filter(|f| !f.value.is_empty() && is_protected(vault, "Title", f))
-    {
-        fields.push(field("Title", FieldKind::Title, f));
-    }
-    for (name, kind) in [
-        ("UserName", FieldKind::UserName),
-        ("Password", FieldKind::Password),
-        ("URL", FieldKind::Url),
-        ("Notes", FieldKind::Notes),
-    ] {
-        if let Some(f) = e.field(name).filter(|f| !f.value.is_empty()) {
-            fields.push(field(name, kind, f));
-        }
-    }
-    // MOD-01.8: passkey fields are left out of the detail view.
-    for (name, f) in e.fields() {
-        if !STANDARD_FIELDS.contains(&name) && !is_totp_field(name) && !name.starts_with(PASSKEY) {
-            fields.push(field(name, FieldKind::Custom, f));
-        }
-    }
+    let fields = view::fields(vault, e)
+        .into_iter()
+        .map(|(name, f)| FieldView {
+            name: name.to_owned(),
+            kind: match name {
+                "Title" => FieldKind::Title,
+                "UserName" => FieldKind::UserName,
+                "Password" => FieldKind::Password,
+                "URL" => FieldKind::Url,
+                "Notes" => FieldKind::Notes,
+                _ => FieldKind::Custom,
+            },
+            value: if is_protected(vault, name, f) {
+                String::new()
+            } else {
+                f.value.expose().to_owned()
+            },
+            protected: is_protected(vault, name, f),
+        })
+        .collect();
     let in_bin = chain.iter().any(|g| Some(g.uuid) == bin);
     let parent = chain.last().copied().unwrap_or(&vault.root);
     let deleted_from = e
@@ -1536,5 +1472,33 @@ mod tests {
         assert_eq!(host("ssh://203.0.113.10"), "203.0.113.10");
         assert_eq!(host("example.com/path"), "example.com");
         assert_eq!(host("cmd://"), "cmd://");
+    }
+
+    /// F-272 (MOD-12.16), C1-F8: a Password stored without a flag of its
+    /// own, in a vault whose ProtectPassword is off, reaches Swift with no
+    /// text, protected, as larsal-core's view and the web's say.
+    #[test]
+    fn f272_a_password_the_vault_does_not_flag_has_no_text() {
+        let mut root = Group::new(Uuid([1; 16]), "Demo".into(), Time::default());
+        let mut e = Entry::new(Uuid([2; 16]), Time::default());
+        let plain = |text: &str| larsal_model::Field {
+            value: larsal_crypto::secret::SecretString::new(text.into()),
+            protected: false,
+        };
+        e.set_field("Password".into(), plain("demo-plain-pass"));
+        e.set_field("Answer".into(), plain("demo-answer"));
+        root.entries.push(e);
+        let mut v = Vault::new(root, Time::default());
+        v.meta.memory_protection.password = false;
+        let d = detail_of(&v, &hex(Uuid([2; 16])), &Rated::default()).unwrap();
+        let shown: Vec<(&str, &str, bool)> = d
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.value.as_str(), f.protected))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Password", "", true), ("Answer", "demo-answer", false)]
+        );
     }
 }

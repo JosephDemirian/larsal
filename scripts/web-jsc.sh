@@ -21,6 +21,8 @@
 #   scripts/web-jsc.sh signin           E20-S7's operations on release.wasm:
 #       both adds, the later visits, every refusal, the memory after each
 #       call; then the native check of the two signatures it made
+#   scripts/web-jsc.sh browse           E20-S8b's operations on release.wasm
+#       against the native ones, call by call, and what they leave in memory
 #   scripts/web-jsc.sh selftest [work]  the jsc build's checks; [work] is the
 #       JSON of the work's stack depths from a copy built without the wipe
 #       (T25: the `nowipe` mode on that copy prints it as its WORK line)
@@ -77,7 +79,8 @@ wasm() {
 run_jsc() {
   local mode=$1 wasm=$2 log
   shift 2
-  log=$("$jsc" crates/larsal-web/tests/jsc/harness.js -- "$mode" "$wasm" "$fixtures" "$PWD" "$@" 2>&1) || true
+  # The zone of the browse fixtures, which the zone_offset import reads.
+  log=$(TZ=Europe/Berlin "$jsc" crates/larsal-web/tests/jsc/harness.js -- "$mode" "$wasm" "$fixtures" "$PWD" "$@" 2>&1) || true
   printf '%s\n' "$log"
   [ "$(printf '%s\n' "$log" | tail -n 1)" = "RESULT PASS" ]
 }
@@ -101,6 +104,7 @@ case ${1:-} in
   fixtures)
     native e20_s3_jsc_fixtures
     native e20_s7_jsc_fixtures
+    native e20_s8b_jsc_fixtures
     ;;
   abi) run_jsc abi "${LARSAL_WEB_WASM:-$out/release.wasm}" ;;
   signin)
@@ -108,6 +112,7 @@ case ${1:-} in
     sed -n 's/^SIGNED //p' "$out/signin.log" >"$fixtures/signed.json"
     native e20_s7_jsc_signatures
     ;;
+  browse) run_jsc browse "${LARSAL_WEB_WASM:-$out/release.wasm}" ;;
   t10cap) run_jsc t10cap "${LARSAL_WEB_WASM:-$out/selftest-192m.wasm}" ;;
   selftest | kat | listing | random | t25 | nowipe | sweep | time)
     mode=$1
@@ -115,7 +120,7 @@ case ${1:-} in
     run_jsc "$mode" "${LARSAL_WEB_WASM:-$out/selftest.wasm}" "$@"
     ;;
   *)
-    sed -n '2,40p' "$0"
+    sed -n '2,42p' "$0"
     exit 2
     ;;
 esac

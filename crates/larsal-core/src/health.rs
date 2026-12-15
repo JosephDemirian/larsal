@@ -64,9 +64,19 @@ pub fn bits_with(estimator: Estimator<'_>, password: &str, inputs: &[&str]) -> f
 /// log2 of its guesses, a repeat its base priced the same way plus log2 of
 /// the repeat count (LD-139), and a character outside a match log2(N), N
 /// from the classes of the text. No penalty per match. The same input
-/// always gives the same E (LD-136).
+/// always gives the same E (LD-136). Dates and years count from the UTC year
+/// of the system clock; a wasm32 build has none and calls
+/// [`zxcvbn_bits_in`] (LD-866).
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn zxcvbn_bits(password: &str, inputs: &[&str]) -> f64 {
+    zxcvbn_bits_in(password, inputs, *zxcvbn::REFERENCE_YEAR)
+}
+
+/// The estimate of `zxcvbn_bits` with `year` as the year its dates and years
+/// count from (LD-136 change 11, LD-866). Reads no clock.
+#[must_use]
+pub fn zxcvbn_bits_in(password: &str, inputs: &[&str], year: i32) -> f64 {
     let head = match password.char_indices().nth(CRATE_CHARS) {
         Some((at, _)) => password.get(..at).unwrap_or(password),
         None => password,
@@ -99,7 +109,7 @@ pub fn zxcvbn_bits(password: &str, inputs: &[&str]) -> f64 {
             }
         }
     }
-    let e = cover(head, &ranked, char_bits(head));
+    let e = cover(head, &ranked, char_bits(head), year);
     for (key, _) in ranked.drain() {
         drop(SecretString::new(key));
     }
@@ -140,11 +150,11 @@ fn char_bits(text: &str) -> f64 {
 
 /// LD-140: the smallest sum over every cover of `text` (one dynamic program
 /// over end positions; ties keep the first found, so it is deterministic).
-fn cover(text: &str, ranked: &HashMap<String, usize>, per_char: f64) -> f64 {
-    cover_path(text, ranked, per_char).0
+fn cover(text: &str, ranked: &HashMap<String, usize>, per_char: f64, year: i32) -> f64 {
+    cover_path(text, ranked, per_char, year).0
 }
 
-/// One part of the cover [`zxcvbn_bits`] picks: characters `start..end`
+/// One part of the cover [`zxcvbn_bits_in`] picks: characters `start..end`
 /// (character indices), what covers them and the bits they cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
@@ -163,13 +173,15 @@ pub struct Part {
 /// password order, neighbouring single characters joined into one
 /// `bruteforce` part; the bits add up to its E (the command line's
 /// `estimate -a`, INT-10.33). Only the first 100 characters are covered.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn zxcvbn_parts(password: &str) -> Vec<Part> {
     let head = match password.char_indices().nth(CRATE_CHARS) {
         Some((at, _)) => password.get(..at).unwrap_or(password),
         None => password,
     };
-    let mut parts = cover_path(head, &HashMap::new(), char_bits(head)).1;
+    let year = *zxcvbn::REFERENCE_YEAR;
+    let mut parts = cover_path(head, &HashMap::new(), char_bits(head), year).1;
     parts.dedup_by(|b, a| {
         let join = a.kind == "bruteforce" && b.kind == "bruteforce" && a.end == b.start;
         if join {
@@ -194,7 +206,12 @@ fn kind(p: &MatchPattern) -> &'static str {
 }
 
 /// [`cover`] with the parts of the cheapest cover, in order.
-fn cover_path(text: &str, ranked: &HashMap<String, usize>, per_char: f64) -> (f64, Vec<Part>) {
+fn cover_path(
+    text: &str,
+    ranked: &HashMap<String, usize>,
+    per_char: f64,
+    year: i32,
+) -> (f64, Vec<Part>) {
     let len = text.chars().count();
     // ends[k]: (start, cost, kind) of every way to cover characters start..k.
     let mut ends: Vec<Vec<(usize, f64, &'static str)>> = vec![Vec::new(); len.saturating_add(1)];
@@ -203,13 +220,13 @@ fn cover_path(text: &str, ranked: &HashMap<String, usize>, per_char: f64) -> (f6
             list.push((start, cost, k));
         }
     };
-    for mut m in zxcvbn::matching::omnimatch(text, ranked) {
+    for mut m in zxcvbn::matching::omnimatch_in(text, ranked, year) {
         if m.i > m.j || m.j >= len {
             continue;
         }
         let end = m.j.saturating_add(1);
         if let MatchPattern::Repeat(r) = &m.pattern {
-            let base = cover(&r.base_token, ranked, per_char);
+            let base = cover(&r.base_token, ranked, per_char, year);
             let count = r.repeat_count.max(1) as f64;
             add(end, m.i, base + count.log2(), "repeat");
             // LD-139: characters right after it that spell the start of the
@@ -231,7 +248,7 @@ fn cover_path(text: &str, ranked: &HashMap<String, usize>, per_char: f64) -> (f6
                 );
             }
         } else {
-            let guesses = zxcvbn::estimate_guesses(&mut m, text);
+            let guesses = zxcvbn::estimate_guesses(&mut m, text, year);
             add(end, m.i, guesses.max(1.0).log2(), kind(&m.pattern));
         }
     }
@@ -290,12 +307,13 @@ fn with_inputs<T>(entry: &Entry, f: impl FnOnce(&[&str]) -> T) -> T {
 
 /// E of `password` as a password of `entry` (LD-44 inputs), with Larsal's
 /// estimator. Fits `search::Strength` for `is:weak` (FEA-05.10).
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn entry_bits(password: &str, entry: &Entry) -> f64 {
     entry_bits_with(&zxcvbn_bits, password, entry)
 }
 
-/// [`entry_bits`] with any estimator.
+/// The estimate of `entry_bits` with any estimator.
 #[must_use]
 pub fn entry_bits_with(estimator: Estimator<'_>, password: &str, entry: &Entry) -> f64 {
     with_inputs(entry, |inputs| bits_with(estimator, password, inputs))
@@ -357,11 +375,28 @@ impl<'a> Ratings<'a> {
 
     /// Rates every live entry outside the recycle bin that has a password.
     pub fn fill(&self, vault: &Vault) {
+        let _ = self.fill_while(vault, || true);
+    }
+
+    /// [`Ratings::fill`] for as long as `go` says so; false when it stopped
+    /// before the end. `go` is asked before each estimate but the first, so
+    /// a call with a password left rates at least one, whatever `go` says.
+    /// For a caller with no other thread (the web vault): one estimate can
+    /// take half a second (LD-137), and what is rated stays rated for the
+    /// next call.
+    pub fn fill_while(&self, vault: &Vault, go: impl Fn() -> bool) -> bool {
+        let mut rated = false;
         for item in live_items(vault) {
-            if !item.e.value("Password").is_empty() {
-                let _ = self.stored(item.e);
+            if item.e.value("Password").is_empty() || self.cached(item.e).is_some() {
+                continue;
             }
+            if rated && !go() {
+                return false;
+            }
+            let _ = self.stored(item.e);
+            rated = true;
         }
+        true
     }
 
     /// Ratings that `cache` already holds, as [`Ratings::into_cache`] gave

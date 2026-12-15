@@ -7,7 +7,9 @@
 //! (R2-1) one file for each random draw of larsal-format's read path.
 //! E20-S7 adds the fixture of its sign-in operations, whose account is
 //! tests/demo's, and the check of the signatures they made under `jsc`.
-//! Demo data only.
+//! E20-S8b adds the fixture of its browse operations: calls on demo vaults,
+//! FEA-01's S1 and S2 with the card's own queries among them, with the
+//! replies the same operations give here. Demo data only.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,6 +18,8 @@
     clippy::arithmetic_side_effects
 )]
 
+use larsal_core::health::{Ratings, zxcvbn_bits, zxcvbn_bits_in};
+use larsal_core::search::{self, Options};
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::cipher::{self, Cipher};
 use larsal_crypto::kdf::{self, Host, KdfParams, SpeedRecord, Verdict};
@@ -29,12 +33,12 @@ use larsal_format::limits::Limits;
 use larsal_format::{Opened, Saved};
 use larsal_model::json::{Map, Value};
 use larsal_model::settings::{Argon2Kind, Kdf};
-use larsal_model::{Entry, Group, Icon, Time, Vault};
+use larsal_model::{Entry, Field, Group, Icon, Time, Vault};
 use larsal_proto::account::{AccountKeys as AccountKeysRecord, keypart_info, upload_message};
 use larsal_proto::approval;
 use larsal_proto::messages::{AccountId, Id, VaultId};
 use larsal_proto::signin::web_recovery_verify;
-use larsal_web::ops::{self, Account, Session, Status};
+use larsal_web::ops::{self, Account, Session, Status, browse};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -46,6 +50,12 @@ mod write_common;
 // E20-S7: the demo account of the sign-in operations.
 #[path = "demo/mod.rs"]
 mod signin;
+
+// E20-S8b: FEA-01's demo vaults and clock, and the browse pages' own vault.
+#[path = "demo/browse.rs"]
+mod browse_demo;
+#[path = "../../larsal-core/tests/common/mod.rs"]
+mod core_tests;
 
 /// The fixed time of every run, 2026-12-08T00:00:00Z.
 const NOW_MS: f64 = 1_796_688_000_000.0;
@@ -370,6 +380,82 @@ fn draw_docs() -> Vec<(&'static str, &'static str, String)> {
     ]
 }
 
+/// C1-F1, C1-F7: the document of a file another app wrote, which
+/// larsal-format's save never writes: ProtectTitle and ProtectUserName on,
+/// ProtectPassword off, and every value stored plain but one custom field's,
+/// under its own flag (field stream key `key`, from byte 0). Its titles and
+/// user names are hidden by the vault's flags alone and its passwords by
+/// F-272 alone (MOD-12.16).
+fn flags_doc(key: &[u8]) -> String {
+    use write_common::{doc, enc, entry, idt, s};
+    let flag =
+        |name: &str, on: bool| format!("<{name}>{}</{name}>", if on { "True" } else { "False" });
+    let meta = [
+        flag("ProtectTitle", true),
+        flag("ProtectUserName", true),
+        flag("ProtectPassword", false),
+        flag("ProtectURL", false),
+        flag("ProtectNotes", false),
+    ]
+    .concat();
+    let own = format!(
+        "<String><Key>Answer</Key><Value Protected=\"True\">{}</Value></String>",
+        enc(key, 0, b"demo-flag-answer")
+    );
+    // Every time given, so the native open and jsc's, each at its own
+    // clock, read the same entry.
+    let at = "2026-01-02T03:04:05Z";
+    let times = format!(
+        "<Times><CreationTime>{at}</CreationTime><LastModificationTime>{at}</LastModificationTime>\
+         <LastAccessTime>{at}</LastAccessTime><ExpiryTime>{at}</ExpiryTime><Expires>False</Expires>\
+         <UsageCount>0</UsageCount><LocationChanged>{at}</LocationChanged></Times>"
+    );
+    let first = [
+        s("Title", "Flagged title"),
+        s("UserName", "flagged-user"),
+        s("Password", "demo-plain-pass"),
+        s("URL", "https://flags.example"),
+        s("Notes", "A plain note"),
+        s("Shown", "a plain custom value"),
+        own,
+        times.clone(),
+    ]
+    .concat();
+    let second = [
+        s("Title", "Second flagged"),
+        s("UserName", "second-user"),
+        s("Password", "summer2019"),
+        times.clone(),
+    ]
+    .concat();
+    doc(
+        &format!("<MemoryProtection>{meta}</MemoryProtection>"),
+        &format!(
+            "<Group><UUID>{}</UUID><Name>Flags</Name>{times}{}{}</Group>",
+            idt(0x41),
+            entry(0x42, &first),
+            entry(0x43, &second)
+        ),
+    )
+}
+
+/// The forms of [`forms`] that `reply` holds: a `raw:` value as bytes, a
+/// `hex:` or `b64:` one as text.
+fn found_in(reply: &[u8], forms: &[String]) -> Vec<String> {
+    forms
+        .iter()
+        .filter(|f| {
+            let (kind, value) = f.split_at(4);
+            let needle = match kind {
+                "raw:" => signin::unhex(value),
+                _ => value.as_bytes().to_vec(),
+            };
+            reply.windows(needle.len()).any(|w| w == needle)
+        })
+        .cloned()
+        .collect()
+}
+
 /// R2-1, natively: each draw file of [`draw_docs`] opens through
 /// `ops::vault_open`, and the draw's value is in the vault (never the zero
 /// id, and a renamed attachment); the control draws nothing.
@@ -627,8 +713,9 @@ fn e20_s3_web01_10_ceiling_refuses_before_key_work() {
 }
 
 /// The listing of `vault` at `now`, walked here (recursively, not by
-/// larsal-web): `[id, group, title, username, icon, code, expired]` per
-/// live entry, groups first in pre-order.
+/// larsal-web): `[id, name, parent, icon]` per group in pre-order, and `[id,
+/// group, title, username, icon, code, expired]` per live entry. A custom
+/// icon is null for a group and 0 for an entry.
 fn native_listing(vault: &Vault, now: Time) -> Value {
     fn shown(v: &Vault, e: &Entry, name: &str) -> Value {
         match e.field(name) {
@@ -650,11 +737,17 @@ fn native_listing(vault: &Vault, now: Time) -> Value {
             id.clone().into(),
             g.name.clone().into(),
             parent,
+            match g.icon {
+                Icon::Standard(n) => i64::from(n).into(),
+                Icon::Custom(_) => Value::Null,
+            },
         ]));
         for e in &g.entries {
-            let code = e
-                .fields()
-                .any(|(n, _)| n == "otp" || n == "TOTP Seed" || n == "TimeOtp-Secret-Base32");
+            // The list row's clock mark, as larsal-ffi's has_totp sets it.
+            let code = e.fields().any(|(n, f)| {
+                n == "TOTP Settings"
+                    || matches!(n, "otp" | "TimeOtp-Secret-Base32") && !f.value.is_empty()
+            });
             let icon = match e.icon {
                 Icon::Standard(n) => i64::from(n),
                 Icon::Custom(_) => 0,
@@ -691,13 +784,41 @@ fn native_listing(vault: &Vault, now: Time) -> Value {
 /// The values of `vault` that must never reach JavaScript through
 /// `vault_open` or `vault_tree` (WEB-01.5, T26): every value of a field the
 /// tree does not show (passwords, notes, URLs, custom fields, the passkey
-/// fields of INT-04.1, one-time password fields), and every attachment's
-/// bytes, in history too; each as stored, hex and base64. Short values (under
-/// 8 bytes) are left out: they match by chance.
+/// fields of INT-04.1, one-time password fields, a title or a user name that
+/// its own flag or the vault's hides), and every attachment's bytes, in
+/// history too; each as stored, hex and base64. Short values (under 8 bytes)
+/// are left out: they match by chance.
 fn secrets(vault: &Vault) -> Vec<String> {
-    fn entry(e: &Entry, out: &mut Vec<Vec<u8>>) {
+    let flags = &vault.meta.memory_protection;
+    forms(vault, &|name: &str, f: &Field| {
+        !matches!(name, "Title" | "UserName") || f.protected || flags.for_field(name)
+    })
+}
+
+/// What no reply but `entry_value`'s and `otp_code`'s may hold (WEB-01.5,
+/// C7), by the rule written out here: every value that its own flag, the
+/// vault's flag or F-272 (the Password always) hides, every one-time password
+/// field, and every attachment's bytes, in history too; each as stored, hex
+/// and base64, as [`secrets`].
+fn withheld(vault: &Vault) -> Vec<String> {
+    let flags = &vault.meta.memory_protection;
+    forms(vault, &|name: &str, f: &Field| {
+        f.protected
+            || name == "Password"
+            || flags.for_field(name)
+            || name == "otp"
+            || name.starts_with("TOTP ")
+            || name.starts_with("TimeOtp-")
+    })
+}
+
+/// The values of the fields `pick` takes and every attachment's bytes, in
+/// history too, of 8 bytes and more, each as stored (`raw:`, searched as
+/// bytes), hex and base64 (`hex:`, `b64:`, searched as text).
+fn forms(vault: &Vault, pick: &dyn Fn(&str, &Field) -> bool) -> Vec<String> {
+    fn entry(e: &Entry, pick: &dyn Fn(&str, &Field) -> bool, out: &mut Vec<Vec<u8>>) {
         for (name, f) in e.fields() {
-            if (name != "Title" && name != "UserName") || f.protected {
+            if pick(name, f) {
                 out.push(f.value.expose().as_bytes().to_vec());
             }
         }
@@ -705,15 +826,13 @@ fn secrets(vault: &Vault) -> Vec<String> {
             out.push(a.data.expose().to_vec());
         }
         for h in &e.history {
-            entry(h, out);
+            entry(h, pick, out);
         }
     }
-    fn group(g: &Group, out: &mut Vec<Vec<u8>>) {
-        g.entries.iter().for_each(|e| entry(e, out));
-        g.groups.iter().for_each(|c| group(c, out));
-    }
     let mut raw = Vec::new();
-    group(&vault.root, &mut raw);
+    for e in vault.root.all_entries() {
+        entry(e, pick, &mut raw);
+    }
     let mut out = Vec::new();
     // "raw:" is the bytes themselves (searched as bytes), "hex:" and "b64:"
     // their text forms (searched as text).
@@ -844,6 +963,18 @@ impl Side {
     }
 }
 
+/// The account of `tests/demo`, as the owner of vaults.
+fn holder(account: &signin::Demo) -> DemoAccount {
+    let keys = &account.keys;
+    DemoAccount {
+        id: account.id,
+        identity: signin::copy(keys.identity_private_key()),
+        identity_public: keys.identity_public_key().to_vec(),
+        kem_seed: signin::copy(keys.kem_seed()),
+        kem_public: keys.kem_public_key().to_vec(),
+    }
+}
+
 /// E20-S7's fixture (mode `signin`), into `LARSAL_WEB_FIXTURES`: signin.json,
 /// what the server and the Mac give a page that adds a browser to the
 /// account of tests/demo, and signin-vault, one of its vaults. The draws of
@@ -868,13 +999,7 @@ fn e20_s7_jsc_fixtures() {
     );
     let keys = &account.keys;
 
-    let holder = DemoAccount {
-        id: account.id,
-        identity: signin::copy(keys.identity_private_key()),
-        identity_public: keys.identity_public_key().to_vec(),
-        kem_seed: signin::copy(keys.kem_seed()),
-        kem_public: keys.kem_public_key().to_vec(),
-    };
+    let holder = holder(&account);
     let now = Time::from_unix((NOW_MS / 1000.0) as i64).unwrap();
     let password = "demo-pass-7";
     let mut vault = demo("option-a-personal.larsalvault", password);
@@ -1086,4 +1211,339 @@ fn e20_s7_jsc_signatures() {
         Ok(())
     );
     println!("e20_s7 both signatures of vault.wasm verify natively");
+}
+
+/// The queries of card FEA-01's test cases on demo vault `given`.
+fn fea01_queries(given: &str) -> Vec<String> {
+    let card = include_str!("../../../spec/features/FEA-01-search.md");
+    let mut out = Vec::new();
+    for row in card.lines().filter(|l| l.starts_with("| T")) {
+        // A `|` inside a cell is written `\|`.
+        let row = row.replace("\\|", "\u{1}");
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        if cells[2] == given {
+            let when = cells[3].replace('\u{1}', "|");
+            out.extend(when.split('`').skip(1).step_by(2).map(String::from));
+        }
+    }
+    out
+}
+
+/// One call of a browse operation on the open vault of `s`, here, with the
+/// zone the `jsc` run has (Europe/Berlin).
+fn browse_call(s: &mut Session, op: &str, fields: &[&str], now: i64) -> ops::Reply {
+    let fields: Vec<&[u8]> = fields.iter().map(|f| f.as_bytes()).collect();
+    let (input, zone) = (encode(&fields), &core_tests::Berlin);
+    let now = Duration::from_secs(u64::try_from(now).unwrap());
+    match op {
+        "vault_tree" => ops::vault_tree(s, &input, now),
+        "vault_search" => browse::vault_search(s, &input, &|| now, zone),
+        "entry_detail" => browse::entry_detail(s, &input, now),
+        "entry_value" => browse::entry_value(s, &input, now, zone),
+        "otp_code" => browse::otp_code(s, &input, now),
+        _ => panic!("{op}"),
+    }
+}
+
+/// E20-S8b's fixture (mode `browse`), into `LARSAL_WEB_FIXTURES`:
+/// browse.json, an account that signs in by its kit, the calls of the browse
+/// and entry pages with the status and the reply each operation gives here,
+/// what no reply but a value's or a code's may hold in each vault (checked
+/// here first), and FEA-05's estimates; browse-<name>, the vaults the calls
+/// are made on.
+#[test]
+#[ignore = "writes the jsc fixtures; run by scripts/web-jsc.sh"]
+fn e20_s8b_jsc_fixtures() {
+    let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
+    let account = signin::Demo::new();
+    let holder = holder(&account);
+    let unix = |t: Time| t.0 - Time::from_unix(0).unwrap().0;
+    let listed_at = Time::from_unix((NOW_MS / 1000.0) as i64).unwrap();
+    let (password, aes) = ("demo-web-pass-1", Kdf::AesKdf { rounds: 1_000 });
+
+    // FEA-01's S1 and S2 (T12); the vault of T11, T15 and T26; 500 groups,
+    // one in the other; and FEA-01.32's worst title, 40 letters and a `!`.
+    let mut deep = small_vault();
+    deep.root.entries[0].set_field("Title".into(), core_tests::field(&("a".repeat(40) + "!")));
+    let mut nested = Group::new(
+        larsal_model::Uuid([0xff; 16]),
+        "500".into(),
+        Time::default(),
+    );
+    nested
+        .entries
+        .push(core_tests::entry(0xfe, "At the bottom"));
+    for n in (1u16..500).rev() {
+        let mut id = [0xfd; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        let mut g = Group::new(larsal_model::Uuid(id), n.to_string(), Time::default());
+        g.groups.push(nested);
+        nested = g;
+    }
+    deep.root.groups.push(nested);
+
+    // C1-F1, C1-F7: the vault's own flags and F-272 on wasm, in a file another
+    // app wrote (flags_doc), as the reader gives it.
+    let key: Vec<u8> = (0u8..64).collect();
+    let xml = flags_doc(&key);
+    let flags = write_common::read_with(&xml, &key, &[]);
+    let p = &flags.meta.memory_protection;
+    assert!(p.title && p.user_name && !p.password);
+    for e in &flags.root.entries {
+        for n in ["Title", "UserName", "Password"] {
+            assert!(!e.field(n).unwrap().protected, "{n}");
+        }
+    }
+    let part = random::bytes(32).unwrap();
+    let flagged = signed(&holder, raw_file(&xml, password, &part), &part, password);
+
+    // FEA-05's slowest passwords known (LD-137): 100 characters of l33t text.
+    let mut slow = small_vault();
+    for n in 0..6 {
+        let l33t = "4@8([{<369!|170$5+7%2"
+            .chars()
+            .cycle()
+            .skip(usize::from(n))
+            .take(100);
+        let mut e = core_tests::entry(0x10 + n, "Slow");
+        e.set_field(
+            "Password".into(),
+            core_tests::field(&l33t.collect::<String>()),
+        );
+        slow.root.entries.push(e);
+    }
+
+    let mut vaults = [
+        (
+            "s1",
+            core_tests::search::s1(),
+            core_tests::search::now(),
+            None,
+        ),
+        (
+            "s2",
+            core_tests::search::s2(),
+            core_tests::search::now(),
+            None,
+        ),
+        (
+            "kept",
+            browse_demo::vault(),
+            Time::from_unix(browse_demo::NOW).unwrap(),
+            None,
+        ),
+        ("deep", deep, listed_at, None),
+        ("flags", flags, listed_at, Some(flagged)),
+        ("slow", slow, listed_at, None),
+    ];
+    let (mut cases, mut held_back) = (Vec::new(), Map::new());
+    for (name, vault, now, made) in &mut vaults {
+        let u = made
+            .take()
+            .unwrap_or_else(|| upload(&holder, vault, password, aes));
+        let listing = native_listing(vault, listed_at);
+        fixture(&dir, &format!("browse-{name}"), &u, listing, secrets(vault));
+        let hidden = withheld(vault);
+        held_back.insert(
+            (*name).into(),
+            Value::Array(hidden.iter().cloned().map(Value::from).collect()),
+        );
+        let mut s = holder.session();
+        ops::vault_open(&mut s, &u.input()).unwrap();
+
+        let mut queries: Vec<String> = match *name {
+            "s1" => fea01_queries("S1"),
+            "s2" => fea01_queries("S2"),
+            "kept" => [
+                "*",
+                "t:code",
+                "tag:favorite",
+                "pw:demo",
+                "attr:key",
+                "is:expired-2",
+                "is:weak",
+            ]
+            .map(String::from)
+            .to_vec(),
+            "flags" => [
+                "*",
+                "t:flagged",
+                "u:flagged",
+                "pw:demo-plain",
+                "n:plain",
+                "is:weak",
+            ]
+            .map(String::from)
+            .to_vec(),
+            // C2-F6: the rating of the slowest passwords is a T25 case too.
+            "slow" => ["is:weak", "*pw:^4@8"].map(String::from).to_vec(),
+            _ => {
+                // FEA-01.32's 100 levels of nesting, in every form
+                // that nests, on both sides of the limit. Building them
+                // recurses the deepest (T25).
+                let forms = [
+                    ("(", ")"),
+                    ("(?:", ")+"),
+                    ("(a|", ")"),
+                    ("(a", "b)"),
+                    ("[a[", "]]"),
+                ];
+                let nested = forms.iter().flat_map(|(open, close)| {
+                    [47, 48, 49, 50, 97, 98, 99, 100, 101]
+                        .map(|n| format!("*t:{}a{}", open.repeat(n), close.repeat(n)))
+                });
+                ["*", "g:500", "*t:(a+)+$"]
+                    .map(String::from)
+                    .into_iter()
+                    .chain(nested)
+                    .collect()
+            }
+        };
+        if matches!(*name, "s1" | "s2") {
+            // The same ids as the core gives the Mac, with the web's settings
+            // (WEB-01.12: from the root, case ignored).
+            assert!(
+                queries.len() > if *name == "s1" { 100 } else { 25 },
+                "{}",
+                queries.len()
+            );
+            let ratings = Ratings::new(&zxcvbn_bits);
+            ratings.fill(vault);
+            for q in &queries {
+                let options = Options {
+                    zone: &core_tests::Berlin,
+                    ratings: Some(&ratings),
+                    ..Options::new(*now)
+                };
+                let found = search::search(vault, q, &options).unwrap();
+                let ids: Vec<String> = found
+                    .ids
+                    .iter()
+                    .map(|id| format!("{:?}", ops::hex(*id)))
+                    .collect();
+                let want = format!(
+                    r#"{{"ids":[{}],"invalid":{},"more":false}}"#,
+                    ids.join(","),
+                    found.invalid
+                );
+                let got = browse_call(&mut s, "vault_search", &[q], unix(*now))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    std::str::from_utf8(got.expose()).unwrap(),
+                    want,
+                    "{name}: {q}"
+                );
+            }
+        }
+        // No query; and FEA-01.32: 1,024 characters run, 1,025 do not; nor
+        // 17 patterns.
+        queries.extend([
+            String::new(),
+            "x".repeat(1_024),
+            "x".repeat(1_025),
+            "*a ".repeat(17),
+        ]);
+
+        let mut calls: Vec<(&str, Vec<String>, i64)> = vec![("vault_tree", vec![], unix(*now))];
+        calls.extend(
+            queries
+                .into_iter()
+                .map(|q| ("vault_search", vec![q], unix(*now))),
+        );
+        if *name == "kept" {
+            // The clocks go back in these two days, so they are 49 hours: the
+            // entry that ends 48.5 hours from here is inside them only by the
+            // local clock of their end.
+            let at = browse_demo::NOW - 60 - (2 * 86_400 + 1_800);
+            calls.push(("vault_search", vec!["is:expired-2".into()], at));
+        }
+        for e in vault.root.all_entries() {
+            let id = ops::hex(e.uuid);
+            calls.push(("entry_detail", vec![id.clone()], unix(*now)));
+            calls.extend(
+                [59, 1_111_111_109, unix(*now)].map(|at| ("otp_code", vec![id.clone()], at)),
+            );
+            let files = e.attachments.iter().map(|a| a.name.clone());
+            let names = e.fields().map(|(n, _)| n.to_owned()).chain(files);
+            for n in names.chain(["password".into(), String::new()]) {
+                calls.push(("entry_value", vec![id.clone(), n], 59));
+            }
+        }
+        for op in ["entry_detail", "otp_code"] {
+            let root = ops::hex(vault.root.uuid);
+            calls.extend([root, "3A".repeat(16), "3a".into()].map(|id| (op, vec![id], 59)));
+            calls.push((op, vec![], 59));
+        }
+        for (op, fields, at) in calls {
+            let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let (status, reply) = match browse_call(&mut s, op, &refs, at) {
+                Ok(reply) => {
+                    let reply = reply.unwrap();
+                    if !matches!(op, "entry_value" | "otp_code") {
+                        let found = found_in(reply.expose(), &hidden);
+                        assert!(found.is_empty(), "{name}: {op} {refs:?} gives {found:?}");
+                    }
+                    (0, json_hex(reply.expose()))
+                }
+                Err(status) => (status as i32, Value::Null),
+            };
+            let case = [
+                (*name).into(),
+                op.into(),
+                fields.into(),
+                at.into(),
+                status.into(),
+                reply,
+            ];
+            cases.push(Value::from(case));
+        }
+    }
+
+    // FEA-05's estimates (T12's second half): the Mac's in this UTC year, and
+    // in 2026 and 2076, the pair of the native test of the year (LD-136
+    // change 11): a year and a date in a password count by their distance to
+    // the clock's year, so a build that reads no year from the clock fails a
+    // row (C1-F2). 1992045 is that test's date, 19-9-2045 or 1992-04-5: the
+    // matcher takes the one nearer to the clock's year, so a matcher that
+    // reads another year fails a row too.
+    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let today = today.unwrap().as_secs() as i64;
+    let mid = |year: i64| unix(core_tests::at(year, 6, 1, 0, 0, 0));
+    let mut bits = Vec::new();
+    for p in ["summer2019", "1991-04-13", "1992045", "4111-1111"] {
+        let (near, far) = (zxcvbn_bits_in(p, &[], 2026), zxcvbn_bits_in(p, &[], 2076));
+        assert!(p == "4111-1111" || near != far, "{p}: {near} {far}");
+        for (at, b) in [
+            (today, zxcvbn_bits(p, &[])),
+            (mid(2026), near),
+            (mid(2076), far),
+        ] {
+            bits.push(Value::from([
+                Value::from(p),
+                at.into(),
+                hexs(&b.to_le_bytes()).into(),
+            ]));
+        }
+    }
+
+    let mut big = demo("big-10000.larsalvault", "demo-pass-6");
+    let u = upload(&holder, &mut big, password, aes);
+    let listing = native_listing(&big, listed_at);
+    fixture(&dir, "browse-big", &u, listing, Vec::new());
+
+    let record = String::from_utf8(account.record().to_json()).unwrap();
+    let file = larsal_model::json!({
+        "kit": account.kit().expose(),
+        "password": signin::PASSWORD,
+        "records": [["the account's".to_owned(), record]],
+        "cases": cases,
+        "withheld": held_back,
+        "bits": bits
+    });
+    write(
+        &dir,
+        "browse.json",
+        larsal_model::json::to_string(&file).as_bytes(),
+    );
 }

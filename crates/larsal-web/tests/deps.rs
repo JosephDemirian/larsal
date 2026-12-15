@@ -1,6 +1,7 @@
 //! E20-S3's dependency rules (B14, B16; the brief's ruling (7)), read from
 //! the manifests so a plain `cargo test` keeps them: larsal-web names only
-//! larsal-crypto, larsal-model, larsal-format and larsal-proto, and of the
+//! larsal-core (LD-866), larsal-crypto, larsal-model, larsal-format and
+//! larsal-proto, and of the
 //! workspace's crates only larsal-crypto names the random crate (getrandom),
 //! so `larsal_crypto::random` stays the only door. `cargo tree` shows the same
 //! for the wasm target (the story's proof).
@@ -26,7 +27,7 @@ fn e20_s3_b16_only_larsal_crypto_names_the_random_crate() {
 }
 
 #[test]
-fn e20_s3_b14_larsal_web_names_four_crates() {
+fn e20_s3_b14_larsal_web_names_five_crates() {
     let text = manifest(Path::new(env!("CARGO_MANIFEST_DIR")));
     let deps: Vec<&str> = text
         .split("\n[dependencies]\n")
@@ -39,6 +40,7 @@ fn e20_s3_b14_larsal_web_names_four_crates() {
     assert_eq!(
         deps,
         [
+            "larsal-core",
             "larsal-crypto",
             "larsal-model",
             "larsal-format",

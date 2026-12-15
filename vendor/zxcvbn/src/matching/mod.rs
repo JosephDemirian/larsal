@@ -42,7 +42,25 @@ impl Match {
 /// The guesses are not set yet: see [`crate::estimate_guesses`].
 // App change (LD-136, LD-140) 5: public, so App can choose the sequence.
 pub fn omnimatch(password: &str, user_inputs: &HashMap<String, usize>) -> Vec<Match> {
-    let mut matches: Vec<Match> = MATCHERS
+    omnimatch_in(password, user_inputs, *crate::REFERENCE_YEAR)
+}
+
+#[allow(clippy::implicit_hasher)]
+/// [`omnimatch`] with the reference year `year`, reading no clock.
+// App change (LD-136) 11: the matchers are made for each call, in upstream's
+// order, because two of them hold the caller's year.
+pub fn omnimatch_in(password: &str, user_inputs: &HashMap<String, usize>, year: i32) -> Vec<Match> {
+    let matchers: [&dyn Matcher; 8] = [
+        &DictionaryMatch {},
+        &ReverseDictionaryMatch {},
+        &L33tMatch {},
+        &SpatialMatch {},
+        &RepeatMatch { year },
+        &SequenceMatch {},
+        &RegexMatch {},
+        &DateMatch { year },
+    ];
+    let mut matches: Vec<Match> = matchers
         .iter()
         .flat_map(|x| x.get_matches(password, user_inputs))
         .collect();
@@ -89,17 +107,6 @@ static GRAPHS: LazyLock<BTreeMap<&'static str, &'static HashMap<char, Vec<Option
 trait Matcher: Send + Sync {
     fn get_matches(&self, password: &str, user_inputs: &HashMap<String, usize>) -> Vec<Match>;
 }
-
-static MATCHERS: LazyLock<[Box<dyn Matcher>; 8]> = LazyLock::new(|| [
-    Box::new(DictionaryMatch {}),
-    Box::new(ReverseDictionaryMatch {}),
-    Box::new(L33tMatch {}),
-    Box::new(SpatialMatch {}),
-    Box::new(RepeatMatch {}),
-    Box::new(SequenceMatch {}),
-    Box::new(RegexMatch {}),
-    Box::new(DateMatch {}),
-]);
 
 struct DictionaryMatch {}
 
@@ -413,7 +420,9 @@ fn spatial_match_helper(
     matches
 }
 
-struct RepeatMatch {}
+struct RepeatMatch {
+    year: i32, // App change (LD-136) 11.
+}
 
 impl Matcher for RepeatMatch {
     fn get_matches(&self, password: &str, user_inputs: &HashMap<String, usize>) -> Vec<Match> {
@@ -456,8 +465,9 @@ impl Matcher for RepeatMatch {
             // recursively match and score the base string
             let base_analysis = super::scoring::most_guessable_match_sequence(
                 &base_token,
-                &omnimatch(&base_token, user_inputs),
+                &omnimatch_in(&base_token, user_inputs, self.year),
                 false,
+                self.year,
             );
             let base_matches = base_analysis.sequence;
             let base_guesses = base_analysis.guesses;
@@ -648,7 +658,9 @@ impl Matcher for RegexMatch {
 /// note: instead of using a lazy or greedy regex to find many dates over the full string,
 /// this uses a ^...$ regex against every substring of the password -- less performant but leads
 /// to every possible date match.
-struct DateMatch {}
+struct DateMatch {
+    year: i32, // App change (LD-136) 11.
+}
 
 impl Matcher for DateMatch {
     fn get_matches(&self, password: &str, _user_inputs: &HashMap<String, usize>) -> Vec<Match> {
@@ -689,12 +701,12 @@ impl Matcher for DateMatch {
                 }
                 // at this point: different possible ymd mappings for the same i,j substring.
                 // match the candidate date that likely takes the fewest guesses: a year closest to 2000.
-                // (scoring.REFERENCE_YEAR).
+                // (the caller's reference year).
                 //
                 // ie, considering '111504', prefer 11-15-04 to 1-1-1504
                 // (interpreting '04' as 2004)
                 let metric = |candidate: &(i32, i8, i8)| {
-                    (candidate.0 - *super::scoring::REFERENCE_YEAR).abs()
+                    (candidate.0 - self.year).abs() // App change (LD-136) 11.
                 };
                 let best_candidate = candidates.iter().min_by_key(|&c| metric(c)).unwrap();
                 let pattern = MatchPattern::Date(DatePattern {

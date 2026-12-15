@@ -73,12 +73,17 @@ struct Optimal {
     pi: Vec<BTreeMap<usize, f64>>, // App change (LD-136) 1, 2.
     /// same structure as optimal.m -- holds the overall metric.
     g: Vec<BTreeMap<usize, f64>>, // App change (LD-136) 1, 2.
+    /// the reference year of the guesses `update` estimates.
+    year: i32, // App change (LD-136) 11.
 }
 
 // App change (LD-136) 3: the wasm-only ways to read the year are gone.
 // App change (LD-136) 8: the year of the system clock, read once, without
 // the `time` crate.
-pub(crate) static REFERENCE_YEAR: LazyLock<i32> = LazyLock::new(|| utc_year(SystemTime::now()));
+/// The UTC year of the system clock, read once: what a caller with such a
+/// clock passes as the reference year.
+// App change (LD-136) 11: public; only `zxcvbn` and `omnimatch` read it here.
+pub static REFERENCE_YEAR: LazyLock<i32> = LazyLock::new(|| utc_year(SystemTime::now()));
 
 /// The calendar year of `time` in UTC (proleptic Gregorian calendar), the
 /// reference year of the date and year estimates.
@@ -115,6 +120,7 @@ pub fn most_guessable_match_sequence(
     password: &str,
     matches: &[crate::matching::Match],
     exclude_additive: bool,
+    year: i32, // App change (LD-136) 11.
 ) -> GuessCalculation {
     let n = password.chars().count();
 
@@ -132,6 +138,7 @@ pub fn most_guessable_match_sequence(
         m: vec![BTreeMap::new(); n], // App change (LD-136) 2.
         pi: vec![BTreeMap::new(); n],
         g: vec![BTreeMap::new(); n],
+        year, // App change (LD-136) 11.
     };
 
     /// helper: considers whether a length-l sequence ending at match m is better (fewer guesses)
@@ -144,7 +151,7 @@ pub fn most_guessable_match_sequence(
         exclude_additive: bool,
     ) {
         let k = m.j;
-        let mut pi = estimate_guesses(&mut m, password);
+        let mut pi = estimate_guesses(&mut m, password, optimal.year);
         if len > 1 {
             // we're considering a length-l sequence ending with match m:
             // obtain the product term in the minimization function by multiplying m's guesses
@@ -278,10 +285,11 @@ fn factorial(n: usize) -> f64 {
 }
 
 /// The guesses of match `m` found in `password`, set on `m` and returned;
-/// a match shorter than `password` gets at least the submatch minimum.
+/// a match shorter than `password` gets at least the submatch minimum. `year`
+/// is the reference year, the one the matches were found with.
 // App change (LD-136, LD-140) 5: public (re-exported at the crate root),
 // because `omnimatch`'s matches carry no guesses until they are estimated.
-pub fn estimate_guesses(m: &mut Match, password: &str) -> f64 {
+pub fn estimate_guesses(m: &mut Match, password: &str, year: i32) -> f64 {
     if let Some(guesses) = m.guesses {
         // a match's guess estimate doesn't change. cache it.
         return guesses;
@@ -295,7 +303,7 @@ pub fn estimate_guesses(m: &mut Match, password: &str) -> f64 {
     } else {
         1.0 // App change (LD-136) 1.
     };
-    let guesses = m.pattern.estimate(&m.token);
+    let guesses = m.pattern.estimate(&m.token, year);
     m.guesses = Some(guesses.max(min_guesses)); // App change (LD-136) 1.
     m.guesses.unwrap()
 }
@@ -304,15 +312,16 @@ trait Estimator {
     fn estimate(&mut self, token: &str) -> f64; // App change (LD-136) 1.
 }
 
-impl Estimator for MatchPattern {
-    fn estimate(&mut self, token: &str) -> f64 {
+// App change (LD-136) 11: the year goes to the two patterns that read it.
+impl MatchPattern {
+    fn estimate(&mut self, token: &str, year: i32) -> f64 {
         match *self {
             MatchPattern::Dictionary(ref mut p) => p.estimate(token),
             MatchPattern::Spatial(ref mut p) => p.estimate(token),
             MatchPattern::Repeat(ref mut p) => p.estimate(token),
             MatchPattern::Sequence(ref mut p) => p.estimate(token),
-            MatchPattern::Regex(ref mut p) => p.estimate(token),
-            MatchPattern::Date(ref mut p) => p.estimate(token),
+            MatchPattern::Regex(ref mut p) => p.estimate(token, year),
+            MatchPattern::Date(ref mut p) => p.estimate(year),
             MatchPattern::BruteForce => {
                 let mut guesses = BRUTEFORCE_CARDINALITY;
                 let token_len = token.chars().count();
@@ -495,8 +504,9 @@ impl Estimator for SequencePattern {
     }
 }
 
-impl Estimator for RegexPattern {
-    fn estimate(&mut self, token: &str) -> f64 {
+// App change (LD-136) 11: the year comes from the caller.
+impl RegexPattern {
+    fn estimate(&mut self, token: &str, year: i32) -> f64 {
         if CHAR_CLASS_BASES.keys().any(|x| *x == self.regex_name) {
             // App change (LD-136) 1: f64.
             (CHAR_CLASS_BASES[&*self.regex_name] as f64).powi(token.chars().count() as i32)
@@ -504,7 +514,7 @@ impl Estimator for RegexPattern {
             match &*self.regex_name {
                 "recent_year" => {
                     let year_space =
-                        (self.regex_match[0].parse::<i32>().unwrap() - *REFERENCE_YEAR).abs();
+                        (self.regex_match[0].parse::<i32>().unwrap() - year).abs();
                     cmp::max(year_space, MIN_YEAR_SPACE) as f64 // App change (LD-136) 1.
                 }
                 _ => unreachable!(),
@@ -524,10 +534,11 @@ static CHAR_CLASS_BASES: LazyLock<HashMap<&'static str, u64>> = LazyLock::new(||
     table
 });
 
-impl Estimator for DatePattern {
-    fn estimate(&mut self, _: &str) -> f64 {
-        // base guesses: (year distance from REFERENCE_YEAR) * num_days * num_years
-        let year_space = cmp::max((self.year - *REFERENCE_YEAR).abs(), MIN_YEAR_SPACE);
+// App change (LD-136) 11: the year comes from the caller.
+impl DatePattern {
+    fn estimate(&mut self, year: i32) -> f64 {
+        // base guesses: (year distance from `year`) * num_days * num_years
+        let year_space = cmp::max((self.year - year).abs(), MIN_YEAR_SPACE);
         let mut guesses = year_space as f64 * 365.0; // App change (LD-136) 1.
         // add factor of 4 for separator selection (one of ~4 choices)
         if !self.separator.is_empty() {

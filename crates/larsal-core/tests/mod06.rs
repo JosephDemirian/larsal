@@ -5,6 +5,8 @@
 //! `mod_06_19_hostile_images` holds the hostile set.
 
 mod common;
+#[path = "common/ico.rs"]
+mod ico;
 
 use common::*;
 use larsal_core::edit::{
@@ -36,7 +38,7 @@ fn png_of(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
 /// A real ICO of one colour (small opaque images as BMP, larger ones as
 /// PNG, as the old crate wrote them).
 fn ico_of(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    common::ico::ico(&[(w, h, &rgba.repeat((w * h) as usize))])
+    ico::ico(&[(w, h, &rgba.repeat((w * h) as usize))])
 }
 
 /// Only a PNG header declaring `w` × `h`, then `tag` (no image data).
@@ -780,7 +782,7 @@ fn mod_06_19_short_colour_table_refused() {
                 [c, c.wrapping_mul(7), 255 - c, 255]
             })
             .collect();
-        let mut file = common::ico::bmp(&[(w, h, &rgba)]);
+        let mut file = ico::bmp(&[(w, h, &rgba)]);
         assert!(
             decode(&file, &Images, &L).is_some(),
             "{colours} colours, full table"

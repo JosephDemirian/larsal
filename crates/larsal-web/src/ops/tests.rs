@@ -8,7 +8,7 @@
 
 use super::*;
 use larsal_crypto::kdf::Argon2Type;
-use larsal_model::{Field, Times};
+use larsal_model::{Entry, Field, Times};
 
 fn encode(fields: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -144,7 +144,9 @@ fn e20_s3_web01_11_tree_lists_list_text_in_tree_order() {
     let mut root = Group::new(Uuid([1; 16]), "Root".into(), Time::default());
     let mut a = Group::new(Uuid([2; 16]), "A".into(), Time::default());
     let mut a1 = Group::new(Uuid([3; 16]), "A1".into(), Time::default());
-    let b = Group::new(Uuid([4; 16]), "B".into(), Time::default());
+    let mut b = Group::new(Uuid([4; 16]), "B".into(), Time::default());
+    a1.icon = Icon::Custom(Uuid([9; 16]));
+    b.icon = Icon::Standard(37);
     let mut e1 = entry(10, "One", "alice");
     e1.icon = Icon::Custom(Uuid([9; 16]));
     e1.times = Times {
@@ -189,10 +191,10 @@ fn e20_s3_web01_11_tree_lists_list_text_in_tree_order() {
             r#"{"code":true,"expired":false,"group":"02020202020202020202020202020202","icon":0,"id":"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","title":"Two","username":null},"#,
             r#"{"code":false,"expired":false,"group":"03030303030303030303030303030303","icon":0,"id":"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","title":"Three","username":"carol"}],"#,
             r#""groups":["#,
-            r#"{"id":"01010101010101010101010101010101","name":"Root","parent":null},"#,
-            r#"{"id":"02020202020202020202020202020202","name":"A","parent":"01010101010101010101010101010101"},"#,
-            r#"{"id":"03030303030303030303030303030303","name":"A1","parent":"02020202020202020202020202020202"},"#,
-            r#"{"id":"04040404040404040404040404040404","name":"B","parent":"01010101010101010101010101010101"}]}"#
+            r#"{"icon":48,"id":"01010101010101010101010101010101","name":"Root","parent":null},"#,
+            r#"{"icon":48,"id":"02020202020202020202020202020202","name":"A","parent":"01010101010101010101010101010101"},"#,
+            r#"{"icon":null,"id":"03030303030303030303030303030303","name":"A1","parent":"02020202020202020202020202020202"},"#,
+            r#"{"icon":37,"id":"04040404040404040404040404040404","name":"B","parent":"01010101010101010101010101010101"}]}"#
         )
     );
     assert!(!json.contains("demo-secret-pass"));

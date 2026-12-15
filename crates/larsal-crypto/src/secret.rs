@@ -76,10 +76,24 @@ pub(crate) fn scrubbed<T>(f: impl FnOnce() -> T) -> T {
     scrubbed_words::<2048, T>(f)
 }
 
-/// Same, 256 KiB: for derive, whose Argon2 frames reach about 93 KiB in debug
-/// builds. Runs once per unlock, so the cost does not matter.
-pub(crate) fn scrubbed_deep<T>(f: impl FnOnce() -> T) -> T {
+/// Runs `f`, then overwrites 256 KiB of the stack below the caller with
+/// zeros; best effort, as the 32 KiB wipe of this crate's own calls. For
+/// derive, whose Argon2 frames reach about 93 KiB in debug builds, and for
+/// each operation of the web vault (larsal-web's `abi`, WEB-01.4), whose
+/// stack is linear memory.
+pub fn scrubbed_deep<T>(f: impl FnOnce() -> T) -> T {
     scrubbed_words::<16384, T>(f)
+}
+
+/// Overwrites every byte of `block` with zero through `zeroize` (volatile
+/// writes the compiler may not remove), whatever the bytes held, set or not.
+/// For the zeroing allocator of vault.wasm (larsal-web's `abi`, LD-133 on
+/// wasm32), which hands each block Rust frees here before the allocator takes
+/// it back: wasm32 has no `memset_s`, and only this crate imports `zeroize`
+/// (Rust rule 3). It allocates nothing and cannot panic: a slice is at most
+/// `isize::MAX` bytes.
+pub fn wipe_block(block: &mut [core::mem::MaybeUninit<u8>]) {
+    block.zeroize();
 }
 
 /// The stack of a [`scrubbed_thread`] worker: 1 MiB, so 256 KiB stay free

@@ -6,7 +6,13 @@
 //! the generator (FEA-02, FEA-03; `generator`), one-time passwords
 //! (FEA-04; `totp`), the strength estimate and Health Check (FEA-05;
 //! `health`), the breach check (FEA-06; `breach`) and statistics (FEA-07;
-//! `stats`), import (FEA-08; `import`) and export (FEA-09; `export`).
+//! `stats`), import (FEA-08; `import`), export (FEA-09; `export`) and what an
+//! entry's view shows (`view`).
+//!
+//! On wasm32 (the web vault, LD-866) `storage`, `import` and `icons` are left
+//! out: they need files, the platform or an image decoder (`text` and `totp`
+//! hold helpers that only `import` calls). The rest is the same code, and it
+//! reads no clock: every time and year comes in.
 //!
 //! Guarantees: every operation works on an `larsal_model::Vault` in memory and
 //! leaves it holding `larsal_model::invariants::check`; a refused operation
@@ -36,7 +42,9 @@ pub mod generator;
 pub mod guard;
 pub mod health;
 pub mod history;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod icons;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod import;
 pub mod merge;
 pub mod origin;
@@ -47,12 +55,16 @@ pub mod retired;
 pub mod search;
 pub mod settings;
 pub mod stats;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod storage;
 pub mod tags;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod text;
 pub mod time;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod totp;
 mod tree;
 pub mod url;
+pub mod view;
 
 pub use error::{Error, NameProblem};

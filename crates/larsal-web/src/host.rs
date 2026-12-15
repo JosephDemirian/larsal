@@ -1,10 +1,12 @@
 //! What the page's imports give larsal-web (WEB-01.3), without the foreign
 //! calls themselves (those are in `abi`): the random draw in chunks (B16),
-//! the clock of `now_ms` (B17, F-1078) and the KDF host of an open (F-1072).
+//! the clock of `now_ms` (B17, F-1078), the time zone of `zone_offset`
+//! (WEB-01.12) and the KDF host of an open (F-1072).
 #![forbid(unsafe_code)]
 
 use larsal_crypto::kdf::{Ceilings, Host, SpeedRecord};
 use larsal_format::limits::Limits;
+use larsal_model::Time;
 use std::time::Duration;
 
 /// The most bytes one `random` import call fills: `crypto.getRandomValues`
@@ -72,6 +74,28 @@ fn now_ms() -> f64 {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn set_test_now_ms(ms: f64) {
     TEST_NOW_MS.store(ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `t` as the `zone_offset` import takes it: milliseconds since the Unix
+/// epoch. A vault's times have a 4-digit year, so the value is exact.
+#[must_use]
+pub fn zone_ms(t: Time) -> f64 {
+    const EPOCH: i64 = 62_135_596_800;
+    #[allow(clippy::cast_precision_loss)]
+    let secs = t.0.saturating_sub(EPOCH) as f64;
+    secs * 1_000.0
+}
+
+/// The browser's time zone (`zone_offset`, WEB-01.3): local time for
+/// `is:expired` (WEB-01.12) and the date placeholders (MOD-08.10).
+#[cfg(target_arch = "wasm32")]
+pub struct WebZone;
+
+#[cfg(target_arch = "wasm32")]
+impl larsal_core::time::Zone for WebZone {
+    fn offset(&self, t: Time) -> i64 {
+        crate::abi::zone_offset(zone_ms(t)).into()
+    }
 }
 
 /// The KDF host of a web open (F-1072): the ceiling as the memory, one
@@ -175,6 +199,17 @@ mod tests {
                 .to_civil()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn e20_s8b_web01_3_the_zone_is_asked_in_milliseconds_since_1970() {
+        let at = |secs: i64| zone_ms(Time::from_unix(secs).unwrap());
+        assert_eq!(at(0), 0.0);
+        assert_eq!(at(1_793_000_000), 1_793_000_000_000.0);
+        assert_eq!(at(-86_400), -86_400_000.0);
+        assert_eq!(at(253_402_300_799), 253_402_300_799_000.0);
+        // Any i64 a file could hold stays a number.
+        assert!(zone_ms(Time(i64::MIN)).is_finite() && zone_ms(Time(i64::MAX)).is_finite());
     }
 
     #[test]

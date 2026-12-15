@@ -196,8 +196,10 @@ pub fn rows(e: &Entry) -> Vec<Row> {
     out
 }
 
-/// The field names of the one-time password setup (FMT-14.22, FEA-04).
-pub(crate) fn otp_field(name: &str) -> bool {
+/// The field names of the one-time password setup (FMT-14.22, FEA-04): never
+/// in a view (FEA-04.1).
+#[must_use]
+pub fn otp_field(name: &str) -> bool {
     name == "otp" || name == "TOTP Seed" || name == "TOTP Settings" || name.starts_with("TimeOtp-")
 }
 

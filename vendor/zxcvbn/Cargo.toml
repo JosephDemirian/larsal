@@ -12,6 +12,8 @@
 # 9. (LD-136 change 9, E0-S7 R7, R11) The `regex` and `fancy-regex`
 # dependencies are gone: their six patterns are hand-written matchers.
 # 10. (LD-255 (1)) `build = false`: no build script runs, as in vendor/ssh-key.
+# 11. (LD-136 change 11, LD-866) Nothing here: the reference year comes from
+# the caller (src/lib.rs's list).
 [package]
 edition = "2021"
 rust-version = "1.80"

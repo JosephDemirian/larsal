@@ -10,10 +10,10 @@ license-file.workspace = true
 # E20-S3 (B14 to B16, WEB-01): the vault code of the web vault. Built for
 # wasm32-unknown-unknown into vault.wasm by `cargo rustc --crate-type cdylib`
 # (scripts/web-jsc.sh), so the native build stays a plain library for the
-# unit tests and the jsc fixtures. It links larsal-crypto, larsal-model,
-# larsal-format and larsal-proto only: never larsal-platform, larsal-sync or
-# larsal-ffi, and never the random crate itself: its error type comes as
-# larsal_crypto::random::BackendError (B16).
+# unit tests and the jsc fixtures. It links larsal-core (E20-S8b, LD-866),
+# larsal-crypto, larsal-model, larsal-format and larsal-proto only: never
+# larsal-platform, larsal-sync or larsal-ffi, and never the random crate
+# itself: its error type comes as larsal_crypto::random::BackendError (B16).
 [features]
 # The jsc build's test seams (src/selftest.rs): known answers, a test account,
 # a test ceiling, the CRY-05.17 calls on kept keys and the stack mark. Never
@@ -23,6 +23,7 @@ license-file.workspace = true
 selftest = ["larsal-crypto/test-kem-secret"]
 
 [dependencies]
+larsal-core = { workspace = true }
 larsal-crypto = { workspace = true }
 larsal-model = { workspace = true }
 larsal-format = { workspace = true }

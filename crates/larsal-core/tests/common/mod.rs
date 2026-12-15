@@ -1,7 +1,7 @@
 //! Shared helpers for the larsal-core tests: a small demo vault and checks.
 #![allow(dead_code)]
 
-pub mod ico;
+pub mod search;
 
 use larsal_crypto::secret::SecretString;
 use larsal_model::{Entry, Field, Group, Time, Uuid, Vault};

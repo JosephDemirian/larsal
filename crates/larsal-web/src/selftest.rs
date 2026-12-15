@@ -14,9 +14,11 @@
 //!   `kept_open` use them; `drop_keys` and `lock` drop them. With the
 //!   harness's scripted `random` (it knows the seeds) these are CRY-05
 //!   T27c's calls, and `stack_mark` gives the caller's stack for T27d.
+//! - `bits`: FEA-05's estimate of one password, which `is:weak` uses (T12).
 #![forbid(unsafe_code)]
 
-use crate::ops::{Account, Reply, Session, Status, fields};
+use crate::host;
+use crate::ops::{Account, Reply, Session, Status, browse, fields};
 use larsal_crypto::secret::SecretBytes;
 use larsal_crypto::{gcm, pq, random, sign};
 use larsal_proto::messages::AccountId;
@@ -258,6 +260,18 @@ pub fn kept_open(s: &mut Session, input: &[u8]) -> Reply {
 pub fn drop_keys(s: &mut Session, _: &[u8]) -> Reply {
     s.kept = Kept::default();
     Ok(None)
+}
+
+/// Field: a password (UTF-8). Reply: its estimate E in bits, with the year of
+/// `now_ms`, as an f64 little endian.
+///
+/// # Errors
+/// 1 for a field that does not read.
+pub fn bits(_: &mut Session, input: &[u8]) -> Reply {
+    let [password] = fields::<1>(input)?;
+    let password = std::str::from_utf8(password).map_err(|_| Status::Unreadable)?;
+    let bits = browse::bits(password, &[], browse::year(host::clock()));
+    reply(bits.to_le_bytes().to_vec())
 }
 
 /// No fields. Reply: the linear-memory address of a local of this call, a

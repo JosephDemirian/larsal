@@ -3,15 +3,19 @@
 //!
 //! - [`ops`]: the operations of WEB-01.3's table on one [`ops::Session`],
 //!   with WEB-01.4's input fields and statuses: the vault's (E20-S3:
-//!   `vault_open`, `vault_tree`, `lock`) and the sign-in, the add and the
-//!   account's unlock (E20-S7: [`ops::signin`]). The rest of the table comes
-//!   with its story (E20-S8b, E20-S9; see `ops`).
+//!   `vault_open`, `vault_tree`, `lock`), the sign-in, the add and the
+//!   account's unlock (E20-S7: [`ops::signin`]), and the open vault's search,
+//!   entries and codes (E20-S8b: [`ops::browse`]). The rest of the table
+//!   comes with its story (E20-S9; see `ops`).
 //! - [`host`]: what the page's imports give, without the foreign calls: the
 //!   random draw in chunks of at most 65,536 bytes, the clock from `now_ms`
-//!   clamped to the civil range, and the KDF host of an open.
+//!   clamped to the civil range, the zone, and the KDF host of an open.
 //! - `abi` (wasm32 only): the hand-written exports and imports, the only
 //!   module with `unsafe` (B15).
 //! - `selftest` (feature `selftest`, the `jsc` build only): test seams.
+//!
+//! Search, references, codes, ratings and what an entry shows are
+//! larsal-core's, the code the Mac runs (LD-866).
 //!
 //! Every cipher, hash, key derivation and signature runs in larsal-crypto;
 //! random bytes come only from `larsal_crypto::random`, which reaches the

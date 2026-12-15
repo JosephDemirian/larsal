@@ -48,6 +48,7 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
     let Session {
         account,
         vault,
+        ratings,
         signin,
         ceiling,
         #[cfg(feature = "selftest")]
@@ -83,6 +84,9 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
     }
     if vault.is_some() {
         out.push(("vault", Vec::new()));
+    }
+    if !ratings.is_empty() {
+        out.push(("ratings", Vec::new()));
     }
     if let Some(Credential { id, public_key }) = passkey {
         out.push(("passkey", [&public_key[..], id].concat()));
