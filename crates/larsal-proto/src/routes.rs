@@ -5,7 +5,8 @@
 //! SYN-06.12), E17-S2 the approval routes (SYN-06.11, SYN-05), E17-S3 the
 //! device list and sign out everywhere (SYN-04.8, SYN-04.9), E18-S2 the
 //! group routes of the signed member list (SHR-02.8), E20-S5 the web vault's
-//! passkey sign-in (WEB-03.8); each later story adds its routes to [`find`].
+//! passkey sign-in (WEB-03.8), E20-S7 its Recovery Kit and its later visits;
+//! each later story adds its routes to [`find`].
 //!
 //! The ETag rules of SYN-01.6 (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2): an
 //! ETag is always strong, `"` + the version in decimal + `"`, and is
@@ -59,6 +60,15 @@ pub const WEB_SIGNIN: &str = "/v1/web/signin";
 pub const WEB_APPROVAL_CHALLENGE: &str = "/v1/web/approvals/challenge";
 /// The claim of an approval code with a new passkey (WEB-03.5).
 pub const WEB_APPROVAL_CLAIM: &str = "/v1/web/approvals/claim";
+/// The claim of an approval code by a browser that has signed in
+/// (SYN-06.17).
+pub const WEB_CLAIM_EXISTING: &str = "/v1/web/approvals/claim-existing";
+/// A browser's recovery sign-in (SYN-06.16).
+pub const WEB_RECOVERY_SIGNIN: &str = "/v1/web/recovery/signin";
+/// The challenge for a new passkey, in a recovery session (WEB-03.4).
+pub const WEB_REGISTRATION_CHALLENGE: &str = "/v1/web/registration/challenge";
+/// The registration of a new passkey, in a recovery session (SYN-06.16).
+pub const WEB_REGISTRATION: &str = "/v1/web/registration";
 
 /// A route the server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +152,18 @@ pub enum Route {
     /// `POST /v1/web/approvals/claim`, approval code: a browser claims the
     /// request with its new passkey (WEB-03.5).
     WebApprovalClaim,
+    /// `POST /v1/web/approvals/claim-existing`, a browser's session: it claims
+    /// the request of the code in the body (SYN-06.17).
+    WebClaimExisting,
+    /// `POST /v1/web/recovery/signin`, no session: a recovery session for a
+    /// browser, by the recovery key (SYN-06.16).
+    WebRecoverySignIn,
+    /// `POST /v1/web/registration/challenge`, a recovery session: the
+    /// challenge and user handle of a new passkey (WEB-03.4).
+    WebRegistrationChallenge,
+    /// `POST /v1/web/registration`, a recovery session: the new passkey with
+    /// the account's signature; a browser's device (SYN-06.16).
+    WebRegistration,
 }
 
 impl Route {
@@ -183,12 +205,17 @@ impl Route {
             Route::WebSignIn => "web_signin",
             Route::WebApprovalChallenge => "web_approval_challenge",
             Route::WebApprovalClaim => "web_approval_claim",
+            Route::WebClaimExisting => "web_claim_existing",
+            Route::WebRecoverySignIn => "web_recovery_signin",
+            Route::WebRegistrationChallenge => "web_registration_challenge",
+            Route::WebRegistration => "web_registration",
         }
     }
 
     /// True when the route needs `Authorization: Bearer` (SYN-01.4). The
     /// approval routes that take the approval code (`Authorization:
-    /// Approval`), alone or in place of a session, check it themselves.
+    /// Approval`), alone or in place of a session, check it themselves, and so
+    /// do the two that take a recovery session's token only (SYN-06.16).
     #[must_use]
     pub fn needs_session(&self) -> bool {
         !matches!(
@@ -208,6 +235,9 @@ impl Route {
                 | Route::WebSignIn
                 | Route::WebApprovalChallenge
                 | Route::WebApprovalClaim
+                | Route::WebRecoverySignIn
+                | Route::WebRegistrationChallenge
+                | Route::WebRegistration
         )
     }
 
@@ -227,6 +257,8 @@ impl Route {
                 | Route::WebSignIn
                 | Route::WebApprovalChallenge
                 | Route::WebApprovalClaim
+                | Route::WebClaimExisting
+                | Route::WebRecoverySignIn
         )
     }
 }
@@ -264,6 +296,10 @@ pub fn find(method: &str, path: &str) -> Match {
         WEB_SIGNIN => post(method, Route::WebSignIn),
         WEB_APPROVAL_CHALLENGE => post(method, Route::WebApprovalChallenge),
         WEB_APPROVAL_CLAIM => post(method, Route::WebApprovalClaim),
+        WEB_CLAIM_EXISTING => post(method, Route::WebClaimExisting),
+        WEB_RECOVERY_SIGNIN => post(method, Route::WebRecoverySignIn),
+        WEB_REGISTRATION_CHALLENGE => post(method, Route::WebRegistrationChallenge),
+        WEB_REGISTRATION => post(method, Route::WebRegistration),
         DEVICES if method == "GET" => Match::Route(Route::Devices),
         DEVICES => Match::MethodNotAllowed("GET"),
         SIGNOUT_EVERYWHERE => post(method, Route::SignOutEverywhere),
@@ -714,6 +750,15 @@ mod tests {
                 "web_approval_challenge",
             ),
             (Route::WebApprovalClaim, false, true, "web_approval_claim"),
+            (Route::WebClaimExisting, true, true, "web_claim_existing"),
+            (Route::WebRecoverySignIn, false, true, "web_recovery_signin"),
+            (
+                Route::WebRegistrationChallenge,
+                false,
+                false,
+                "web_registration_challenge",
+            ),
+            (Route::WebRegistration, false, false, "web_registration"),
         ];
         for (route, session, signin, name) in all {
             assert_eq!(

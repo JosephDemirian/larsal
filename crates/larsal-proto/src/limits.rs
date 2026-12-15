@@ -64,6 +64,9 @@ pub const SESSION_MAX_SECONDS: u64 = 8 * 60 * 60;
 /// A browser's session ends this long after it was made, used or not
 /// (WEB-03.7, SYN-04.13).
 pub const WEB_SESSION_MAX_SECONDS: u64 = 4 * 60 * 60;
+/// A browser's recovery session ends this long after it was made, used or
+/// not (SYN-06.16).
+pub const RECOVERY_SESSION_SECONDS: u64 = 15 * 60;
 /// An approval request lives this long from its creation, on the server's
 /// clock and on each Mac's own (SYN-06.11, SYN-05.6; Bitwarden's Log in
 /// with device: 15 minutes).
@@ -139,5 +142,6 @@ mod tests {
             (4096, 16_384, 8)
         );
         assert_eq!(WEB_SESSION_MAX_SECONDS, 14_400);
+        assert_eq!(RECOVERY_SESSION_SECONDS, 900);
     }
 }

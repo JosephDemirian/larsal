@@ -147,6 +147,18 @@ pub fn larsal_server() -> LarsalServer {
 /// [`larsal_server`] with a release server's rule: every vault upload is
 /// signed by the account's identity key (SYN-01.7, E17-S1).
 pub fn larsal_server_strict() -> LarsalServer {
+    larsal_server_with(
+        larsal_server::http::Config::default(),
+        larsal_server::web::Settings::default(),
+    )
+}
+
+/// [`larsal_server_strict`] with these limits and this web vault (WEB-02.1;
+/// E20-S7): with one, a Mac signs for the web origin ([`Server::sign_for`]).
+pub fn larsal_server_with(
+    config: larsal_server::http::Config,
+    web: larsal_server::web::Settings,
+) -> LarsalServer {
     let data = scratch("server");
     let root = data.0.clone();
     let (tx, rx) = mpsc::channel();
@@ -156,8 +168,8 @@ pub fn larsal_server_strict() -> LarsalServer {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let config = larsal_server::http::Config::default();
-            let server = larsal_server::Server::start(&root, 0, config)
+            let origin = web.origin.as_deref();
+            let server = larsal_server::Server::start_web(&root, 0, config, origin, &web)
                 .await
                 .unwrap();
             let cert = server.certificate();

@@ -30,6 +30,9 @@
 //! E20-S5 lets a browser sign in to the web vault with its passkey
 //! (`webauthn.rs`; WEB-03): a new one joins by an approval code as a Mac does
 //! (SYN-06.15), and its session serves a short list of routes (SYN-04.13).
+//! E20-S7 (`webauthn/join.rs`) lets one join by the Recovery Kit with no Mac
+//! (SYN-06.16) and one that has joined claim a code with its own session
+//! (SYN-06.17); the device list gives each browser's proof (SYN-04.14).
 //!
 //! Guarantees: the server listens on 127.0.0.1 only (architecture "Rules for
 //! this part" 5); every request is untrusted, and no reply holds text from
@@ -93,8 +96,20 @@ impl std::error::Error for Error {}
 // ponytail: plain stderr lines, no levels or filter; add them when a
 // hosted server needs them (E19).
 pub(crate) fn log(line: fmt::Arguments<'_>) {
+    #[cfg(any(test, feature = "test-seams"))]
+    LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line.to_string());
     eprintln!("larsal-server: {line}");
 }
+
+/// Tests only: every line [`log`] wrote in this process
+/// ([`TestSeams::log_lines`]).
+// ponytail: one list for every server of the process, never emptied; a
+// list of each server's own when a test needs only those.
+#[cfg(any(test, feature = "test-seams"))]
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// A server ready to serve: its data folder is open, its certificate
 /// loaded and its port bound on 127.0.0.1.
@@ -221,12 +236,13 @@ impl Server {
 
 /// Tests only: built with the `test-seams` feature, which only larsal-server's
 /// own tests and larsal-sync's test server turn on, so a release server has
-/// none of this. Six seams: the test clock (`set_clock`), the switch that
+/// none of this. Seven seams: the test clock (`set_clock`), the switch that
 /// lets an account with no keys row upload unsigned (`allow_unsigned`, E16's
 /// tests), the request log (`requests`), the refused uploads
 /// (`refuse_uploads`) and the refused sessions (`refuse_sessions`), these
-/// three E16-S9's, and the web vault's challenge with a known nonce
-/// (`open_challenge`, E20-S5). No seam writes a device row: a second device joins
+/// three E16-S9's, the web vault's challenge with a known nonce
+/// (`open_challenge`, E20-S5) and the log's lines (`log_lines`, E20-S7). No
+/// seam writes a device row: a second device joins
 /// only by approval (SYN-06.11) or by Recovery Kit (SYN-06.12), as on a
 /// release server (E17-S2's ruling (7)).
 #[cfg(any(test, feature = "test-seams"))]
@@ -299,6 +315,17 @@ impl TestSeams {
     ) -> Result<(), Error> {
         webauthn::open_challenge(&self.blobs, &self.auth, nonce, registration)
     }
+
+    /// E20-S7 round 2 (C2-6): every line the log took in this process, of
+    /// every server in it, in order: what a test searches for a secret, more
+    /// than the request lines of `requests`.
+    #[must_use]
+    pub fn log_lines(&self) -> Vec<String> {
+        LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[cfg(test)]
@@ -319,10 +346,12 @@ mod tests {
     /// no seam writes a device row. The seams are, in order, the clock
     /// (set_clock), the unsigned switch (allow_unsigned), the request log
     /// (requests), the refused uploads (refuse_uploads), the refused
-    /// sessions (refuse_sessions) and, from E20-S5, the web vault's challenge
-    /// with a known nonce (open_challenge), and none opens the store or names a
+    /// sessions (refuse_sessions), from E20-S5, the web vault's challenge
+    /// with a known nonce (open_challenge) and, from E20-S7, the log's lines
+    /// (log_lines), and none opens the store or names a
     /// device; the store writes a device row in one place, which only
-    /// sign-up, the recovery sign-in and the approval's seal call.
+    /// sign-up, the recovery sign-in, the approval's seal and, from E20-S7, a
+    /// browser's registration call.
     #[test]
     fn syn04_t14_no_seam_writes_a_device_row() {
         let lib = include_str!("lib.rs");
@@ -344,7 +373,8 @@ mod tests {
                 "requests",
                 "refuse_uploads",
                 "refuse_sessions",
-                "open_challenge"
+                "open_challenge",
+                "log_lines"
             ],
             "the seams"
         );
@@ -359,15 +389,21 @@ mod tests {
             assert!(!seams.contains(word), "a seam names {word}");
         }
         let store = include_str!("store.rs");
+        let web = include_str!("store/web.rs");
         assert_eq!(store.matches("INSERT INTO devices").count(), 1);
-        let callers: Vec<&str> = store
-            .split("\npub(crate) fn ")
-            .filter(|f| f.contains("insert_device(&tx"))
-            .map(|f| f.split('(').next().unwrap_or(""))
-            .collect();
+        assert_eq!(web.matches("INSERT INTO devices").count(), 0);
+        let callers = |file: &'static str| -> Vec<&str> {
+            file.split("\npub(crate) fn ")
+                .filter(|f| f.contains("insert_device(&tx"))
+                .map(|f| f.split('(').next().unwrap_or(""))
+                .collect()
+        };
         assert_eq!(
-            callers,
-            ["create_account", "recover_device", "seal_approval"],
+            (callers(store), callers(web)),
+            (
+                vec!["create_account", "recover_device", "seal_approval"],
+                vec!["register"]
+            ),
             "the only writers of a device row"
         );
     }

@@ -18,7 +18,10 @@
 mod cbor;
 mod records;
 
-pub use records::{WebClaim, WebRegistrationChallenge, WebSession, WebSignIn};
+pub use records::{
+    WebClaim, WebClaimExisting, WebRecoverySession, WebRecoverySignIn, WebRegistered,
+    WebRegistration, WebRegistrationChallenge, WebSession, WebSignIn,
+};
 
 use crate::Error;
 use crate::limits::{AUTHENTICATOR_DATA, CREDENTIAL_ID, MAX_ATTESTATION_OBJECT, MAX_CLIENT_DATA};

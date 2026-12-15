@@ -17,7 +17,7 @@ use larsal_proto::approval::{
     ApprovalState, CODE_BYTES, CompareCommit, CompareKeys, KEYS_C, KEYS_R,
 };
 use larsal_proto::base32;
-use larsal_proto::messages::{device_list, read_device_list};
+use larsal_proto::messages::{AccountId, Verdict, device_list, read_device_list};
 use libfuzzer_sys::fuzz_target;
 
 /// A record that reads reads back the same once written.
@@ -64,6 +64,11 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(approval::keys_r(&identity, &device).unwrap(), data);
     }
     if let Ok(items) = read_device_list(data) {
+        for item in &items {
+            // E20-S7: no signature here is this identity key's.
+            let verdict = item.verdict(&AccountId::from_bytes([2; 16]), &[7; 1984]);
+            assert_ne!(verdict, Verdict::SignedBrowser);
+        }
         assert_eq!(read_device_list(&device_list(&items)), Ok(items));
     }
 

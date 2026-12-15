@@ -486,6 +486,26 @@ fn web03_8_records_round_trip_and_refusals() {
         account_id: Id::from_bytes([2; 16]),
         public_key: [4; 65],
     };
+    let existing = WebClaimExisting {
+        code: SecretBytes::new(vec![8; 16]),
+    };
+    let recovery = WebRecoverySignIn {
+        account_id: Id::from_bytes([2; 16]),
+        nonce: [1; 32],
+        signature: [5; 64],
+    };
+    let recovered = WebRecoverySession {
+        token: SecretBytes::new(vec![7; 32]),
+        expires: 1_800_000_900,
+        registration_id: Id::from_bytes([3; 16]),
+    };
+    let registration = WebRegistration {
+        claim: claim.clone(),
+        device_signature: vec![6; 3373],
+    };
+    let registered = WebRegistered {
+        device_id: Id::from_bytes([1; 16]),
+    };
     assert_eq!(WebSignIn::read(&sign_in.to_json()), Ok(sign_in.clone()));
     assert_eq!(
         WebRegistrationChallenge::read(&challenge.to_json()),
@@ -494,10 +514,21 @@ fn web03_8_records_round_trip_and_refusals() {
     assert_eq!(WebClaim::read(&claim.to_json()), Ok(claim.clone()));
     let back = WebSession::read(&session.to_json()).unwrap();
     assert_eq!(back.session.token.expose(), &[7; 32]);
+    let back = WebClaimExisting::read(&existing.to_json()).unwrap();
+    assert_eq!(back.code.expose(), &[8; 16]);
+    assert_eq!(WebRecoverySignIn::read(&recovery.to_json()), Ok(recovery));
+    let back = WebRecoverySession::read(&recovered.to_json()).unwrap();
+    assert_eq!(back.token.expose(), &[7; 32]);
+    assert_eq!(back.expires, recovered.expires);
+    assert_eq!(
+        WebRegistration::read(&registration.to_json()),
+        Ok(registration.clone())
+    );
+    assert_eq!(WebRegistered::read(&registered.to_json()), Ok(registered));
 
     // Each record, its reader, and its fields: the lengths a byte string may
     // not have, or none for another kind of field.
-    let records: [(Vec<u8>, Read, Fields<'_>); 4] = [
+    let records: [(Vec<u8>, Read, Fields<'_>); 9] = [
         (
             sign_in.to_json(),
             |b| WebSignIn::read(b).map(|r| r.to_json()),
@@ -543,6 +574,45 @@ fn web03_8_records_round_trip_and_refusals() {
                 ("public_key", &[64, 66]),
             ],
         ),
+        (
+            existing.to_json(),
+            |b| WebClaimExisting::read(b).map(|r| r.to_json()),
+            &[("code", &[])],
+        ),
+        (
+            recovery.to_json(),
+            |b| WebRecoverySignIn::read(b).map(|r| r.to_json()),
+            &[
+                ("account_id", &[]),
+                ("nonce", &[31, 33]),
+                ("signature", &[63, 65]),
+            ],
+        ),
+        (
+            recovered.to_json(),
+            |b| WebRecoverySession::read(b).map(|r| r.to_json()),
+            &[
+                ("token", &[31, 33]),
+                ("expires", &[]),
+                ("registration_id", &[]),
+            ],
+        ),
+        (
+            registration.to_json(),
+            |b| WebRegistration::read(b).map(|r| r.to_json()),
+            &[
+                ("device_name", &[]),
+                ("credential_id", &[15, 1024]),
+                ("client_data_json", &[0, 4097]),
+                ("attestation_object", &[0, 16_385]),
+                ("device_signature", &[0, 64, 3372, 3374]),
+            ],
+        ),
+        (
+            registered.to_json(),
+            |b| WebRegistered::read(b).map(|r| r.to_json()),
+            &[("device_id", &[])],
+        ),
     ];
     for (record, read, fields) in records {
         let text = String::from_utf8(record.clone()).unwrap();
@@ -583,9 +653,40 @@ fn web03_8_records_round_trip_and_refusals() {
     };
     assert_eq!(WebSignIn::read(&none.to_json()), Ok(none));
 
-    // SYN-01.13: no challenge, token or signature in a `Debug` text.
+    // SYN-06.17: the code as the approval routes take it, in one form only.
+    let sent = String::from_utf8(existing.to_json()).unwrap();
+    let code = "BAEAQCAIBAEAQCAIBAEAQCAIBA";
+    assert_eq!(sent, format!(r#"{{"code":"{code}"}}"#));
+    for bad in [
+        &code.to_lowercase(),
+        &code[1..],
+        "BAEA QCAI BAEA QCAI BAEA QCAI BA",
+        "BAEA-QCAI-BAEA-QCAI-BAEA-QCAI-BA",
+        "BAEAQCAIBAEAQCAIBAEAQCAIBB",
+        "BAEAQCAIBAEAQCAIBAEAQCAIB1",
+        "BAEAQCAIBAEAQCAIBAEAQCAIBA======",
+        "",
+    ] {
+        let sent = sent.replacen(code, bad, 1);
+        let read = WebClaimExisting::read(sent.as_bytes());
+        assert_eq!(read.err(), Some(Error::Invalid("code")), "{bad}");
+    }
+
+    // SYN-01.13: no challenge, code, token or signature in a `Debug` text.
     assert_eq!(format!("{sign_in:?}"), "WebSignIn([hidden])");
     assert_eq!(format!("{claim:?}"), "WebClaim([hidden])");
+    assert_eq!(format!("{existing:?}"), "WebClaimExisting([hidden])");
+    assert_eq!(format!("{registration:?}"), "WebRegistration([hidden])");
+    let shown = format!("{recovery:?}");
+    assert!(
+        !shown.contains("1, 1") && !shown.contains("5, 5"),
+        "{shown}"
+    );
+    let shown = format!("{recovered:?}");
+    assert!(
+        shown.contains("[hidden]") && !shown.contains("7, 7"),
+        "{shown}"
+    );
     let client = vector("16.2", "registration.clientDataJSON");
     let client = ClientData::read(&client).unwrap();
     assert_eq!(format!("{client:?}"), "ClientData([hidden])");

@@ -4,6 +4,7 @@
 //! [`crate::messages::Challenge`].
 
 use crate::Error;
+use crate::approval::{code_chars, strict_code};
 use crate::limits::{
     AUTHENTICATOR_DATA, CREDENTIAL_ID, MAX_ATTESTATION_OBJECT, MAX_CLIENT_DATA, MAX_JSON,
     MAX_SIGNATURE, MIN_SIGNATURE,
@@ -13,6 +14,8 @@ use crate::messages::{
     read_record, text, write,
 };
 use larsal_crypto::base64::{self, Form};
+use larsal_crypto::pq::SIGNATURE;
+use larsal_crypto::secret::SecretBytes;
 use larsal_model::json::Value;
 use std::fmt;
 
@@ -228,20 +231,219 @@ impl WebClaim {
         })
     }
 
-    /// The record's bytes.
-    #[must_use]
-    pub fn to_json(&self) -> Vec<u8> {
-        write(&larsal_model::json!({
+    fn value(&self) -> Value {
+        larsal_model::json!({
             "device_name": self.device_name.as_str(),
             "credential_id": b64(&self.credential_id),
             "client_data_json": b64(&self.client_data_json),
             "attestation_object": b64(&self.attestation_object)
-        }))
+        })
+    }
+
+    /// The record's bytes.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        write(&self.value())
     }
 }
 
 impl fmt::Debug for WebClaim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("WebClaim([hidden])")
+    }
+}
+
+/// `POST /v1/web/approvals/claim-existing` (SYN-06.17): the approval code, in
+/// the body because the browser's own session is in the `Authorization` line.
+///
+/// Guarantees: the `Debug` output hides the code (SYN-01.13).
+pub struct WebClaimExisting {
+    /// The approval code's 16 bytes.
+    pub code: SecretBytes,
+}
+
+impl WebClaimExisting {
+    /// Reads the record; the code is its 26 base32 characters in the one form
+    /// [`crate::approval::approval`] takes.
+    ///
+    /// # Errors
+    /// As [`read_record`], or a missing or invalid code.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let map = read_record(bytes, MAX_JSON)?;
+        let code = strict_code(text(&map, "code")?.as_bytes());
+        Ok(Self {
+            code: code.ok_or(Error::Invalid("code"))?,
+        })
+    }
+
+    /// The record's bytes; they hold the code.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        write(&larsal_model::json!({"code": code_chars(&self.code).expose()}))
+    }
+}
+
+impl fmt::Debug for WebClaimExisting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebClaimExisting([hidden])")
+    }
+}
+
+/// `POST /v1/web/recovery/signin` (SYN-06.16): the recovery key's signature
+/// over [`crate::signin::web_recovery_message`].
+///
+/// Guarantees: the `Debug` output hides the nonce and the signature
+/// (SYN-01.13): together they sign in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WebRecoverySignIn {
+    /// The account of the kit.
+    pub account_id: AccountId,
+    /// The nonce of its recovery challenge.
+    pub nonce: [u8; 32],
+    /// The Ed25519 signature.
+    pub signature: [u8; 64],
+}
+
+impl WebRecoverySignIn {
+    /// Reads the record.
+    ///
+    /// # Errors
+    /// As [`read_record`], or a missing or invalid field.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let map = read_record(bytes, MAX_JSON)?;
+        Ok(Self {
+            account_id: id(&map, "account_id")?,
+            nonce: array(&map, "nonce")?,
+            signature: array(&map, "signature")?,
+        })
+    }
+
+    /// The record's bytes.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        write(&larsal_model::json!({
+            "account_id": self.account_id.to_string(),
+            "nonce": b64(&self.nonce),
+            "signature": b64(&self.signature)
+        }))
+    }
+}
+
+impl fmt::Debug for WebRecoverySignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebRecoverySignIn")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reply to a passed recovery sign-in of a browser (SYN-06.16 step 2).
+///
+/// Guarantees: the token is wiped when dropped, and the `Debug` output hides
+/// it.
+#[derive(Debug)]
+pub struct WebRecoverySession {
+    /// The recovery session's token, 32 bytes.
+    pub token: SecretBytes,
+    /// The first second, on the server's clock, at which it has ended.
+    pub expires: u64,
+    /// What the browser's device signature covers; used once.
+    pub registration_id: Id,
+}
+
+impl WebRecoverySession {
+    /// Reads the record.
+    ///
+    /// # Errors
+    /// As [`read_record`], or a missing or invalid field.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let map = read_record(bytes, MAX_JSON)?;
+        Ok(Self {
+            token: SecretBytes::new(array::<32>(&map, "token")?.to_vec()),
+            expires: number(&map, "expires")?,
+            registration_id: id(&map, "registration_id")?,
+        })
+    }
+
+    /// The record's bytes; they hold the token, as the reply must.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        let token = base64::encode_secret(Form::Url, self.token.expose());
+        write(&larsal_model::json!({
+            "token": token.expose(),
+            "expires": self.expires,
+            "registration_id": self.registration_id.to_string()
+        }))
+    }
+}
+
+/// `POST /v1/web/registration` (SYN-06.16 step 5): the new passkey, as a
+/// [`WebClaim`], and the account identity key's signature over
+/// [`crate::approval::device_message`] with the registration id.
+///
+/// Guarantees: the `Debug` output hides everything (SYN-01.13): the client
+/// data holds the challenge.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebRegistration {
+    /// The passkey and the browser's name.
+    pub claim: WebClaim,
+    /// The composite signature, 3,373 bytes (CRY-05.5).
+    pub device_signature: Vec<u8>,
+}
+
+impl WebRegistration {
+    /// Reads the record.
+    ///
+    /// # Errors
+    /// As [`WebClaim::read`], or a missing or invalid signature.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let map = read_record(bytes, MAX_JSON)?;
+        Ok(Self {
+            claim: WebClaim::read(bytes)?,
+            device_signature: byte_string(&map, "device_signature", SIGNATURE..=SIGNATURE)?,
+        })
+    }
+
+    /// The record's bytes.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        let mut record = self.claim.value();
+        if let Value::Object(map) = &mut record {
+            let signature = b64(&self.device_signature);
+            map.insert("device_signature".to_owned(), signature.into());
+        }
+        write(&record)
+    }
+}
+
+impl fmt::Debug for WebRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebRegistration([hidden])")
+    }
+}
+
+/// The reply to a passed registration: the browser's device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebRegistered {
+    /// The new device.
+    pub device_id: DeviceId,
+}
+
+impl WebRegistered {
+    /// Reads the record.
+    ///
+    /// # Errors
+    /// As [`read_record`], or a missing or invalid id.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let map = read_record(bytes, MAX_JSON)?;
+        Ok(Self {
+            device_id: id(&map, "device_id")?,
+        })
+    }
+
+    /// The record's bytes.
+    #[must_use]
+    pub fn to_json(&self) -> Vec<u8> {
+        write(&larsal_model::json!({"device_id": self.device_id.to_string()}))
     }
 }

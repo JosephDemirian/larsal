@@ -680,15 +680,16 @@ fn syn04_8_t11_the_client_lists_the_accounts_devices() {
     let (mut e, mut n, e_id, n_id) = w.two();
     for (c, mine) in [(&mut e, e_id), (&mut n, n_id)] {
         let list = c.devices().unwrap();
-        let mut ids: Vec<DeviceId> = list.iter().map(|d| d.device_id).collect();
+        assert!(list.iter().all(|(_, verdict)| *verdict == Verdict::Mac));
+        let mut ids: Vec<DeviceId> = list.iter().map(|(d, _)| d.device_id).collect();
         ids.sort_by_key(|d| *d.as_bytes());
         let mut want = vec![e_id, n_id];
         want.sort_by_key(|d| *d.as_bytes());
         assert_eq!(ids, want);
         let marked: Vec<DeviceId> = list
             .iter()
-            .filter(|d| d.this_device)
-            .map(|d| d.device_id)
+            .filter(|(d, _)| d.this_device)
+            .map(|(d, _)| d.device_id)
             .collect();
         assert_eq!(marked, [mine]);
     }
@@ -726,7 +727,7 @@ fn syn04_8_a_mac_that_revokes_itself_drops() {
     assert!(!n.signed_in());
     let list = e.devices().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].device_id, e_id);
+    assert_eq!(list[0].0.device_id, e_id);
 }
 
 /// E17-S3 checks 2 and 3 at the client, SYN-04.9, SYN-04 T12: E signs out
@@ -740,8 +741,8 @@ fn syn04_9_t12_sign_out_everywhere_at_the_client() {
     assert!(e.signed_in(), "E signed in again");
     let list = e.devices().unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].device_id, e_id);
-    assert!(list[0].this_device);
+    assert_eq!(list[0].0.device_id, e_id);
+    assert!(list[0].0.this_device);
     assert_eq!(n.list().unwrap_err(), Fail::SignedOut);
     assert!(n.must_drop());
     assert!(!e.must_drop());

@@ -10,11 +10,15 @@
 //!   `POST /v1/approvals/claim`. From there `approvals.rs` runs SYN-06.11 as
 //!   for a Mac; the seal makes the browser's row.
 //!
-//! The four are served only with a web origin (WEB-02.1; `http.rs` answers
+//! The routes of [`join`] are E20-S7's: a browser by the Recovery Kit, and a
+//! known browser's claim of a code.
+//!
+//! All are served only with a web origin (WEB-02.1; `http.rs` answers
 //! 404 without one). larsal-proto's `webauthn.rs` reads what the browser
 //! sends; this module checks it: [`new_passkey`] is WebAuthn Level 3 section
 //! 7.1 as WEB-03.5 says it, [`assertion`] section 7.2 as WEB-03.6 does, and
-//! [`serves`] is the one list of what a browser's session may call.
+//! [`serves`] and [`recovery_serves`] are the one list of what a browser's
+//! session and its recovery session may call.
 //!
 //! Guarantees: a challenge is used once, at the first request that names it,
 //! whether that request passes or fails. A refused sign-in is 401 with one
@@ -45,6 +49,8 @@ use larsal_proto::webauthn::{
 };
 use rusqlite::Connection;
 use std::sync::Arc;
+
+pub(crate) mod join;
 
 /// The web origin (WEB-02.2), and the RP ID its passkeys are for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,21 +89,41 @@ fn sha256(parts: &[&[u8]]) -> Result<[u8; 32], Error> {
 /// SYN-04.13 and SYN-06.11 step 5: whether the session of `caller` serves
 /// `route`, judged by its device as it is at this request; every other route
 /// answers it 403 and does nothing. A browser reads: its account's keys,
-/// vaults and key-file parts. A pending device, a Mac or a browser, reads
+/// vaults and key-file parts; and it claims a code with the device it has
+/// (SYN-06.17), which no Mac does. A pending device, a Mac or a browser, reads
 /// the keys and confirms its own request (`approvals.rs` checks that it is its
 /// own); a pending Mac's answers on the two approval routes are theirs. A
 /// later story adds its route of SYN-04.13's list here.
 pub(crate) fn serves(caller: &Caller, route: Route) -> bool {
-    use Route::{ApprovalDelete, ApprovalGet, KeyPartGet, KeysGet, SignOut, VaultGet, Vaults};
+    use Route::{
+        ApprovalDelete, ApprovalGet, KeyPartGet, KeysGet, SignOut, VaultGet, Vaults,
+        WebClaimExisting,
+    };
     match (caller.browser, caller.pending) {
-        (false, false) => true,
+        (false, false) => !matches!(route, WebClaimExisting),
         (false, true) => matches!(route, KeysGet | ApprovalGet(_) | ApprovalDelete(_)),
         (true, true) => matches!(route, KeysGet | ApprovalGet(_) | SignOut),
         (true, false) => matches!(
             route,
-            KeysGet | ApprovalGet(_) | SignOut | Vaults | VaultGet(_) | KeyPartGet(_)
+            KeysGet
+                | ApprovalGet(_)
+                | SignOut
+                | Vaults
+                | VaultGet(_)
+                | KeyPartGet(_)
+                | WebClaimExisting
         ),
     }
+}
+
+/// SYN-06.16 step 3: whether a recovery session serves `route`. It is no
+/// device's session: at every other route its token is an unknown one (401).
+pub(crate) fn recovery_serves(route: Route) -> bool {
+    use Route::{KeysGet, SignOut, WebRegistration, WebRegistrationChallenge};
+    matches!(
+        route,
+        KeysGet | SignOut | WebRegistrationChallenge | WebRegistration
+    )
 }
 
 /// What WEB-03.5 steps 7 to 17 and WEB-03.6 steps 10 to 18 both ask: the
@@ -131,7 +157,7 @@ pub(crate) enum Refused {
 
 /// WEB-03.5 (section 7.1 steps 5 to 27): the checks of a new passkey, for
 /// the one registration challenge open for `owner`, the approval's id
-/// (E20-S7: or the registration's). The challenge is used up whatever comes
+/// or the registration's. The challenge is used up whatever comes
 /// of it; nothing else is written, and the caller stores the record.
 pub(crate) fn new_passkey(
     db: &Connection,
@@ -466,6 +492,84 @@ mod tests {
             let got = [&active, &pending, &new_mac].map(|c| serves(c, route));
             assert_eq!(got, want, "{route:?}");
             assert!(serves(&mac, route));
+        }
+    }
+
+    /// E20-S7 round 2 (C1 F1), SYN-06.16 step 3, SYN-06.17: E20-S7's four
+    /// routes for each session, and the routes of a recovery session, which
+    /// is no device's: the routes above and all others but its four are
+    /// none of its. Three of the four take no device's session, so `serves`
+    /// is never asked for them.
+    #[test]
+    fn syn06_16_syn06_17_the_four_routes_and_a_recovery_session() {
+        let id = Id::from_bytes([1; 16]);
+        let caller = |browser, pending| Caller {
+            account: AccountId::from_bytes([2; 16]),
+            device: DeviceId::from_bytes([3; 16]),
+            session: [4; 32],
+            pending,
+            browser,
+        };
+        // Browser, pending browser, pending Mac, Mac.
+        let callers = [(true, false), (true, true), (false, true), (false, false)];
+        let callers = callers.map(|(browser, pending)| caller(browser, pending));
+        let claims = callers
+            .each_ref()
+            .map(|c| serves(c, Route::WebClaimExisting));
+        assert_eq!(claims, [true, false, false, false]);
+        assert!(Route::WebClaimExisting.needs_session());
+        for route in [
+            Route::WebRecoverySignIn,
+            Route::WebRegistrationChallenge,
+            Route::WebRegistration,
+        ] {
+            assert!(!route.needs_session(), "{route:?}");
+        }
+        let its_own = [
+            Route::KeysGet,
+            Route::SignOut,
+            Route::WebRegistrationChallenge,
+            Route::WebRegistration,
+        ];
+        for route in its_own {
+            assert!(recovery_serves(route), "{route:?}");
+        }
+        for route in [
+            Route::Health,
+            Route::Vaults,
+            Route::VaultGet(id),
+            Route::VaultPut(id),
+            Route::Accounts,
+            Route::Challenge,
+            Route::SignIn,
+            Route::DeviceDelete(id),
+            Route::Devices,
+            Route::SignOutEverywhere,
+            Route::KeysPut,
+            Route::KeyPartPut(id),
+            Route::KeyPartGet(id),
+            Route::RecoveryChallenge,
+            Route::RecoverySignIn,
+            Route::Approvals,
+            Route::ApprovalClaim,
+            Route::ApprovalGet(id),
+            Route::ApprovalCommit(id),
+            Route::ApprovalKeys(id),
+            Route::ApprovalReveal(id),
+            Route::ApprovalSeal(id),
+            Route::ApprovalDelete(id),
+            Route::GroupCreate,
+            Route::Groups,
+            Route::GroupEntries(id, 1),
+            Route::GroupAppend(id),
+            Route::WebChallenge,
+            Route::WebSignIn,
+            Route::WebApprovalChallenge,
+            Route::WebApprovalClaim,
+            Route::WebClaimExisting,
+            Route::WebRecoverySignIn,
+        ] {
+            assert!(!recovery_serves(route), "{route:?}");
         }
     }
 }

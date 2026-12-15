@@ -16,7 +16,8 @@ use crate::client::Revoked;
 use crate::state::{Link, Measures};
 use crate::sync::{Local, Merge, Status, Unproven, first_upload, hash, run};
 use crate::test_server::{
-    LarsalServer, Memory, Request, Scripted, TestClock, approve, larsal_server_strict,
+    LarsalServer, Memory, Request, Scratch, Scripted, TestClock, approve, larsal_server_strict,
+    larsal_server_with, scratch,
 };
 use larsal_crypto::account::AccountKeys;
 use larsal_crypto::base64::{self, Form};
@@ -148,6 +149,8 @@ fn link(c: &Server<DeviceKey>, vault: VaultId) -> Link {
 struct World {
     app: LarsalServer,
     proxy: Scripted,
+    /// The host and the port a client signs for (SYN-04.4).
+    name: (&'static str, u16),
     t0: u64,
     minute: Cell<u64>,
     skipped: Cell<u64>,
@@ -163,11 +166,15 @@ struct Mac {
 
 impl World {
     fn new(proxy_of: impl FnOnce(&LarsalServer) -> Scripted) -> Self {
-        let app = larsal_server_strict();
+        Self::of(larsal_server_strict(), proxy_of)
+    }
+
+    fn of(app: LarsalServer, proxy_of: impl FnOnce(&LarsalServer) -> Scripted) -> Self {
         let t0 = now_seconds();
         app.seams.set_clock(t0);
         let proxy = proxy_of(&app);
         Self {
+            name: ("127.0.0.1", app.port),
             app,
             proxy,
             t0,
@@ -200,7 +207,7 @@ impl World {
 
     fn client(&self) -> Server<DeviceKey> {
         let mut c = Server::new(&self.proxy.address(), self.proxy.pin).unwrap();
-        c.sign_for_port(self.app.port);
+        c.sign_for(self.name.0, self.name.1);
         c
     }
 
@@ -1324,7 +1331,11 @@ fn syn06_11_b_a_wrong_password_then_the_right_one_confirms() {
     w.later();
     let listed = e.c.devices().unwrap();
     assert_eq!(listed.len(), 2);
-    assert!(listed.iter().any(|d| d.device_id == sealed.device_id()));
+    assert!(
+        listed
+            .iter()
+            .any(|(d, _)| d.device_id == sealed.device_id())
+    );
 }
 
 /// E17-S3, the lead's ruling (10) (b): the right password after the
@@ -1805,3 +1816,6 @@ fn syn06_11_b_r6_c1_09_a_confirm_answered_404_adopts_no_keys() {
 
 /// E17-S3, the lead's ruling (10) (a): Checker 1's tests of E17-S2.
 mod c1;
+
+/// E20-S7: a browser in the place of N.
+mod browser;

@@ -10,6 +10,8 @@
 mod common;
 #[path = "common/web.rs"]
 mod demo;
+#[path = "web03/join.rs"]
+mod join;
 #[path = "common/passkey.rs"]
 mod passkey;
 
@@ -1350,7 +1352,7 @@ fn syn02_3_t17_browser_rows_and_challenges() {
         let version: i64 = store(&site.s)
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let (ask, p) = site.pending().await;
         set_clock(&site.s, T0 + 95);
         let session = site.signed_in(&p).await;

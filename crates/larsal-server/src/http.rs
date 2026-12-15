@@ -336,6 +336,14 @@ async fn run(
     {
         return auth::unauthorized();
     }
+    // E20-S7: a browser's recovery session is no device's (SYN-06.16 step 3).
+    if webauthn::recovery_serves(route) {
+        match webauthn::join::session(headers, blobs, auth).await {
+            Ok(Some(s)) => return webauthn::join::serve(route, s, body, blobs, auth).await,
+            Ok(None) => {}
+            Err(e) => return failed(&e),
+        }
+    }
     let caller = if route.needs_session() {
         match auth::caller(headers, blobs, auth).await {
             Ok(caller) => Some(caller),
@@ -389,6 +397,12 @@ async fn run(
             webauthn::approval_challenge(headers, blobs, auth).await
         }
         (Route::WebApprovalClaim, _) => webauthn::approval_claim(headers, body, blobs, auth).await,
+        (Route::WebClaimExisting, Some(c)) => {
+            webauthn::join::claim_existing(body, c, blobs, auth).await
+        }
+        (Route::WebRecoverySignIn, _) => webauthn::join::recovery_sign_in(body, blobs, auth).await,
+        // These two take a recovery session, and this request has none.
+        (Route::WebRegistrationChallenge | Route::WebRegistration, _) => unauthorized(),
         // A session route always has its caller here.
         (_, None) => unauthorized(),
     }

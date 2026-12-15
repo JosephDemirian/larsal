@@ -5,10 +5,12 @@
 //! SYN-04; later stories add theirs on [`read_record`].
 
 use crate::Error;
+use crate::approval::device_message;
 use crate::limits::{
     MAX_DEVICE_NAME, MAX_JSON, MAX_RECORD_DEPTH, MAX_RECORD_NUMBER, MAX_SIGNATURE,
 };
 use larsal_crypto::base64::{self, Form};
+use larsal_crypto::pq::{self, SIGNATURE};
 use larsal_crypto::secret::SecretBytes;
 use larsal_model::json::{self, Map, Value};
 use std::fmt;
@@ -265,10 +267,11 @@ pub fn read_vault_list(bytes: &[u8]) -> Result<Vec<VaultVersion>, Error> {
         .collect()
 }
 
-/// One device of the account as `GET /v1/devices` names it (SYN-04.8):
-/// `{"device_id","name","added","last_seen","this_device"}`. `added` and
-/// `last_seen` are seconds since 1970 (UTC) on the server's clock;
-/// `last_seen` is kept to the minute.
+/// One device of the account as `GET /v1/devices` names it (SYN-04.8,
+/// SYN-04.14): `{"device_id","name","added","last_seen","this_device","kind",
+/// "public_key","device_signature","signed_id"}`. `added` and `last_seen` are
+/// seconds since 1970 (UTC) on the server's clock; `last_seen` is kept to the
+/// minute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceItem {
     /// The device's id.
@@ -281,16 +284,94 @@ pub struct DeviceItem {
     pub last_seen: u64,
     /// True for the device of the session that asked, only.
     pub this_device: bool,
+    /// What the server says it is.
+    pub kind: DeviceKind,
+}
+
+/// What a device of the list is (SYN-04.14), by the server's word: only
+/// [`DeviceItem::verdict`] says what a Mac may show of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// A Mac; the three fields of a browser's proof are `""`.
+    Mac,
+    /// A browser with its proof; `None` when the three fields are not a key,
+    /// a signature and an id.
+    Browser(Option<BrowserProof>),
+}
+
+/// What an account signed when it let a browser in (SYN-04.14, CRY-05.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserProof {
+    /// The browser's device key, its passkey's: 65 SEC1 bytes.
+    pub public_key: [u8; 65],
+    /// The identity key's composite signature over
+    /// [`crate::approval::device_message`], 3,373 bytes.
+    pub device_signature: Vec<u8>,
+    /// The approval or registration id the signature covers.
+    pub signed_id: Id,
+}
+
+/// What a Mac may say of a device of the list (SYN-04.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// A Mac, by the server's word: the list holds no proof of one.
+    Mac,
+    /// A browser this account signed (`MSG-ACCOUNT-KIND-BROWSER`).
+    SignedBrowser,
+    /// A browser this account did not sign: the Mac says so and offers to
+    /// revoke it (`MSG-ACCOUNT-BROWSER-UNSIGNED`).
+    UnsignedBrowser,
+}
+
+/// The fields of a browser's proof, each `""` for a Mac.
+const PROOF: [&str; 3] = ["public_key", "device_signature", "signed_id"];
+
+impl BrowserProof {
+    fn of(map: &Map) -> Result<Self, Error> {
+        let [key, signature, signed] = PROOF;
+        Ok(Self {
+            public_key: array(map, key)?,
+            device_signature: byte_string(map, signature, SIGNATURE..=SIGNATURE)?,
+            signed_id: id(map, signed)?,
+        })
+    }
 }
 
 impl DeviceItem {
+    /// Judges this item (SYN-04.14) for `account` with `identity`, the
+    /// identity public key this Mac pinned, never one the server just sent.
+    #[must_use]
+    pub fn verdict(&self, account: &AccountId, identity: &[u8]) -> Verdict {
+        let proof = match &self.kind {
+            DeviceKind::Mac => return Verdict::Mac,
+            DeviceKind::Browser(proof) => proof.as_ref(),
+        };
+        let holds = proof.is_some_and(|p| {
+            device_message(account, &p.public_key, &p.signed_id)
+                .is_ok_and(|m| pq::composite_verify(identity, &m, &p.device_signature).is_ok())
+        });
+        if holds {
+            Verdict::SignedBrowser
+        } else {
+            Verdict::UnsignedBrowser
+        }
+    }
+
     fn value(&self) -> Value {
+        let (kind, proof) = match &self.kind {
+            DeviceKind::Mac => ("mac", None),
+            DeviceKind::Browser(proof) => ("browser", proof.as_ref()),
+        };
         larsal_model::json!({
             "device_id": self.device_id.to_string(),
             "name": self.name.as_str(),
             "added": self.added,
             "last_seen": self.last_seen,
-            "this_device": self.this_device
+            "this_device": self.this_device,
+            "kind": kind,
+            "public_key": proof.map_or_else(String::new, |p| b64(&p.public_key)),
+            "device_signature": proof.map_or_else(String::new, |p| b64(&p.device_signature)),
+            "signed_id": proof.map_or_else(String::new, |p| p.signed_id.to_string())
         })
     }
 
@@ -299,7 +380,18 @@ impl DeviceItem {
         if !device_name_ok(name) {
             return Err(Error::Invalid("name"));
         }
+        let mut empty = true;
+        for field in PROOF {
+            empty &= text(map, field)?.is_empty();
+        }
+        let kind = match text(map, "kind")? {
+            "mac" if empty => DeviceKind::Mac,
+            // A proof that does not read fails this item, not the list.
+            "browser" => DeviceKind::Browser(BrowserProof::of(map).ok()),
+            _ => return Err(Error::Invalid("kind")),
+        };
         Ok(Self {
+            kind,
             device_id: id(map, "device_id")?,
             name: name.to_owned(),
             added: number(map, "added")?,
@@ -325,8 +417,9 @@ pub fn device_list(devices: &[DeviceItem]) -> Vec<u8> {
 ///
 /// # Errors
 /// As [`read_record`], or `devices` missing, not an array, or an item that
-/// is not a valid device record (a name [`device_name_ok`] refuses
-/// included).
+/// is not a valid device record (a name [`device_name_ok`] refuses, or a
+/// proof at a Mac, included). A browser whose proof does not read is no
+/// error: its [`DeviceItem::verdict`] is [`Verdict::UnsignedBrowser`].
 pub fn read_device_list(bytes: &[u8]) -> Result<Vec<DeviceItem>, Error> {
     let map = read_record(bytes, MAX_JSON)?;
     map.get("devices")
@@ -1081,10 +1174,11 @@ mod tests {
         );
     }
 
-    /// SYN-04.8, SYN-01.8: each device of the list holds its five fields and
-    /// nothing else, and the client reads the list back; a missing field, a
-    /// flag that is not a boolean, a name SYN-04.2 refuses, an id that is not
-    /// 32 lowercase hex digits or a list that is not an array is refused.
+    /// SYN-04.8, SYN-04.14, SYN-01.8: each device of the list holds its nine
+    /// fields and nothing else, and the client reads the list back; a missing
+    /// field, a flag that is not a boolean, a name SYN-04.2 refuses, an id
+    /// that is not 32 lowercase hex digits, a kind of neither sort, a proof at
+    /// a Mac or a list that is not an array is refused.
     #[test]
     fn syn04_8_t11_device_list_record_written_and_read() {
         let one = DeviceItem {
@@ -1093,11 +1187,17 @@ mod tests {
             added: 1_800_000_000,
             last_seen: 1_800_000_060,
             this_device: true,
+            kind: DeviceKind::Mac,
         };
         let two = DeviceItem {
             device_id: Id::from_bytes([2; 16]),
-            name: "Mac 2".to_owned(),
+            name: "Browser".to_owned(),
             this_device: false,
+            kind: DeviceKind::Browser(Some(BrowserProof {
+                public_key: [3; 65],
+                device_signature: vec![4; 3373],
+                signed_id: Id::from_bytes([5; 16]),
+            })),
             ..one.clone()
         };
         let list = device_list(&[one.clone(), two.clone()]);
@@ -1114,14 +1214,31 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["added", "device_id", "last_seen", "name", "this_device"]
+                [
+                    "added",
+                    "device_id",
+                    "device_signature",
+                    "kind",
+                    "last_seen",
+                    "name",
+                    "public_key",
+                    "signed_id",
+                    "this_device"
+                ]
             );
+        }
+        let at = |i: usize, field: &str| items[i].as_object().unwrap().get(field).cloned();
+        assert_eq!(at(0, "kind"), Some("mac".into()));
+        assert_eq!(at(1, "kind"), Some("browser".into()));
+        for field in PROOF {
+            assert_eq!(at(0, field), Some("".into()), "{field}");
         }
         assert_eq!(read_device_list(&list).unwrap(), vec![one, two]);
         assert_eq!(read_device_list(br#"{"devices":[]}"#).unwrap(), vec![]);
         let good = concat!(
             r#"{"devices":[{"added":1,"device_id":"01010101010101010101010101010101","#,
-            r#""last_seen":0,"name":"Mac","this_device":false}]}"#
+            r#""last_seen":0,"name":"Mac","this_device":false,"kind":"mac","#,
+            r#""public_key":"","device_signature":"","signed_id":""}]}"#
         );
         assert!(read_device_list(good.as_bytes()).is_ok());
         for (from, to) in [
@@ -1131,6 +1248,15 @@ mod tests {
             (r#""name":"Mac""#, r#""name":"M\nc""#),
             (r#""device_id":"0101"#, r#""device_id":"0X01"#),
             (r#""added":1"#, r#""added":-1"#),
+            (r#""kind":"mac","#, ""),
+            (r#""kind":"mac""#, r#""kind":"Mac""#),
+            (r#""kind":"mac""#, r#""kind":1"#),
+            (r#""public_key":"","#, ""),
+            (r#""device_signature":"","#, ""),
+            (r#","signed_id":"""#, ""),
+            (r#""signed_id":"""#, r#""signed_id":null"#),
+            (r#""public_key":"""#, r#""public_key":"AA""#),
+            (r#""signed_id":"""#, r#""signed_id":"0""#),
             (r#""devices":[{"#, r#""devices":{"a":{"#),
         ] {
             let bad = good.replacen(from, to, 1);
@@ -1140,5 +1266,103 @@ mod tests {
         assert!(read_device_list(br#"{"vaults":[]}"#).is_err());
         let over = format!("{good}{}", " ".repeat(MAX_JSON));
         assert_eq!(read_device_list(over.as_bytes()), Err(Error::TooLarge));
+    }
+
+    /// SYN-04.14, CRY-05.6, AT-L12: a Mac takes a browser for signed only when
+    /// this account's pinned identity key signed this key and this id. Each
+    /// value of another sort fails that item alone: the list still reads, its
+    /// Mac stays a Mac and the good browser stays signed.
+    #[test]
+    fn syn04_14_t19_one_browser_that_fails_never_fails_the_list() {
+        let account = AccountId::from_bytes([1; 16]);
+        let (private, identity) = pq::identity_keypair().unwrap();
+        let (strange, _) = pq::identity_keypair().unwrap();
+        let (key, signed_id) = ([4; 65], Id::from_bytes([6; 16]));
+        let sign = |by, account: &AccountId, id: &Id| {
+            let message = device_message(account, &key, id).unwrap();
+            pq::composite_sign(by, &message).unwrap()
+        };
+        let good = BrowserProof {
+            public_key: key,
+            device_signature: sign(&private, &account, &signed_id),
+            signed_id,
+        };
+        let item = |kind| DeviceItem {
+            device_id: Id::from_bytes([2; 16]),
+            name: "Browser".to_owned(),
+            added: 1,
+            last_seen: 60,
+            this_device: false,
+            kind,
+        };
+        let other = AccountId::from_bytes([9; 16]);
+        let mut flipped = good.clone();
+        flipped.public_key[64] ^= 1;
+        let mut bent = good.clone();
+        bent.device_signature[3372] ^= 1;
+        let with = |device_signature| BrowserProof {
+            device_signature,
+            ..good.clone()
+        };
+        let bad = [
+            ("another key", Some(flipped)),
+            ("another signature", Some(bent)),
+            (
+                "another id",
+                Some(BrowserProof {
+                    signed_id: Id::from_bytes([7; 16]),
+                    ..good.clone()
+                }),
+            ),
+            (
+                "another account",
+                Some(with(sign(&private, &other, &signed_id))),
+            ),
+            (
+                "another signer",
+                Some(with(sign(&strange, &account, &signed_id))),
+            ),
+            ("no proof", None),
+        ];
+        for (case, proof) in bad {
+            let sent = device_list(&[
+                item(DeviceKind::Mac),
+                item(DeviceKind::Browser(proof)),
+                item(DeviceKind::Browser(Some(good.clone()))),
+            ]);
+            let verdicts: Vec<Verdict> = read_device_list(&sent)
+                .unwrap()
+                .iter()
+                .map(|d| d.verdict(&account, &identity))
+                .collect();
+            assert_eq!(
+                verdicts,
+                [
+                    Verdict::Mac,
+                    Verdict::UnsignedBrowser,
+                    Verdict::SignedBrowser
+                ],
+                "{case}"
+            );
+        }
+        // Proofs that do not read, as a server may send them.
+        let texts = [
+            b64(&good.public_key),
+            b64(&good.device_signature),
+            good.signed_id.to_string(),
+        ];
+        let sent = String::from_utf8(device_list(&[item(DeviceKind::Browser(Some(good)))]));
+        let sent = sent.unwrap();
+        for text in &texts {
+            for bad in ["", "!", "ABC", &text[1..]] {
+                let bent = sent.replacen(text.as_str(), bad, 1);
+                assert_ne!(bent, sent);
+                let read = read_device_list(bent.as_bytes()).unwrap();
+                assert_eq!(read[0].kind, DeviceKind::Browser(None), "{bad:.9}");
+            }
+        }
+        // A Mac that pinned no identity key trusts no browser.
+        let read = read_device_list(sent.as_bytes()).unwrap();
+        assert_eq!(read[0].verdict(&account, &[]), Verdict::UnsignedBrowser);
     }
 }

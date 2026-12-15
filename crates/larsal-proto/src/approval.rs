@@ -238,12 +238,23 @@ pub fn approval(lines: &[&[u8]]) -> Option<SecretBytes> {
         return None;
     }
     let start = rest.iter().position(|c| *c != b' ').unwrap_or(rest.len());
-    let token = rest.get(start..)?;
+    strict_code(rest.get(start..)?)
+}
+
+/// The approval code of a request: 26 upper-case base32 characters in their
+/// canonical form and nothing else (SYN-01.4, SYN-06.17). Untrusted bytes;
+/// never panics.
+pub(crate) fn strict_code(token: &[u8]) -> Option<SecretBytes> {
     let ok = |c: &u8| c.is_ascii_uppercase() || (b'2'..=b'7').contains(c);
     if token.len() != CODE_CHARS || !token.iter().all(ok) {
         return None;
     }
     base32::read(std::str::from_utf8(token).ok()?, CODE_BYTES)
+}
+
+/// The 26 characters of the code, as a request carries them.
+pub(crate) fn code_chars(code: &SecretBytes) -> SecretString {
+    base32::encode(code.expose(), false)
 }
 
 /// `POST /v1/approvals` (SYN-06.11 step 1): `{"code_hash"}`.

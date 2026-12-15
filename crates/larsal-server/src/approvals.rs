@@ -19,6 +19,8 @@
 //! - `GET /v1/approvals/{approval_id}` with the session of the device the
 //!   seal registered: N's confirm after its last check (E17-S3, ruling
 //!   (10) (b)); the request is done and the device stops being pending.
+//!   A browser that claimed with its own session confirms with it too; its
+//!   device never was pending and does not change (SYN-06.17).
 //!
 //! Guarantees: each stage is accepted once and only after the one before
 //! (SYN-05.2): a second claim, commitment, message (2) or (3) or seal, or
@@ -191,19 +193,18 @@ pub(crate) async fn create(
     let expires = now.saturating_add(APPROVAL_SECONDS);
     answer(
         blocking(move || {
-            let id = new_id()?;
             b.store(|db| {
                 let made = store::create_approval(
                     db,
-                    &id,
+                    &mut new_id,
                     &caller.account,
                     &record.code_hash,
                     expires,
                     now,
                 )?;
-                Ok(if made {
+                Ok(if let Some(approval_id) = made {
                     let start = ApprovalStart {
-                        approval_id: id,
+                        approval_id,
                         expires,
                     };
                     Done::Reply(StatusCode::CREATED, start.to_json())
@@ -381,8 +382,9 @@ pub(crate) async fn reveal(
 /// key, `approval_id`), checked with the account's stored identity key:
 /// 403 when it does not verify or the account has no keys, 409 when N's
 /// key is registered already (both end the request). Then N's device is
-/// registered and the seal kept for N: 204. Past the 15 minutes: 404, and
-/// nothing is registered (SYN-06's edge case).
+/// registered and the seal kept for N: 204. A browser that claimed with its
+/// own session has its device already, and nothing is registered (SYN-06.17).
+/// Past the 15 minutes: 404, and nothing is registered (SYN-06's edge case).
 pub(crate) async fn seal(
     body: &mut Incoming,
     id: Id,

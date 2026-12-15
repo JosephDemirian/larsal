@@ -11,7 +11,9 @@
 //! account, the `seq` that made it a member and the one that took it out).
 //! E20-S5 (schema 5) adds a browser's columns to `devices`, the user handle of
 //! a new passkey's challenge, and the passkey a browser's claim holds in its
-//! `approvals` row (SYN-04.15; `store/web.rs`).
+//! `approvals` row (SYN-04.15; `store/web.rs`). E20-S7 (schema 6) adds the
+//! `recovery_sessions` table (SYN-06.16) and the device of a browser that
+//! claims a request with its own session (SYN-06.17).
 //! As LD-327 (5) and E17-S2's ruling (8) say, a schema
 //! changes in place and has no migration code: no store exists outside
 //! test folders, so a store of an older schema is refused at open, before
@@ -44,7 +46,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) mod web;
 
 /// The schema version this server writes and reads (SYN-02.2).
-pub(crate) const SCHEMA: i64 = 5;
+pub(crate) const SCHEMA: i64 = 6;
 
 /// Old versions kept beside the current one, for restore only (SYN-02.5).
 pub(crate) const OLD_VERSIONS: u64 = 5;
@@ -54,6 +56,15 @@ pub(crate) const OLD_VERSIONS: u64 = 5;
 /// store. An account's keys are empty until `PUT /v1/account/keys`; a
 /// version uploaded without a signature (an account of E16, tests only:
 /// `TestSeams::allow_unsigned`) has neither uploader nor signature.
+///
+/// The trigger `approvals_end` (E20-S7 round 2, WEB-03.4): a request's row
+/// goes by [`end`] (each ending of SYN-06.11, the sign-out of every device
+/// among them), by the confirm ([`hand_over`]) or with its claimant's row
+/// (`ON DELETE CASCADE`, the claimant's revoke). Every way deletes the row,
+/// so the trigger takes the request's open passkey challenges (kind 3,
+/// `device` is its id) in the same transaction, whichever way it went. An
+/// open request's id is never an open registration's (`fresh_id`), so no
+/// recovery session's challenge goes with it.
 const TABLES: &str = "
 CREATE TABLE accounts (
     id BLOB PRIMARY KEY NOT NULL,
@@ -143,9 +154,19 @@ CREATE TABLE approvals (
     keys_c BLOB,
     nonce_c BLOB,
     seal BLOB,
-    device BLOB
+    device BLOB,
+    claimant BLOB REFERENCES devices (id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX approvals_by_expiry ON approvals (expires);
+CREATE TRIGGER approvals_end AFTER DELETE ON approvals BEGIN
+    DELETE FROM challenges WHERE device = old.id AND kind = 3;
+END;
+CREATE TABLE recovery_sessions (
+    hash BLOB PRIMARY KEY NOT NULL,
+    account BLOB NOT NULL REFERENCES accounts (id),
+    registration BLOB NOT NULL UNIQUE,
+    expires INTEGER NOT NULL
+) STRICT;
 CREATE TABLE groups (
     id BLOB PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL,
@@ -167,7 +188,7 @@ CREATE TABLE group_members (
     removed_seq INTEGER,
     PRIMARY KEY (account_id, group_id)
 ) STRICT;
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 ";
 
 fn failed(e: rusqlite::Error) -> Error {
@@ -910,7 +931,8 @@ pub(crate) fn use_session(
 }
 
 /// SYN-04.8: the account's devices, pending ones left out, by the time
-/// they were added; `this_device` is true for `this` only.
+/// they were added; `this_device` is true for `this` only. A browser's item
+/// has its key and what the account signed for it (SYN-04.14).
 pub(crate) fn devices(
     db: &Connection,
     account: &AccountId,
@@ -918,8 +940,8 @@ pub(crate) fn devices(
 ) -> Result<Vec<DeviceItem>, Error> {
     let mut query = db
         .prepare(&format!(
-            "SELECT id, name, added, last_seen FROM devices WHERE account = ?1 AND \
-             {NOT_PENDING} ORDER BY added, id"
+            "SELECT id, name, added, last_seen, kind, public_key, device_signature, signed_id \
+             FROM devices WHERE account = ?1 AND {NOT_PENDING} ORDER BY added, id"
         ))
         .map_err(failed)?;
     let rows = query
@@ -929,12 +951,13 @@ pub(crate) fn devices(
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                web::kind(r)?,
             ))
         })
         .map_err(failed)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, name, added, last_seen) = row.map_err(failed)?;
+        let (id, name, added, last_seen, kind) = row.map_err(failed)?;
         let device_id = DeviceId::from_bytes(id);
         out.push(DeviceItem {
             device_id,
@@ -942,6 +965,7 @@ pub(crate) fn devices(
             added: number(added)?,
             last_seen: number(last_seen)?,
             this_device: device_id == *this,
+            kind,
         });
     }
     Ok(out)
@@ -950,7 +974,8 @@ pub(crate) fn devices(
 /// SYN-04.9 in one transaction (SYN-02's transaction rule): every open
 /// approval request of `account` ends (with any pending device its seal
 /// registered, SYN-06.11), every session of the account goes, this one
-/// included, and every device but `this` goes with its open challenges.
+/// included and the recovery sessions too (SYN-06.16), and every device but
+/// `this` goes with its open challenges.
 /// Another account's rows are not touched.
 pub(crate) fn sign_out_everywhere(
     db: &mut Connection,
@@ -973,6 +998,7 @@ pub(crate) fn sign_out_everywhere(
         end(&tx, &Id::from_bytes(id))?;
     }
     let (a, me) = (account.as_bytes(), this.as_bytes());
+    web::end_recoveries(&tx, "account = ?1", a)?;
     tx.execute(
         "DELETE FROM sessions WHERE device IN (SELECT id FROM devices WHERE account = ?1)",
         [a],
@@ -994,7 +1020,8 @@ pub(crate) fn sign_out_everywhere(
 
 /// E17-S3 (the lead's ruling (10) (f)): ends every approval request past
 /// its 15 minutes on the server's clock `now`, as [`end_approval`] does,
-/// with the pending device its seal registered, in one transaction. Run at
+/// with the pending device its seal registered, and every recovery session
+/// past its own 15 minutes (SYN-06.16), in one transaction. Run at
 /// the server's start, at each sign-in, at the start of every approval
 /// route and of the device routes.
 pub(crate) fn sweep(db: &mut Connection, now: u64) -> Result<(), Error> {
@@ -1031,7 +1058,7 @@ fn sweep_in(db: &Connection, now: u64) -> Result<(), Error> {
     for old in ended {
         end(db, &Id::from_bytes(old))?;
     }
-    Ok(())
+    web::end_recoveries(db, "expires <= ?1", at(now)?)
 }
 
 /// SYN-04.7: deletes the session stored under `hash`.
@@ -1129,8 +1156,11 @@ pub(crate) struct Approval {
     pub(crate) state: ApprovalState,
 }
 
+/// N's device is the one the seal registers, or the browser's that claimed
+/// with its own session (SYN-06.17).
 const APPROVAL: &str = "SELECT id, account, code_hash, expires, state, device_public_key, \
-     device_name, commitment, keys_r, nonce_r, keys_c, nonce_c, seal, device FROM approvals";
+     device_name, commitment, keys_r, nonce_r, keys_c, nonce_c, seal, coalesce(device, claimant) \
+     FROM approvals";
 
 fn stage(n: i64) -> Option<Stage> {
     [
@@ -1197,22 +1227,46 @@ fn approval_row(c: ApprovalColumns) -> Result<(Approval, [u8; 32]), Error> {
     ))
 }
 
+/// Where a new id comes from: [`crate::accounts::new_id`], or a test's own.
+pub(crate) type Draw<'a> = &'a mut dyn FnMut() -> Result<Id, Error>;
+
+/// The id of a new approval request or registration: no open one of either
+/// has it, so a device signature over the one never passes for the other
+/// (SYN-06.16 step 2). `db` is the transaction that then stores it.
+fn fresh_id(db: &Connection, draw: Draw<'_>) -> Result<Id, Error> {
+    loop {
+        let id = draw()?;
+        let open: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM approvals WHERE id = ?1) \
+                 OR EXISTS (SELECT 1 FROM recovery_sessions WHERE registration = ?1)",
+                [id.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        if !open {
+            return Ok(id);
+        }
+    }
+}
+
 /// SYN-06.11 step 1: ends every request past its 15 minutes (as
 /// [`end_approval`]), then stores a new one for `account` under the SHA-256
-/// of its code, in one transaction. False (nothing written) when a request
-/// has that hash already (409).
+/// of its code, in one transaction, and gives its id. `None` (nothing
+/// written) when a request has that hash already (409).
 pub(crate) fn create_approval(
     db: &mut Connection,
-    id: &Id,
+    draw: Draw<'_>,
     account: &AccountId,
     code_hash: &[u8; 32],
     expires: u64,
     now: u64,
-) -> Result<bool, Error> {
+) -> Result<Option<Id>, Error> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
     sweep_in(&tx, now)?;
+    let id = fresh_id(&tx, draw)?;
     let added = tx
         .execute(
             "INSERT INTO approvals (id, account, code_hash, expires) VALUES (?1, ?2, ?3, ?4) \
@@ -1221,7 +1275,7 @@ pub(crate) fn create_approval(
         )
         .map_err(failed)?;
     tx.commit().map_err(failed)?;
-    Ok(added == 1)
+    Ok((added == 1).then_some(id))
 }
 
 /// The request whose code has the SHA-256 `code_hash`: looked up by the
@@ -1397,7 +1451,9 @@ pub(crate) enum Sealed {
 /// Step 5: N's device row and the seal, in one transaction; nothing when
 /// the key is registered already or the request is not at its reveal. When a
 /// browser claimed the request, its passkey and `signature`, which approved
-/// it, go to the row too (SYN-06.15 step 3).
+/// it, go to the row too (SYN-06.15 step 3). When a browser claimed it with its
+/// own session, it has its row: the seal is stored, and no row of `devices` is
+/// made or changed (SYN-06.17).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_approval(
     db: &mut Connection,
@@ -1413,6 +1469,13 @@ pub(crate) fn seal_approval(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
+    if web::claimed_by_session(&tx, id)? {
+        if !step(&tx, id, Stage::Revealed, "seal = ?2", &[&seal])? {
+            return Ok(Sealed::Stale);
+        }
+        tx.commit().map_err(failed)?;
+        return Ok(Sealed::Done);
+    }
     if !insert_device(&tx, account, device, key, name, now)? {
         return Ok(Sealed::Taken);
     }
@@ -1453,7 +1516,7 @@ mod tests {
         assert_eq!(int("synchronous"), 2, "2 is FULL");
         assert_eq!(int("fullfsync"), 1, "F_FULLFSYNC on macOS");
         assert_eq!(int("foreign_keys"), 1);
-        assert_eq!(int("user_version"), 5);
+        assert_eq!(int("user_version"), 6);
         assert_eq!(int("busy_timeout"), 5000);
         // A second start reads the same store and keeps its schema.
         drop(db);
@@ -1465,7 +1528,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 11);
+        assert_eq!(tables, 12);
     }
 
     /// The new vault's row, the compare-and-swap and the prune on their own.
@@ -1593,7 +1656,7 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 6;",
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 7;",
             )
             .unwrap();
         }
@@ -1611,7 +1674,7 @@ mod tests {
         let before = tree();
         let err = open(&path).unwrap_err().to_string();
         assert!(
-            err.contains("was made by a newer server (schema 6)"),
+            err.contains("was made by a newer server (schema 7)"),
             "{err}"
         );
         assert_eq!(tree(), before);
@@ -1807,9 +1870,10 @@ PRAGMA user_version = 1;
         }
     }
 
-    /// SYN-02.2 (schema 5, E20-S5; LD-327 (5)): no migration code, so a
-    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2) or 4 (E18-S2) is refused
-    /// at open with a plain message, and nothing in the folder changes.
+    /// SYN-02.2 (schema 6, E20-S7; LD-327 (5)): no migration code, so a
+    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2), 4 (E18-S2) or 5 (E20-S5)
+    /// is refused at open with a plain message, and nothing in the folder
+    /// changes.
     #[test]
     fn syn02_2_an_older_schema_is_refused_and_folder_unchanged() {
         let schema_3 = format!(
@@ -1820,7 +1884,8 @@ PRAGMA user_version = 1;
             (1, SCHEMA_1.to_owned()),
             (2, schema_3.replace("3;", "2;")),
             (3, schema_3.clone()),
-            (4, TABLES.replace("user_version = 5;", "user_version = 4;")),
+            (4, TABLES.replace("user_version = 6;", "user_version = 4;")),
+            (5, TABLES.replace("user_version = 6;", "user_version = 5;")),
         ] {
             let scratch = Scratch::new();
             let path = scratch.0.join("store.sqlite");
@@ -1868,9 +1933,11 @@ PRAGMA user_version = 1;
         let me = account(&mut db, 1);
         let t0 = 1_800_000_000;
         let (id, hash) = (Id::from_bytes([7; 16]), [8u8; 32]);
-        assert!(create_approval(&mut db, &id, &me, &hash, t0 + 900, t0).unwrap());
+        let made = create_approval(&mut db, &mut || Ok(id), &me, &hash, t0 + 900, t0);
+        assert_eq!(made.unwrap(), Some(id));
         let again = Id::from_bytes([9; 16]);
-        assert!(!create_approval(&mut db, &again, &me, &hash, t0 + 900, t0).unwrap());
+        let made = create_approval(&mut db, &mut || Ok(again), &me, &hash, t0 + 900, t0);
+        assert_eq!(made.unwrap(), None);
         let row = approval_by_code(&db, &hash).unwrap().unwrap();
         assert_eq!((row.id, row.account, row.stage), (id, me, Stage::Open));
         assert_eq!(row.state.expires, t0 + 900);
@@ -1918,7 +1985,8 @@ PRAGMA user_version = 1;
         assert_eq!(rows, 0, "no nonce, commitment or key list is left");
         // Handed over: the row goes, the device stays.
         let id2 = Id::from_bytes([10; 16]);
-        assert!(create_approval(&mut db, &id2, &me, &[11; 32], t0 + 900, t0).unwrap());
+        let made = create_approval(&mut db, &mut || Ok(id2), &me, &[11; 32], t0 + 900, t0);
+        assert_eq!(made.unwrap(), Some(id2));
         assert!(claim_approval(&db, &id2, &[62; 65], "New Mac").unwrap());
         assert!(commit_approval(&db, &id2, &[3; 32]).unwrap());
         assert!(keys_approval(&db, &id2, &[5; 2057], &[6; 32]).unwrap());
@@ -1931,7 +1999,8 @@ PRAGMA user_version = 1;
         assert!(device_key(&db, &d2).unwrap().is_some());
         // A taken key registers nothing and leaves the request at its reveal.
         let id3 = Id::from_bytes([12; 16]);
-        assert!(create_approval(&mut db, &id3, &me, &[13; 32], t0 + 900, t0).unwrap());
+        let made = create_approval(&mut db, &mut || Ok(id3), &me, &[13; 32], t0 + 900, t0);
+        assert_eq!(made.unwrap(), Some(id3));
         assert!(claim_approval(&db, &id3, &[62; 65], "Same key").unwrap());
         assert!(commit_approval(&db, &id3, &[3; 32]).unwrap());
         assert!(keys_approval(&db, &id3, &[5; 2057], &[6; 32]).unwrap());
@@ -1947,9 +2016,105 @@ PRAGMA user_version = 1;
         );
         // Past its 15 minutes, the next request's sweep ends it.
         let id4 = Id::from_bytes([14; 16]);
-        assert!(create_approval(&mut db, &id4, &me, &[15; 32], t0 + 1800, t0 + 900).unwrap());
+        let made = create_approval(
+            &mut db,
+            &mut || Ok(id4),
+            &me,
+            &[15; 32],
+            t0 + 1800,
+            t0 + 900,
+        );
+        assert_eq!(made.unwrap(), Some(id4));
         assert_eq!(approval_of(&db, &id3, &me).unwrap(), None);
         assert!(approval_of(&db, &id4, &me).unwrap().is_some());
+    }
+
+    /// SYN-06.16 step 2: an approval request and a recovery session never
+    /// have one id while both are open: a draw that meets an open one of
+    /// either is drawn again, so a device signature over the one never passes
+    /// for the other.
+    #[test]
+    fn syn06_16_requests_and_registrations_share_no_open_id() {
+        let scratch = Scratch::new();
+        let mut db = open(&scratch.0.join("store.sqlite")).unwrap();
+        let me = account(&mut db, 1);
+        let t0 = 1_800_000_000;
+        let draws = |ids: &'static [u8]| {
+            let mut ids = ids.iter();
+            move || Ok(Id::from_bytes([*ids.next().unwrap(); 16]))
+        };
+        let request = |db: &mut Connection, hash, ids, now: u64| {
+            let made = create_approval(db, &mut draws(ids), &me, &[hash; 32], now + 900, now);
+            made.unwrap().unwrap()
+        };
+        let session = |db: &mut Connection, hash, ids, now: u64| {
+            let end = now + 900;
+            web::open_recovery(db, &[hash; 32], &me, &mut draws(ids), end, now).unwrap()
+        };
+        assert_eq!(request(&mut db, 1, &[1], t0), Id::from_bytes([1; 16]));
+        assert_eq!(session(&mut db, 2, &[1, 1, 2], t0), Id::from_bytes([2; 16]));
+        assert_eq!(request(&mut db, 3, &[2, 1, 3], t0), Id::from_bytes([3; 16]));
+        assert_eq!(session(&mut db, 4, &[3, 2, 4], t0), Id::from_bytes([4; 16]));
+        // The four have ended: their ids are free.
+        let t1 = t0 + 900;
+        assert_eq!(request(&mut db, 5, &[2], t1), Id::from_bytes([2; 16]));
+        assert_eq!(session(&mut db, 6, &[1], t1), Id::from_bytes([1; 16]));
+    }
+
+    /// SYN-06.16 step 2, WEB-03.4: a recovery session is live before its end
+    /// and no longer, whatever used it; the next one made, the next request
+    /// and the sweep at the start end it, with the challenge open for its
+    /// registration and no other one.
+    #[test]
+    fn syn06_16_a_recovery_session_ends_with_its_challenge() {
+        let t0 = 1_800_000_000;
+        for sweeper in ["a session", "a request", "the start"] {
+            let scratch = Scratch::new();
+            let mut db = open(&scratch.0.join("store.sqlite")).unwrap();
+            let me = account(&mut db, 1);
+            let mut made = Vec::new();
+            for (n, end) in [(1, t0 + 900), (2, t0 + 901)] {
+                let id = Id::from_bytes([n; 16]);
+                let hash = [n; 32];
+                web::open_recovery(&mut db, &hash, &me, &mut || Ok(id), end, t0).unwrap();
+                let handle = [n; 64];
+                web::open_challenge(&mut db, &[n; 32], Some((&id, &handle)), t0 + 9_000, t0)
+                    .unwrap();
+                let session = web::Recovery {
+                    hash,
+                    account: me,
+                    registration: id,
+                    expires: end,
+                };
+                for now in [t0, end - 1] {
+                    assert_eq!(web::recovery(&db, &hash, now).unwrap(), Some(session));
+                }
+                assert_eq!(web::recovery(&db, &hash, end).unwrap(), None);
+                made.push(id);
+            }
+            let (now, id) = (t0 + 900, Id::from_bytes([9; 16]));
+            match sweeper {
+                "a session" => {
+                    let end = now + 900;
+                    web::open_recovery(&mut db, &[9; 32], &me, &mut || Ok(id), end, now).unwrap();
+                }
+                "a request" => {
+                    let code = [9; 32];
+                    let end = now + 900;
+                    create_approval(&mut db, &mut || Ok(id), &me, &code, end, now).unwrap();
+                }
+                _ => sweep(&mut db, now).unwrap(),
+            }
+            let left = |sql: &str, id: &Id| -> bool {
+                db.query_row(sql, [id.as_bytes()], |r| r.get(0)).unwrap()
+            };
+            let row = "SELECT EXISTS (SELECT 1 FROM recovery_sessions WHERE registration = ?1)";
+            let nonce = "SELECT EXISTS (SELECT 1 FROM challenges WHERE device = ?1)";
+            for (id, stays) in made.iter().zip([false, true]) {
+                let got = (left(row, id), left(nonce, id));
+                assert_eq!(got, (stays, stays), "{sweeper}");
+            }
+        }
     }
 
     /// SYN-06.6: the keys are stored once; a second set changes nothing

@@ -9576,7 +9576,7 @@ fn syn04_9_t12_after_sign_out_everywhere_the_other_mac_drops_and_keeps_its_vault
     a_client.lock().unwrap().sign_out_everywhere().unwrap();
     let list = a_client.lock().unwrap().devices().unwrap();
     assert_eq!(list.len(), 1);
-    assert!(list[0].this_device);
+    assert!(list[0].0.this_device);
 
     b.s.sync_now(b.v).unwrap();
     let states = b.tick(0);

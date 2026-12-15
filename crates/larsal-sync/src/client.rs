@@ -38,7 +38,7 @@ use larsal_proto::account::{UPLOAD_SIGNATURE, UPLOAD_SIGNER, upload_message, upl
 use larsal_proto::limits::{MAX_JSON, MAX_VAULT};
 use larsal_proto::messages::{
     AccountCreate, AccountCreated, AccountId, Challenge, ChallengeRequest, DeviceId, DeviceItem,
-    Health, Session, SignIn, VaultId, VaultVersion, read_device_list, read_vault_list,
+    Health, Session, SignIn, VaultId, VaultVersion, Verdict, read_device_list, read_vault_list,
 };
 use larsal_proto::{routes, signin};
 use std::fmt;
@@ -312,7 +312,14 @@ impl<K: Signer> Server<K> {
     /// the origin the client connected to).
     #[cfg(feature = "test-server")]
     pub fn sign_for_port(&mut self, port: u16) {
-        self.origin = signin::origin("127.0.0.1", port);
+        self.sign_for("127.0.0.1", port);
+    }
+
+    /// Tests only (`test-server`): [`Server::sign_for_port`] for a server
+    /// that goes by the name `host`, as one with a web vault does (WEB-02.2).
+    #[cfg(feature = "test-server")]
+    pub fn sign_for(&mut self, host: &str, port: u16) {
+        self.origin = signin::origin(host, port);
     }
 
     /// Whether a session token is held (tests and the status).
@@ -496,17 +503,28 @@ impl<K: Signer> Server<K> {
     }
 
     /// `GET /v1/devices` (SYN-04.8): this account's devices, this Mac's
-    /// marked `this_device`.
+    /// marked `this_device`, each with what this Mac may say of it: every
+    /// browser's signature is checked here with the identity key this Mac
+    /// pinned (SYN-04.14), and one that fails is no error of the list. A Mac
+    /// with no account keys takes no browser for signed.
     ///
     /// # Errors
     /// As [`Fail`]; a status other than 200, 429 and 5xx, or a list that
     /// does not read, is [`Fail::Protocol`].
-    pub fn devices(&mut self) -> Result<Vec<DeviceItem>, Fail> {
+    pub fn devices(&mut self) -> Result<Vec<(DeviceItem, Verdict)>, Fail> {
         let r = self.call(Method::Get, routes::DEVICES, &[], MAX_JSON as u64)?;
-        match r.status {
-            200 => read_device_list(&r.body).map_err(|_| Fail::Protocol),
-            s => Err(other(s, r.retry_after)),
-        }
+        let list = match r.status {
+            200 => read_device_list(&r.body).map_err(|_| Fail::Protocol)?,
+            s => return Err(other(s, r.retry_after)),
+        };
+        let judge = |item: DeviceItem| {
+            let verdict = match &self.account {
+                Some((account, keys)) => item.verdict(account, keys.identity_public_key()),
+                None => item.verdict(&AccountId::from_bytes([0; 16]), &[]),
+            };
+            (item, verdict)
+        };
+        Ok(list.into_iter().map(judge).collect())
     }
 
     /// `DELETE /v1/devices/{device}` (SYN-04.8): revokes a device of this
