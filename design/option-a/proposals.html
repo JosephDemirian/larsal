@@ -1576,6 +1576,126 @@ P.push({ id: 'e20-s6', title: 'E20-S6 Web vault (proposed)',
       ])),
   ] });
 // ---------- end E20-S6 proposal additions ----------
+// ---------- E20-S10 Edit and save on the web (proposed) ----------
+// WEB-04's states, drawn with E20-S6's parts: the page, rail, notices, toast and message sheets of that section, the Mac's entry editor (editor-editor-entry, editor-new-entry: it
+// takes the sheet, the sidebar stays) and its delete dialogs (dialogs-move-to-recycle-bin, dialogs-delete-forever). Words: WEB-04's Messages table, added to E20W; data-m as there,
+// and `typed` for what the user typed. Not drawn, as the web vault has none of them: the editor's other pages, the generator, the strength line, Group, Expires, two-step sign-in.
+Object.assign(E20W, {
+  "MSG-WEB-DELETE": "Delete",
+  "MSG-WEB-DELETE-ASK": "Move \"<title>\" to the Recycle Bin? You can restore it in Larsal on your Mac until the bin is emptied.",
+  "MSG-WEB-DELETE-CHANGED": "This entry, or what deleting it would do, has just changed.",
+  "MSG-WEB-DELETE-FOREVER": "Delete Forever",
+  "MSG-WEB-DELETE-FOREVER-ASK": "Delete \"<title>\" forever? The entry and its history leave the vault. You cannot undo this.",
+  "MSG-WEB-DELETE-MOVE": "Move to Recycle Bin",
+  "MSG-WEB-DELETE-REFERENCED": "\"<title>\" cannot be deleted here, because another entry uses one of its values. Delete it in Larsal on your Mac.",
+  "MSG-WEB-DISCARD": "Discard Changes",
+  "MSG-WEB-DISCARD-ASK": "Discard your changes? This page does not keep them.",
+  "MSG-WEB-EDIT": "Edit",
+  "MSG-WEB-EDIT-KEEP": "Leave this empty to keep what the entry has.",
+  "MSG-WEB-EDIT-REST": "To change anything else in an entry, use Larsal on your Mac.",
+  "MSG-WEB-EDIT-TITLE": "Edit entry",
+  "MSG-WEB-ENTRY-GONE": "This entry was deleted in the meantime.",
+  "MSG-WEB-KEEP-EDITING": "Keep Editing",
+  "MSG-WEB-LOCKED-SAVING": "Larsal locked before it knew whether your last change was saved. Sign in again and look whether it is there.",
+  "MSG-WEB-LOCKED-UNSAVED": "What you had typed and not saved is gone.",
+  "MSG-WEB-MAYBE-SAVED": "The server gave no clear answer, so your change may or may not be saved.",
+  "MSG-WEB-NEW-ENTRY": "New Entry",
+  "MSG-WEB-NEW-IN": "In <group>",
+  "MSG-WEB-NEW-TITLE": "New entry",
+  "MSG-WEB-NO-ROOM": "This browser does not have enough memory to change this vault. Change it in Larsal on your Mac.",
+  "MSG-WEB-NOT-SAVED": "Your change is not saved.",
+  "MSG-WEB-READING": "Reading the newest copy…",
+  "MSG-WEB-SAVE": "Save",
+  "MSG-WEB-SAVE-BUSY": "This vault kept changing on the server. Try again in a moment.",
+  "MSG-WEB-SAVE-REFUSED": "The server did not take this change.",
+  "MSG-WEB-SAVE-TOO-LARGE": "This change makes the entry or the vault too large.",
+  "MSG-WEB-SAVED": "Saved.",
+  "MSG-WEB-SAVED-BOTH": "Saved. Another device had changed this entry too, and your change was made on top of its version. That version is in the entry's history, which Larsal on your Mac shows.",
+  "MSG-WEB-SAVED-BOTH-NO-HISTORY": "Saved. Another device had changed this entry too, and your change was made on top of its version.",
+  "MSG-WEB-SAVED-MERGED": "Saved, together with changes from another device.",
+  "MSG-WEB-SAVING": "Saving…",
+  "MSG-WEB-TAGS-HELP": "Separate tags with commas.",
+  "MSG-WEB-TRY-AGAIN": "Keep this page open and try again. Larsal never makes a change twice.",
+  "MSG-WEB-VAULT-GONE": "The server no longer has this vault.",
+  "MSG-WEB-VAULT-OLDER": "The server sent another copy of this vault than this page has seen before: an older one, or one that was changed. Larsal did not use it. Open the vault in Larsal on your Mac.",
+  "MSG-WEB-VAULT-OTHER-KEY": "This vault got a new password or key on another device. Choose Vaults and open it again with the new one.",
+  "MSG-WEB-WENT-BACK": "The server's copy of this vault had lost something this page still has. Larsal puts it back as soon as you save a change.",
+});
+const S10OFF = 'disabled style="opacity:.55"'; // what is off, at .inp.off's opacity; the primary button keeps its look, as MSG-WEB-UNLOCKING's
+const s10Tb = () => e20Tb().replace(e20t('span', 'MSG-WEB-READ-ONLY', 'style="font-size:12px;line-height:16px;color:var(--muted);white-space:nowrap;margin-right:4px"'), ''); // the toolbar without the read-only words
+const s10Shell = (view, sheet, over = '') => `<div class="shell" style="background:var(--ground)">${s10Tb()}${e20Side(view)}<main class="sheet">${sheet}</main></div>${over}`;
+// browse and entry: New Entry in the title row as on the Mac, Edit and Delete in the rail's tools (WEB-04.13). In the bin New Entry is off and an entry has no Edit (WEB-04.1, WEB-04.2).
+const s10Browse = ({ view = 'all', sel = 'github', note = '', toast = '' } = {}) => s10Shell(view, `<div class="trow"><div>${view === 'bin' ? e20d('vault', 'Recycle Bin', 'h1') : e20t('h1', 'MSG-WEB-ALL-ENTRIES')}</div><div class="acts">${e20Btn('MSG-WEB-NEW-ENTRY', 'lg primary', 'plus', view === 'bin' ? S10OFF : '')}</div></div>${note}
+    <div class="work"><section class="tbl"><div class="rows" role="listbox">${(view === 'bin' ? bin : live).map((e) => e20Row(e, e.id === sel)).join('')}</div></section><aside class="rail">${e20Entry(byId(sel), false).replace('</h2></div></div>', `</h2></div><div class="tools">${view === 'bin' ? '' : e20Ib('pencil-simple', 'MSG-WEB-EDIT')}${e20Ib('trash', 'MSG-WEB-DELETE')}</div></div>`)}</aside></div>`, toast);
+const s10Help = (id) => e20t('div', id, 'class="help"');
+const s10In = (k, value, { span = false, off = false, type = 'text', kind = 'vault', tool = '', help = '' } = {}) => `<div${span ? ' class="span"' : ''}>${e20t('label', 'MSG-WEB-FIELD-' + k, 'class="lab"')}<div class="inp${off ? ' off' : ''}"><input type="${type}" data-m="${kind}"${value ? ` value="${esc(value)}"` : ''} ${E20IN}${off ? ' disabled' : ''}>${tool}</div>${help ? s10Help(help) : ''}</div>`;
+const S10PW = 'k7#Rv2!pXq9@Lw4$Tz8m'; // a typed password
+// The editor (WEB-04.2): six fields. The password's input is empty while the entry has one; Show and Hide beside it show only what was typed there.
+function s10Edit({ isNew = false, off = false, note = '', typed = '', show = false } = {}) {
+  const e = isNew ? { title: 'Library card', username: 'alex.morgan@posteo.de', url: 'https://library.test', notes: '', tags: ['city'] } : byId('github'), kind = isNew ? 'typed' : 'vault';
+  return s10Shell(isNew ? 'social' : 'all', `<div class="trow">${isNew ? `<span class="logo lg letter" style="--h:200">${ic('plus')}</span>` : e20Logo(e, 'lg')}<div>${e20t('h1', isNew ? 'MSG-WEB-NEW-TITLE' : 'MSG-WEB-EDIT-TITLE')}${isNew ? e20t('p', 'MSG-WEB-NEW-IN', 'class="sub"', { group: e20d('vault', 'Social') }) : e20d('vault', e.title, 'p', 'class="sub"')}</div>
+      <div class="acts">${e20Btn('MSG-WEB-CANCEL', 'lg', '', off ? S10OFF : '')}${off ? e20Btn('MSG-WEB-SAVING', 'lg primary', '', 'disabled') : e20Btn('MSG-WEB-SAVE', 'lg primary')}</div></div>${note ? `<div style="margin-top:16px;max-width:760px">${note}</div>` : ''}
+    <div class="edbody" style="margin-top:20px;max-width:760px"><section class="edsec"><div class="fgrid">${s10In('TITLE', e.title, { span: true, off, kind })}${s10In('USERNAME', e.username, { off, kind })}
+      ${s10In('PASSWORD', typed, { off, kind: 'typed', type: show ? 'text' : 'password', tool: e20Ib(show ? 'eye-slash' : 'eye', show ? 'MSG-WEB-HIDE' : 'MSG-WEB-SHOW'), help: isNew ? '' : 'MSG-WEB-EDIT-KEEP' })}
+      ${s10In('WEBSITE', e.url, { span: true, off, kind })}${s10In('TAGS', e.tags.join(', '), { span: true, off, kind, help: 'MSG-WEB-TAGS-HELP' })}
+      <div class="span">${e20t('label', 'MSG-WEB-FIELD-NOTES', 'class="lab"')}<textarea class="ta" data-m="${kind}" ${E20IN}${off ? ' disabled style="opacity:.55"' : ''}>${esc(e.notes)}</textarea></div></div></section>
+      <section class="edsec">${e20t('p', 'MSG-WEB-EDIT-REST', 'class="help" style="margin:0"')}</section></div>`);
+}
+// A failure of a save: its reason, then MSG-WEB-NOT-SAVED; while an end is open MSG-WEB-MAYBE-SAVED in its place, and MSG-WEB-TRY-AGAIN where that can help (WEB-04.12).
+const s10Fail = (id, kind = '', icon = 'warning-circle', after = ['MSG-WEB-NOT-SAVED']) => e20N(id, kind, icon).replace(/<\/div><\/div><\/div>$/, `</div>${after.map((a) => e20t('div', a, 'style="margin-top:2px"')).join('')}</div></div>`);
+// A question in the Mac's dialog sheet: the message's first sentence as its title, the rest under it. Cancel and Keep Editing, on the left as on the Mac, are the defaults (WEB-04.7, WEB-04.8).
+function s10Ask(icon, id, foot, vars = {}, body = '') {
+  const words = e20fill(id, vars), at = words.indexOf('? ') + 1;
+  return dlg(icon === 'trash' ? '--red' : '--orange', icon, `<span data-m="${id}" data-part="1">${words.slice(0, at)}</span>`, `<span data-m="${id}" data-part="2">${words.slice(at + 1)}</span>`, body, foot);
+}
+const S10T = { title: '<span data-m="vault">GitHub</span>' };
+const s10Toast = (id) => e20Toast(id, {}, 'check', 'position:static;transform:none;white-space:normal');
+P.push({ id: 'e20-s10', title: 'E20-S10 Edit and save on the web (proposed)',
+  line: 'Adds editing to the web vault over demo data, each frame light and dark: browse and entry with New Entry, Edit and Delete, and the same in the Recycle Bin; the editor for an entry and for a new one, while it saves and after an answer that was not clear; the questions; the sign-in after a lock that dropped typed text; and every other message of WEB-04. Built from E20-S6\'s frames and the Mac\'s entry editor and dialogs. From E20-S10 on, e20-s10-browse takes the place of E20-S6\'s three browse frames (e20-s6-browse, e20-s6-entry-shown, e20-s6-browse-clear-failed), whose toolbar says read only; their shown value, toast and clipboard notice stay as drawn there.',
+  frames: [
+    e20pg('e20-s10-browse', 'E20-S10 browse and entry, with editing', 'WEB-04.13 browse and entry: MSG-WEB-NEW-ENTRY in the title row where the Mac has it, and no MSG-WEB-READ-ONLY; MSG-WEB-EDIT and MSG-WEB-DELETE as the rail\'s tools; MSG-WEB-SAVED in the toast after a save (WEB-04.4 step 4)', ['browse', 'entry'],
+      () => s10Browse({ toast: e20Toast('MSG-WEB-SAVED', {}, 'check') }), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-browse-bin', 'E20-S10 browse and entry in the Recycle Bin', 'WEB-04.1, WEB-04.2: while the list shows the bin, or a group in it, MSG-WEB-NEW-ENTRY is off; an entry there has MSG-WEB-DELETE (which then asks MSG-WEB-DELETE-FOREVER-ASK) and no MSG-WEB-EDIT', ['browse', 'entry'],
+      () => s10Browse({ view: 'bin', sel: 'myspace' }), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-entry-edit', 'E20-S10 entry-edit', 'WEB-04.2: the Mac\'s editor with six fields: MSG-WEB-FIELD-TITLE, -USERNAME, -PASSWORD, -WEBSITE, -TAGS and -NOTES with the entry\'s stored text; the password never filled in, MSG-WEB-EDIT-KEEP under it and MSG-WEB-SHOW for what is typed there; MSG-WEB-TAGS-HELP; MSG-WEB-EDIT-REST; MSG-WEB-CANCEL and MSG-WEB-SAVE where the Mac has them', ['entry-edit'],
+      () => s10Edit(), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-entry-new', 'E20-S10 entry-new', 'WEB-04.2: MSG-WEB-NEW-TITLE with MSG-WEB-NEW-IN, which names the group the list showed; the vault\'s default user name filled in, the rest as typed; the typed password shown with MSG-WEB-HIDE beside it', ['entry-new'],
+      () => s10Edit({ isNew: true, typed: S10PW, show: true }), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-entry-saving', 'E20-S10 entry-edit while it saves', 'WEB-04.4: a new password typed, MSG-WEB-SAVING in place of MSG-WEB-SAVE; everything but MSG-WEB-LOCK is off', ['entry-edit'],
+      () => s10Edit({ off: true, typed: S10PW }).replace('MSG-WEB-VAULTS">', `MSG-WEB-VAULTS" ${S10OFF}>`).replace('<label class="search">', '<label class="search" style="opacity:.55">').replace('placeholder=', 'disabled placeholder=').replace('<aside class="sb">', '<aside class="sb" style="opacity:.55" aria-disabled="true">'), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-entry-unclear', 'E20-S10 entry-edit, an answer that is not clear', 'WEB-04.6, WEB-04.12: no clear answer to the 3rd PUT: MSG-WEB-MAYBE-SAVED above the fields with no reason before it, and MSG-WEB-TRY-AGAIN after it; the editor keeps what was typed, and the next Save reads first and finds its own change when the server has it', ['entry-edit'],
+      () => s10Edit({ typed: S10PW, note: s10Fail('MSG-WEB-MAYBE-SAVED', 'warn', 'cloud-slash', ['MSG-WEB-TRY-AGAIN']) }), { w: W, h: H, after: e20Fit }),
+    e20pg('e20-s10-entry-failed', 'E20-S10 entry-edit, a save that failed', 'WEB-04.12: the reason, here MSG-WEB-SAVE-BUSY after the 3rd 412 (WEB-04.5), and MSG-WEB-NOT-SAVED after it; the editor keeps what was typed', ['entry-edit'],
+      () => s10Edit({ typed: S10PW, note: s10Fail('MSG-WEB-SAVE-BUSY', 'warn', 'hourglass-medium') }), { w: W, h: H, after: e20Fit }),
+    e20card('e20-s10-questions', 'E20-S10 The questions: delete and discard', 'WEB-04.7, WEB-04.8: MSG-WEB-DELETE-ASK with MSG-WEB-DELETE-MOVE; MSG-WEB-DELETE-FOREVER-ASK with MSG-WEB-DELETE-FOREVER, for an entry in the bin or a vault with no bin; MSG-WEB-DISCARD-ASK with MSG-WEB-DISCARD, the Mac\'s discard dialog without the title and the list of changes, so its words also fit a new entry. Second row: a delete asked again with MSG-WEB-DELETE-CHANGED (WEB-04.5), and a delete while it saves. Cancel and Keep Editing are the defaults', ['ask-delete', 'ask-discard'],
+      () => `<div style="display:flex;flex-direction:column;gap:24px"><div style="display:flex;gap:24px;align-items:flex-start">${s10Ask('trash', 'MSG-WEB-DELETE-ASK', e20Btn('MSG-WEB-CANCEL', 'lg') + e20Btn('MSG-WEB-DELETE-MOVE', 'lg danger'), S10T)}${s10Ask('trash', 'MSG-WEB-DELETE-FOREVER-ASK', e20Btn('MSG-WEB-CANCEL', 'lg') + e20Btn('MSG-WEB-DELETE-FOREVER', 'lg danger'), S10T)}${s10Ask('pencil-simple', 'MSG-WEB-DISCARD-ASK', e20Btn('MSG-WEB-KEEP-EDITING', 'lg') + e20Btn('MSG-WEB-DISCARD', 'lg danger'))}</div>
+        <div style="display:flex;gap:24px;align-items:flex-start">${s10Ask('trash', 'MSG-WEB-DELETE-ASK', e20Btn('MSG-WEB-CANCEL', 'lg') + e20Btn('MSG-WEB-DELETE-MOVE', 'lg danger'), S10T, e20N('MSG-WEB-DELETE-CHANGED', 'warn', 'warning'))}${s10Ask('trash', 'MSG-WEB-DELETE-ASK', e20Btn('MSG-WEB-CANCEL', 'lg', '', S10OFF) + e20Btn('MSG-WEB-SAVING', 'lg danger', '', 'disabled'), S10T)}</div></div>`),
+    e20pg('e20-s10-signin-unsaved', 'E20-S10 signin after a lock that dropped typed text', 'WEB-04.8: the trigger\'s message, here MSG-WEB-LOCKED-IDLE, and MSG-WEB-LOCKED-UNSAVED; after a lock during a save, MSG-WEB-LOCKED-SAVING stands alone (the message sheet)', ['signin'],
+      () => e20Page(e20Signin(e20N('MSG-WEB-LOCKED-IDLE', 'neu', 'lock-simple') + e20N('MSG-WEB-LOCKED-UNSAVED', 'warn', 'warning')))),
+    e20card('e20-s10-messages', 'E20-S10 the other messages', 'WEB-04.12: in a save the reason and MSG-WEB-NOT-SAVED, above the editor\'s fields (for a delete, above browse\'s list); while a try has an open end the reason and MSG-WEB-MAYBE-SAVED, with MSG-WEB-TRY-AGAIN where trying again can help; before an editor or a question opens, the reason alone, in browse. WEB-04.5: after a merge, in browse\'s toast. MSG-WEB-NETWORK, MSG-WEB-RATE-LIMITED, MSG-WEB-SERVER-ERROR, MSG-WEB-VAULT-UNSIGNED, MSG-WEB-VAULT-TOO-COSTLY and MSG-WEB-VAULT-NEEDS-UPDATE are drawn in E20-S6\'s sheets; MSG-WEB-READING and MSG-WEB-UNLOCKING show in the toast\'s place while a copy is read and opened (WEB-04.3, WEB-04.6)', ['entry-edit', 'browse', 'signin'],
+      () => e20Sheets([
+        ['entry-edit', 'MSG-WEB-SAVE-REFUSED · WEB-04.12: 400, 403, 411 or 428', s10Fail('MSG-WEB-SAVE-REFUSED')],
+        ['entry-edit', 'MSG-WEB-SAVE-TOO-LARGE · WEB-04.12: 413, or status 9', s10Fail('MSG-WEB-SAVE-TOO-LARGE')],
+        ['entry-edit', 'MSG-WEB-ENTRY-GONE · WEB-04.5: deleted on another device', s10Fail('MSG-WEB-ENTRY-GONE', 'warn', 'trash')],
+        ['entry-edit', 'MSG-WEB-VAULT-GONE · WEB-04.12: 404', s10Fail('MSG-WEB-VAULT-GONE')],
+        ['entry-edit', 'MSG-WEB-VAULT-OLDER · WEB-04.5 step 2', s10Fail('MSG-WEB-VAULT-OLDER')],
+        ['entry-edit', 'MSG-WEB-VAULT-OTHER-KEY · WEB-04.5 step 3', s10Fail('MSG-WEB-VAULT-OTHER-KEY', 'warn', 'key')],
+        ['entry-edit', 'MSG-WEB-NO-ROOM · WEB-04.12: status 10', s10Fail('MSG-WEB-NO-ROOM', 'warn', 'warning')],
+        ['entry-edit', 'MSG-WEB-NETWORK · WEB-04.12: while a try has an open end', s10Fail('MSG-WEB-NETWORK', 'warn', 'cloud-slash', ['MSG-WEB-MAYBE-SAVED', 'MSG-WEB-TRY-AGAIN'])],
+        ['entry-edit', 'MSG-WEB-VAULT-OTHER-KEY · WEB-04.12: the same, where trying again cannot help', s10Fail('MSG-WEB-VAULT-OTHER-KEY', 'warn', 'key', ['MSG-WEB-MAYBE-SAVED'])],
+      ], [
+        ['browse', 'MSG-WEB-SAVED-MERGED · WEB-04.5', s10Toast('MSG-WEB-SAVED-MERGED')],
+        ['browse', 'MSG-WEB-SAVED-BOTH · WEB-04.5', s10Toast('MSG-WEB-SAVED-BOTH')],
+        ['browse', 'MSG-WEB-SAVED-BOTH-NO-HISTORY · WEB-04.5: a vault that keeps no history', s10Toast('MSG-WEB-SAVED-BOTH-NO-HISTORY')],
+        ['browse entry-edit', 'MSG-WEB-READING · WEB-04.3, WEB-04.6: the read before Edit, Delete and a way out', e20Toast('MSG-WEB-READING', {}, '', 'position:static;transform:none;white-space:normal')],
+        ['browse entry-edit', 'MSG-WEB-UNLOCKING · WEB-04.3, WEB-04.6: a newer copy is opened', e20Toast('MSG-WEB-UNLOCKING', {}, '', 'position:static;transform:none;white-space:normal')],
+        ['browse', 'MSG-WEB-ENTRY-GONE · WEB-04.3: at Edit\'s or Delete\'s read, alone', e20N('MSG-WEB-ENTRY-GONE', 'warn', 'trash')],
+        ['browse entry-edit', 'MSG-WEB-WENT-BACK · WEB-04.5 step 4', e20N('MSG-WEB-WENT-BACK', 'warn', 'clock-counter-clockwise')],
+        ['browse', 'MSG-WEB-DELETE-REFERENCED · WEB-04.7', e20N('MSG-WEB-DELETE-REFERENCED', 'warn', 'warning', '', S10T)],
+        ['signin', 'MSG-WEB-LOCKED-SAVING · WEB-04.8: a lock while a save ran or had an open end', e20N('MSG-WEB-LOCKED-SAVING', 'warn', 'warning')],
+      ])),
+  ] });
+// ---------- end E20-S10 proposal additions ----------
 // ---------- board ----------
 let PTHEME = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
 function frameHtml(f, bw) {
