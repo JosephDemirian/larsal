@@ -19,7 +19,8 @@
 #                                     a Linux target is aarch64- or
 #                                     x86_64-unknown-linux-musl, one static file.
 #                                     Both folders by their full paths, the first
-#                                     with no space in it and no folder above it
+#                                     with no space or = % : $ ' " \ in it and no
+#                                     folder above it
 #                                     that holds a .cargo/config.toml
 #
 # Output in ${CARGO_TARGET_DIR:-target}/repro/ of the tree it was started
@@ -41,7 +42,7 @@ if [ "${1:-}" = --web ]; then
   [ $# -eq 2 ] || { echo "repro-build: --web takes one folder, new or empty" >&2; exit 2; }
   sysroot=$(cd -P "${LARSAL_WASM_SYSROOT:?set LARSAL_WASM_SYSROOT to the private wasm32 sysroot}" && pwd -P)
   cargo_home=$(mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && cd -P "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
-  mkdir -p "$2" && dir=$(cd -P "$2" && pwd -P)
+  mkdir -p "$2" && dir=$(cd -P "$2" && /bin/pwd -P) # the disk's own spelling, as at --server below
   [ -z "$(ls -A "$dir")" ] || { echo "repro-build: $dir is not empty" >&2; exit 1; }
   rsync -a --exclude /target --exclude /fuzz/target --exclude /larsal-shots ./ "$dir/src/"
   cd "$dir/src"
@@ -101,8 +102,11 @@ if [ "${1:-}" = --server ]; then
     *) echo "repro-build: --server takes a folder and aarch64-apple-darwin, aarch64-unknown-linux-musl or x86_64-unknown-linux-musl" >&2; exit 2 ;;
   esac
   [[ $2 == /* && ${LARSAL_LINUX_ARCHIVES:-/} == /* ]] || { echo "repro-build: name each folder by its full path" >&2; exit 2; }
-  mkdir -p "$2" && folder=$(cd -P "$2" && pwd -P) && root=$folder/build || exit 1
-  [[ $folder != *[[:space:]]* ]] || { echo "repro-build: the folder's path holds a space: $folder" >&2; exit 2; }
+  : "${HOME:?}" # here, not below: after the EXIT trap bash 3.2 ends with 0 when a variable is missing
+  # /bin/pwd, not the shell's: the shell keeps the letter case as typed, a double slash and
+  # /System/Volumes/Data, and cargo then names the files by a path the maps below do not hold.
+  mkdir -p "$2" && folder=$(cd -P "$2" && /bin/pwd -P) && root=$folder/build || exit 1
+  [[ $folder != *[[:space:]=%:\$\'\"\\]* ]] || { echo "repro-build: the folder's path holds a space or one of = % : \$ ' \" \\: $folder" >&2; exit 2; }
   up=$folder
   while
     for f in "$up/.cargo/config.toml" "$up/.cargo/config"; do
@@ -146,7 +150,7 @@ if [ "$(pwd -P)" != "$root/src" ]; then
   # caller's cargo home: the crates are all in this tree. rustup downloads nothing.
   run=(env)
   [ -z "$server" ] || { mkdir "$root/cargo"; run=(env -i "HOME=$HOME" "TMPDIR=${TMPDIR:-/tmp}"
-    "PATH=$(dirname "$(command -v cargo)"):/usr/bin:/bin:/usr/sbin:/sbin" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    "PATH=/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$(command -v cargo)")" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
     "CARGO_HOME=$root/cargo" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" RUSTUP_AUTO_INSTALL=0 "DEVELOPER_DIR=$DEVELOPER_DIR"
     "LARSAL_LINUX_ARCHIVES=${LARSAL_LINUX_ARCHIVES:-}" ${CARGO_BUILD_JOBS:+"CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"}
     ${SOURCE_DATE_EPOCH:+"SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"}); }
@@ -186,6 +190,7 @@ maps="--remap-path-prefix=$src=/larsal --remap-path-prefix=$cargo_home=/cargo --
 # their place in the account's toolchain folder; without it, by /rustc/<commit>.
 # The server always gets the second (cargo's own rule for trimmed paths, RFC 3127).
 toolchain=$(rustc --print sysroot)
+[[ -z $server || $toolchain != *[[:space:]]* ]] || { echo "repro-build: the toolchain's path holds a space: $toolchain" >&2; exit 2; }
 [ -z "$server" ] || maps="$maps --remap-path-prefix=$toolchain/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
 export RUSTFLAGS="$maps -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-S"
 export CFLAGS="-ffile-prefix-map=$src=/larsal -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$target=/target"
@@ -234,9 +239,10 @@ if [ -n "$server" ]; then
   app=
   commit="unknown, this tree has no .git"
   if [ -e .git ]; then
-    commit=$(git rev-parse HEAD)
-    changes=$(git --no-optional-locks status --porcelain)
-    [ -z "$changes" ] || commit="$commit, with changes"
+    if commit=$(git rev-parse HEAD); then
+      changes=$(git --no-optional-locks -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal)
+      [ -z "$changes" ] || commit="$commit, with changes"
+    else commit="unknown, git cannot read this tree's .git from a copy"; fi
   fi
   build_server() {
     cargo build --release --offline --locked -p larsal-server --target "$server" \

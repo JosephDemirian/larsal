@@ -151,7 +151,7 @@ for key in sorted(ships, key=lambda k: (k[0].lower(), k)):
                    if pat.match(f) and (q == d or server and not f.endswith(".rs")))
     for f in files:
         texts.setdefault(norm(open(f"{d}/{f}", errors="replace").read()), []).append(f"{name} {ver} ({f})")
-    if all(f.lower().startswith("authors") for f in files):  # the standard text of the first license in the expression that has one here
+    if all(f.lower().startswith("authors") for f in files if "/" not in f):  # the standard text of the first license in the expression that has one here
         std = next(l for l in re.findall(r"[\w.-]+", lic) if l in std_texts)
         texts.setdefault(norm(open(std_texts[std]).read()), []).append(f"{name} {ver} (standard {std} text)")
         missing.append(f"| {name} {ver} | {lic} | {std}; authors: {', '.join(p['authors']) or 'not listed'};"
@@ -174,7 +174,7 @@ if server:
 if "-linux-musl" in server:
     musl = os.environ["LARSAL_LINUX_SYSROOT"] + "/musl"
     c_code.append(("musl", open(f"{musl}/VERSION").read().strip(), "MIT", "the Rust toolchain's `libc.a`", open(f"{musl}/COPYRIGHT").read()))
-    c_code.append(("LLVM-runtime", llvm, "Apache-2.0 WITH LLVM-exception", "the Rust toolchain's `libunwind.a`, `crtbegin*.o` and `crtend*.o`",
+    c_code.append(("LLVM-runtime", llvm, "Apache-2.0 WITH LLVM-exception", "the Rust toolchain's `libunwind.a`, `crtbegin*.o` and `crtend*.o`; on ARM also the atomics in `libcompiler_builtins`",
                    "\n\n".join(open(f"{sysroot}/share/doc/rust/licenses/{n}.txt").read() for n in ("Apache-2.0", "LLVM-exception"))))
 for name, ver, lic, src, text in c_code:
     used = ", ".join(p for p in prods if p != "web vault")
