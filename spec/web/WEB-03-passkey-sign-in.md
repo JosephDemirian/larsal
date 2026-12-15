@@ -1,6 +1,6 @@
 # WEB-03 Signing in with a passkey and adding a browser
 
-Status: draft (built by E20-S5, on the server: WEB-03.2, WEB-03.4 to WEB-03.7 and the first four routes of WEB-03.8, with T02, T04, T05, T06, T07 and T08 for them; the recovery session's and the registration's rows of T04 and T08 wait for E20-S7, the PRF routes' for E20-S9)
+Status: draft (built by E20-S5, on the server: WEB-03.2, WEB-03.4 to WEB-03.7 and the first four routes of WEB-03.8, with T02, T04, T05, T06, T07 and T08 for them; the recovery session's and the registration's rows of T04 and T08 came with E20-S7's second part (`syn06_16_t21_a_recovery_session_and_its_challenge_end_in_time`, `web03_8_t08_t25_methods_limits_and_no_web_vault`), the PRF routes' wait for E20-S9)
 Epics: E20-S5 (the WebAuthn reader, the checks, the sign-in routes and the code path's claim on the server), E20-S7 (adding a browser: the page and server sides, the kit path, later visits, the device list), E20-S9 (PRF), E20-S6 (the frames), E20-S11 (attacks)
 Parity rows: none in the reference app (it has no server or web vault). Larsal's own rows: SW-03, SW-08 (proposed for plan/security.md); AT-M03, AT-M04, AT-M05, AT-M07, AT-M10 (proposed for plan/attacks-and-checks.md); AT-L12
 
