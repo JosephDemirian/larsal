@@ -15,7 +15,7 @@ use larsal_server::http::{Config, RateLimits};
 use larsal_server::web::Settings;
 use larsal_server::{Server, TestSeams};
 use rcgen::KeyPair;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
@@ -657,8 +657,8 @@ fn web02_9_t09_the_check_at_start_refuses_a_changed_folder() {
 }
 
 /// WEB-02.4, WEB-02.9 (2): the manifest lists the fonts that `app.css` names
-/// and their licence texts, no fewer and no more. A folder with no font, as
-/// this story's `web/` is, starts and serves none.
+/// and their licence texts, no fewer and no more. A folder with no font
+/// starts and serves none.
 #[test]
 fn web02_4_the_fonts_are_those_app_css_names() {
     let files = demo::files();
@@ -685,6 +685,127 @@ fn web02_4_the_fonts_are_those_app_css_names() {
         assert_eq!(get(&web, "/vault.wasm").await.status, 200);
         assert_eq!(get(&web, "/fonts/Phosphor.woff2").await.status, 404);
     });
+}
+
+/// WEB-02.4: the repo's `web/` holds exactly the files that the server serves
+/// but `vault.wasm`, which `scripts/repro-build.sh --web` builds; its fonts
+/// and their licence texts are the extension's and Option A's, byte for byte;
+/// and `app.js` ends with its start, so no line of a browser test is in it.
+#[test]
+fn web02_4_the_web_folder_is_the_served_files() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let names = |folder: &str| -> Vec<String> {
+        let entries = std::fs::read_dir(repo.join(folder)).unwrap();
+        entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            // repro-build.sh leaves the Finder's own file out too.
+            .filter(|name| name != ".DS_Store")
+            .map(|name| format!("{folder}/{name}"))
+            .collect()
+    };
+    let mut found = BTreeSet::from_iter(names("web"));
+    found.extend(names("web/fonts"));
+    let mut served: BTreeSet<String> = demo::files().keys().map(|p| format!("web/{p}")).collect();
+    served.remove("web/vault.wasm");
+    served.insert("web/fonts".to_owned());
+    assert_eq!(found, served);
+
+    let read = |path: &str| std::fs::read(repo.join(path)).unwrap();
+    for font in names("web/fonts") {
+        let name = font.strip_prefix("web/fonts/").unwrap();
+        let mut from = format!("extension/popup/fonts/{name}");
+        if !repo.join(&from).exists() {
+            from = format!("design/option-a/vendor/fonts/{name}");
+        }
+        assert!(read(&font) == read(&from), "{font} is not {from}");
+    }
+    let script = String::from_utf8(read("web/app.js")).unwrap();
+    let last = script.lines().last().unwrap();
+    assert!(last.starts_with("show(await load()"), "{last}");
+    for handed_out in ["globalThis", ".larsal"] {
+        assert!(!script.contains(handed_out), "{handed_out}");
+    }
+    let page = String::from_utf8(read("web/index.html")).unwrap();
+    for line in [
+        // A browser's page translation would send the vault's texts away.
+        r#"<html lang="en" translate="no">"#,
+        r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
+        "<title>Larsal</title>",
+    ] {
+        assert!(page.contains(&format!("\n{line}\n")), "{line}");
+    }
+}
+
+/// WEB-02 T12, the Messages tables of WEB-01, WEB-02 and WEB-03 and
+/// FEA-04.10's state texts: `web/app.js` and `web/index.html` hold each
+/// message once, in its card's exact words, and no other; and the sign-in
+/// screen shows MSG-WEB-SERVED-CODE, the web vault's main limit, above the
+/// limits that a click opens, which are all there. The browser checks read the
+/// same on the drawn page.
+#[test]
+fn web02_12_t12_the_page_says_the_cards_words() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
+    let cards = ["WEB-01-pages", "WEB-02-serving", "WEB-03-passkey-sign-in"]
+        .map(|card| read(&format!("spec/web/{card}.md")))
+        .concat();
+    let codes = read("spec/features/FEA-04-one-time-passwords.md");
+    let mut wanted = BTreeMap::new();
+    for line in cards.lines() {
+        // `| `MSG-WEB-<id>` | <words> | <buttons> |`
+        let row = line
+            .strip_prefix("| `MSG-")
+            .and_then(|row| row.split_once("` | "));
+        if let Some((id, rest)) = row {
+            wanted.insert(id, rest.split_once(" | ").expect(id).0.to_owned());
+        }
+    }
+    // larsal-server prints these itself.
+    wanted.retain(|id, _| !id.starts_with("WEB-START-"));
+    for line in codes.lines() {
+        // `| <kind> | <when> | `MSG-OTP-<id>` "<words>" |`
+        let cell = line
+            .strip_suffix("\" |")
+            .and_then(|row| row.rsplit_once(" | `MSG-"));
+        if let Some((id, words)) = cell.and_then(|(_, cell)| cell.split_once("` \"")) {
+            wanted.insert(id, words.to_owned());
+        }
+    }
+    // This cell names two forms: `Vault <id> · <size> (once opened: <vault> ·
+    // <size>)`. app.js makes the first out of the second.
+    let cell = wanted["WEB-VAULT-ROW"].clone();
+    let (_, opened) = cell.split_once("(once opened: ").unwrap();
+    wanted.insert("WEB-VAULT-ROW", opened.trim_end_matches(')').to_owned());
+
+    let (script, page) = (read("web/app.js"), read("web/index.html"));
+    let mut said = BTreeMap::new();
+    for line in script.lines().chain(page.lines()) {
+        // app.js:     `  "MSG-<id>": "<words>",`
+        // index.html: `data-m="MSG-<id>"><words></p>`
+        let in_script = line
+            .strip_prefix("  \"MSG-")
+            .and_then(|rest| rest.strip_suffix("\",")?.split_once("\": \""));
+        let in_page = line
+            .split_once("data-m=\"MSG-")
+            .and_then(|(_, rest)| rest.split_once("</p>")?.0.split_once("\">"));
+        if let Some((id, words)) = in_script.or(in_page) {
+            let twice = said.insert(id, words.replace("\\\"", "\""));
+            assert!(twice.is_none(), "{id} stands twice");
+        }
+    }
+    for id in wanted.keys().chain(said.keys()) {
+        assert_eq!(said.get(id), wanted.get(id), "{id}: the page, the card");
+    }
+    // The other form of that cell, and the list of the limits.
+    let (row, _) = cell.split_once(" · ").unwrap();
+    assert!(script.contains(&format!("\n  \"MSG-WEB-VAULT-ROW/id\": \"{row}\",")));
+    let limits = script.lines().find(|l| l.starts_with("const LIMITS = "));
+    for id in wanted.keys().filter_map(|id| id.strip_prefix("WEB-LIMIT-")) {
+        assert!(limits.unwrap().contains(&format!("\"{id}\"")), "{id}");
+    }
+    let (_, signin) = script.split_once("\n  signin: ").unwrap();
+    let at = |text: &str| signin.find(text).unwrap();
+    assert!(at("\"MSG-WEB-SERVED-CODE\"") < at("\"details\""));
 }
 
 /// The limits of WEB-02's inputs: a file over its limit, or the file that

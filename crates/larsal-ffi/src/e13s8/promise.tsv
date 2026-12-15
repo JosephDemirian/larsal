@@ -21,4 +21,6 @@ macos/Larsal/SyncPages.swift	131	yes	no	no	the string of lines 130 and 131 (E16-
 macos/Larsal/SyncViews.swift	174	yes	no	no	the string of lines 173 and 174 (E16-S9, the Sync settings row with no server): the same sentence as SyncPages.swift:131: the server's side of the promise without the word (finding, round 3)
 macos/Larsal/VaultEdits.swift	285	no	no	no	"Cannot open <name>": an error toast
 extension/test/test_driver.py	996	no	no	no	a test comment: no bind "not even on loopback"
-web/index.html	17	yes	no	no	"We can't see your passwords, files or keys. Only you hold them." (E20-S4, MSG-WEB-SERVED-CODE): the promise without the word (finding), with the web vault's limit in the same message
+web/app.js	77	yes	no	no	"We can't see your passwords, files or keys. Only you hold them." (E20-S8a, MSG-WEB-SERVED-CODE, which the sign-in page shows): the promise without the word (finding), with the web vault's limit in the same message
+web/app.js	88	no	no	no	"so it cannot open your vaults" (E20-S8a, MSG-WEB-ADD-UNFINISHED): a browser whose adding did not finish, not the promise
+web/app.js	119	no	no	no	"Larsal can't read this as a Recovery Kit" (E20-S8a, MSG-WEB-KIT-UNREADABLE): a typed kit the page cannot read, not the promise

@@ -1,7 +1,9 @@
 <!doctype html>
-<!-- Larsal's web vault (E20-S4; WEB-01.6, WEB-02.7). No inline script or style: the server's CSP refuses both.
-     scripts/repro-build.sh --web writes each integrity value over its sha384-<file> here. E20-S8a brings the pages. -->
-<html lang="en">
+<!-- Larsal's web vault (WEB-01.6, WEB-02.7). No inline script or style: the server's CSP refuses both.
+     scripts/repro-build.sh --web writes each integrity value over its sha384-<file> here. This is the state loading of
+     WEB-01.23: app.js draws every other one, and app.css keeps the third text away for 15 seconds. translate="no": a
+     browser's page translation sends the page's text, so the vault's too, to its maker's servers. -->
+<html lang="en" translate="no">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,11 +12,11 @@
 <script type="module" src="app.js" integrity="sha384-app.js"></script>
 </head>
 <body>
-<main>
-<p id="state" role="status">Opening Larsal…</p>
-<noscript><p>The web vault needs JavaScript. Turn it on for this site, or use Larsal on your Mac.</p></noscript>
-<p id="stuck">If Larsal does not open, reload the page. If it still does not open, its files on the server may have changed: use Larsal on your Mac.</p>
-<p>We can't see your passwords, files or keys. Only you hold them. The main limit of this web vault: its code comes from the server each time you open it, so whoever runs the server, or someone who breaks into it, could send code that reads what you type and what you open here. Larsal on your Mac and Larsal's browser extension do not have this limit.</p>
-</main>
+<main class="load"><div>
+<span class="tile xl teal"><i class="ph-fill ph-keyhole" aria-hidden="true"></i></span>
+<p id="state" role="status" data-m="MSG-WEB-LOADING">Opening Larsal…</p>
+<noscript><p data-m="MSG-WEB-SCRIPT-OFF">The web vault needs JavaScript. Turn it on for this site, or use Larsal on your Mac.</p></noscript>
+<p id="stuck" data-m="MSG-WEB-LOAD-STUCK">If Larsal does not open, reload the page. If it still does not open, its files on the server may have changed: use Larsal on your Mac.</p>
+</div></main>
 </body>
 </html>

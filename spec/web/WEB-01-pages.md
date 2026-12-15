@@ -182,7 +182,7 @@ WEB-01.23 **Screen states** (for E20-S6). Every state the page shows, with the m
 | `vaults` | `MSG-WEB-VAULTS-TITLE`, `MSG-WEB-VAULT-ROW` for each vault, `MSG-WEB-LOCK` | `MSG-WEB-VAULTS-EMPTY`, `MSG-WEB-NOT-KEPT` with `MSG-WEB-OK`, `MSG-WEB-NETWORK`, `MSG-WEB-SERVER-ERROR` |
 | `vault-unlock` | `MSG-WEB-VAULT-UNLOCK-TITLE`, `MSG-WEB-MASTER-LABEL`, `MSG-WEB-VAULT-UNLOCK`, `MSG-WEB-CANCEL`, `MSG-WEB-LOCK` | `MSG-WEB-UNLOCKING`, `MSG-WEB-MASTER-WRONG`, `MSG-WEB-VAULT-TOO-COSTLY`, `MSG-WEB-VAULT-NO-PART`, `MSG-WEB-VAULT-UNSIGNED`, `MSG-WEB-VAULT-NEEDS-UPDATE`, `MSG-WEB-NETWORK`, `MSG-WEB-SERVER-ERROR` |
 | `browse` | `MSG-WEB-SEARCH-LABEL`, `MSG-WEB-ALL-ENTRIES`, `MSG-WEB-EXPIRED`, `MSG-WEB-FIELD-CODE` (the code mark's name), `MSG-WEB-READ-ONLY`, `MSG-WEB-VAULTS`, `MSG-WEB-LOCK`; the vault's groups and entries | `MSG-WEB-LIST-EMPTY`, `MSG-WEB-SEARCH-EMPTY`, `MSG-WEB-SEARCH-INVALID`, `MSG-WEB-SEARCH-TOO-LONG`, `MSG-WEB-COPIED`, `MSG-WEB-COPY-EMPTY`, `MSG-WEB-COPY-FAILED`, `MSG-WEB-CLEAR-FAILED` with `MSG-WEB-CLEAR-BUTTON` |
-| `entry` (beside `browse`) | the labels `MSG-WEB-FIELD-TITLE`, `MSG-WEB-FIELD-USERNAME`, `MSG-WEB-FIELD-PASSWORD`, `MSG-WEB-FIELD-WEBSITE`, `MSG-WEB-FIELD-NOTES`, `MSG-WEB-FIELD-TAGS`, `MSG-WEB-FIELD-CODE`, `MSG-WEB-FIELD-ATTACHMENTS`, `MSG-WEB-FIELD-EXPIRES`, and `MSG-WEB-FIELD-PASSKEY` with `MSG-WEB-PASSKEY-LINE`, for the fields the entry has; `MSG-WEB-HIDDEN`, `MSG-WEB-SHOW`, `MSG-WEB-HIDE`, `MSG-WEB-COPY`, `MSG-WEB-CODE-SECONDS`; the entry's text and code | `browse`'s notices; FEA-04.10's state text |
+| `entry` (beside `browse`) | the labels `MSG-WEB-FIELD-TITLE`, `MSG-WEB-FIELD-USERNAME`, `MSG-WEB-FIELD-PASSWORD`, `MSG-WEB-FIELD-WEBSITE`, `MSG-WEB-FIELD-NOTES`, `MSG-WEB-FIELD-TAGS`, `MSG-WEB-FIELD-CODE`, `MSG-WEB-FIELD-ATTACHMENTS`, `MSG-WEB-FIELD-EXPIRES`, and `MSG-WEB-FIELD-PASSKEY` with `MSG-WEB-PASSKEY-LINE`, for the fields the entry has; `MSG-WEB-HIDDEN`, `MSG-WEB-SHOW`, `MSG-WEB-HIDE`, `MSG-WEB-COPY`, `MSG-WEB-CODE-SECONDS`; the entry's text and code | `browse`'s notices; FEA-04.10's state text; `MSG-WEB-DATE-INVALID` for an expiry that no calendar has |
 
 ## Messages
 
@@ -232,6 +232,7 @@ The words of the states above that WEB-02 and WEB-03 do not own. `<label>` is th
 | `MSG-WEB-FIELD-CODE` | One-time code | none |
 | `MSG-WEB-FIELD-ATTACHMENTS` | Attachments | none |
 | `MSG-WEB-FIELD-EXPIRES` | Expires | none |
+| `MSG-WEB-DATE-INVALID` | invalid date | none |
 | `MSG-WEB-FIELD-PASSKEY` | Passkey | none |
 | `MSG-WEB-PASSKEY-LINE` | Sign in to <rp> as <user> | none |
 | `MSG-WEB-HIDDEN` | •••••••• | none |
