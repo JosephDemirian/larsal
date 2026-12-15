@@ -45,6 +45,7 @@ CRY-04.2 **Field lists** (Larsal's own arrangement). Where a card says "the fiel
 |---|---|---|
 | `sync-signin-v1` | a device's sign-in message (P-256) | SYN-04.4 |
 | `sync-recovery-signin-v1` | the recovery key's sign-in message (Ed25519) | SYN-06.12 |
+| `sync-web-recovery-signin-v1` | the recovery key's sign-in message for a browser (Ed25519) | SYN-06.16 |
 | `sync-upload-v1` | an upload signature (Ed25519) | SYN-01.7 |
 | `sync-wrap-v1` | the signature on a wrap record (Ed25519) | CRY-04.6 |
 | `sync-wrap-info-v1` | the HPKE info of a wrap (its second field names the purpose: `keypart`, `account-secret`, `vault-key` (SHR-01.9)) | SYN-06.9, SYN-06.11, SHR-01.9 |
