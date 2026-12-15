@@ -197,6 +197,11 @@ The reference app has no web vault, so every row is Larsal going further (E20; s
 | SW-08 | Passkey sign-in and browser devices: WebAuthn Level 3 sections 7.1 and 7.2 with LD-868's choices, the origin and RP ID compared exactly, one-time nonces of their own kinds; a browser is registered only with the identity key's signature, and its session serves only its routes (WEB-03.1 to WEB-03.6, SYN-04.12, SYN-04.13, SYN-06.19) | larsal-proto `webauthn.rs`, larsal-server `webauthn.rs` | WEB-03 T01 to T08; SYN-04 T17, T18; SYN-06 T24 | todo |
 | SW-09 | No passkey value and no SSH private key reaches the web page: an entry's passkey shows only as INT-04.51's one Passkey line, with no Show and no Copy; attachments are listed by name only and no operation gives their bytes; `entry_value` gives only the fields the entry view offers Show or Copy for and refuses every other name inside wasm (WEB-01.3, WEB-01.5, WEB-01.11; INT-04.51, INT-06.E24.25, INT-06.E24.28; LD-339 (2)) | larsal-web `abi.rs` | WEB-01 T26 | todo |
 
+Known limits, named and not fixed (m45):
+
+- **Search and protected values** (LD-1653; FEA-01.33, both apps). A search that matches a protected field's value tells, entry by entry, whether that value matches, so a page that may run searches and read the ids they return (in the web vault, its JavaScript) can learn a protected value one bit at a time. No code changes it; a `_name:` search never reaches a passkey field (FEA-01.6, E20-S8b).
+- **Adding a browser** (LD-1655; SYN-06's security notes). (1) A registration answers 409 for a passkey already in use before it checks the account's signature (403), so a holder of the kit's recovery key alone learns whether a credential id or passkey public key they already know is registered. (2) The kit's recovery key alone reads the account keys record (the wrapped blob) with no devices row and no list item, so a stolen kit allows offline password guessing that no Mac sees; a later story may show recent kit sign-ins to the Macs. (3) A Mac's seal signature (SYN-06.11) passes the device list's check as a browser's proof, so a lying server that kept a seal can list a signed browser that no browser joined, until a card puts the kind into the signed fields (F-1476).
+
 ### Build and supply chain (SB)
 
 | ID | The reference app does | Our component | Proof | Status |
