@@ -72,7 +72,7 @@ SYN-02.10 **What the store never holds.** No password and no value made from one
 - The disk fills during step 1: the temp file is deleted, 500 `server_error`, the old version stays.
 - Another server uses the data folder: the server refuses to start, before its sweep, with a plain error (an exclusive lock on the folder, held while the store is open; F-223).
 - A blob file named by a row is missing (outside damage): GET answers 500 and logs the vault id; the row is not changed.
-- A store of another schema (`user_version` 1, 2 or 3 from an older server, 5 from a newer one): refused at start, with no migration; the folder is not changed.
+- A store of another schema (`user_version` 1 to 5 from an older server, 7 or more from a newer one): refused at start, with no migration; the folder is not changed.
 
 ## Security notes
 
