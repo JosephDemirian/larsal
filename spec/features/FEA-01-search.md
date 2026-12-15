@@ -69,7 +69,7 @@ FEA-01.5 **Field names.** Field names ignore case. A field name selects the firs
 
 So `foo:github` searches the default fields for `github`, `https://github.com` searches them for `//github.com`, and `12:30` searches them for `30`. `tags:` is not an alias, even though the reference's help popup lists it: `tags:safe` searches the default fields for `safe`. Larsal keeps this, so a saved search means the same in both apps (lead decision: the other option is to accept `tags` as an alias).
 
-FEA-01.6 **Field by name.** A field part that starts with `_` names one field of the entry: the text after the `_`, matched against field names exactly, with case. `_otp:JBSWY` looks in the field `otp`. `_UserName:alex` looks in the standard username field, using its stored text (no placeholder resolution, FEA-01.19). The standard field names are `Title`, `UserName`, `Password`, `URL`, `Notes` (FMT-11). A field name with a space, a hyphen or a non-ASCII letter cannot be named this way. `_Security:blue` looks for a field named `Security`, not `Security answer`. Use `attribute:` for those. When the entry has no field with that name, the term does not match. `_:x` names the empty field name and never matches.
+FEA-01.6 **Field by name.** A field part that starts with `_` names one field of the entry: the text after the `_`, matched against field names exactly, with case. `_otp:JBSWY` looks in the field `otp`. `_UserName:alex` looks in the standard username field, using its stored text (no placeholder resolution, FEA-01.19). The standard field names are `Title`, `UserName`, `Password`, `URL`, `Notes` (FMT-11). A field name with a space, a hyphen or a non-ASCII letter cannot be named this way. `_Security:blue` looks for a field named `Security`, not `Security answer`. Use `attribute:` for those. When the entry has no field with that name, the term does not match. A passkey field (INT-04.1) never matches by its name either, as `attribute` skips it (INT-04.55). `_:x` names the empty field name and never matches.
 
 ### Matching a value
 
@@ -105,7 +105,7 @@ FEA-01.13 **Field sources.**
 | `notes` | the notes | no |
 | `attribute` | the name and the value of every custom field, protected values included. Not the five standard fields, and not the passkey fields (INT-04) | no |
 | `attachment` | every attachment name of the entry (MOD-05) | n/a |
-| `_name` | the value of that one field (FEA-01.6) | no |
+| `_name` | the value of that one field (FEA-01.6), never a passkey field (INT-04.55) | no |
 | `group` | FEA-01.15 | n/a |
 | `tag` | each tag, whole-tag match (FEA-01.14) | no |
 | `uuid` | the entry id as 32 lowercase hex digits, in the byte order stored in the file (FMT-12) | n/a |

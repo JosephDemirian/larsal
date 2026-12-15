@@ -190,7 +190,7 @@ Must: fresh random values on every save (spec CRY-03). XML DTD and entities reje
 
 ### larsal-core
 
-Every operation on a vault. Pure logic, plus `storage.rs`, the only file that touches vault files on disk.
+Every operation on a vault. Pure logic, plus `storage.rs`, the only file that touches vault files on disk. On wasm32 (larsal-web's `vault.wasm`, E20-S8b) `storage.rs`, `import/` and the icon import (`icons.rs`) are left out, and the larsal-platform dependency with them.
 
 | File | What it does |
 |---|---|
@@ -212,6 +212,7 @@ Every operation on a vault. Pure logic, plus `storage.rs`, the only file that to
 | `expiry.rs` | Expired entries, expire now |
 | `clone.rs` | Clone with options |
 | `storage.rs` | Atomic save, backup before save, change-on-disk detection |
+| `view.rs` | What an entry shows without a click: the fields it lists and their order, which stay hidden until Show (the field's own flag, the Password always, the vault's flag for a standard field), which never show, and the Passkey line (E20-S8b); larsal-ffi and larsal-web both call it |
 
 ### larsal-platform
 
@@ -222,7 +223,7 @@ The operating system. Traits in the crate root, macOS code in `macos/`. Windows 
 | `clipboard.rs` | Copy marked as concealed and transient (`objc2-app-kit`); clear after the timeout only while `changeCount` still shows our value; clear on lock and quit. Shared with `larsal-cli` (SC-07) |
 | `quick_unlock.rs` | Touch ID: a Keychain item behind biometrics (data protection keychain, current biometric set, this device only) through `security-framework`, removed when biometrics change. The key never becomes a Swift value |
 | `hardening.rs` | Deny debugger attach and core dumps in release builds; called first at start-up. Shared with `larsal-cli` |
-| `memory.rs` | The zeroing global allocator (LD-133, LD-193): every block Rust frees is zeroed before the system gets it back; installed by the `larsal` tool and larsal-ffi. `lock` keeps key pages out of swap (`mlock`, APP-11.9); larsal-format's `keys::LockedKey` uses it for every key it holds |
+| `memory.rs` | The zeroing global allocator (LD-133, LD-193): every block Rust frees is zeroed before the system gets it back; installed by the `larsal` tool and larsal-ffi; `vault.wasm` installs the same wrapper in larsal-web's `abi.rs`, over larsal-crypto's `secret::wipe_block` (E20-S8b). `lock` keeps key pages out of swap (`mlock`, APP-11.9); larsal-format's `keys::LockedKey` uses it for every key it holds |
 | `net.rs` | One HTTPS client (rustls) for opt-in features, with timeouts and no cookies; its certificate check is Larsal's own verifier over macOS's trust evaluation (`macos/trust.rs`, LD-247 (2)). Since E16-S6 also GET and PUT with the caller's headers for the sync routes, and the pinned path for Larsal's demo server (SYN-01.2, P17): only the certificate whose SHA-256 is the pin, never macOS's trust evaluation, the handshake signatures still checked; the fingerprint read is one handshake that sends no request |
 | `device_key.rs` | The P-256 sign-in key (SYN-04.1, P5; E16-S6) through `security-framework`'s safe API: the Secure Enclave, this device only, or a software key in the data protection keychain on an Intel Mac without one (both after W-02); the login keychain for the app until W-02; an in-memory test-seam key for tests (LD-317). Signs and gives the 65-byte public key; never the private key's bytes. Since E17-S3 the deletes a drop needs (SYN-06.8): `part_remove` by exact label and `DeviceKey::remove` by label and public key; a delete counts as a removal only when macOS answers deleted or not there (`device_key::removed`; `delete_step` makes a failed step its own status, never 0), and never reads the item's secret |
 | `macos/` | Bridges to macOS APIs. The only place `unsafe` is allowed in this crate; every block has a `// SAFETY:` note (enforced by `clippy::undocumented_unsafe_blocks`). Since E5-S1: the per-user temp folder, the socket peer user id, terminal echo for `--password-stdin` (a quit signal at the prompt puts the terminal back first, then ends Larsal, as `readpassphrase(3)` does), kernel and OS versions; one quit-signal guard (`signals.rs`) for the echo-off prompt and the command line's clip wait (E12-S1: SIGINT, SIGTERM, SIGQUIT and SIGHUP are noted, the cleanup runs, then the signal ends the process; a signal ignored at start stays ignored, LD-178); the local UTC offset from `localtime_r` (LD-178). Quit signals and the M09-06 alert are Swift (`macos/`). Since E23-S3, `macos/folder.rs` gains the descriptor steps a folder needs: open_dir, open_dir_in, make_dir_in, names_in, info_in, info_of, open_regular_in, remove_dir_in, rename_new_in (exclusive), swap_in, free_bytes. Each works relative to an open folder, with no link followed. Since E17-S3, `macos/keychain.rs` (`generic_password_delete`): the device store's one delete by exact label through the Security framework's `SecKeychainCopyDefault`, `SecKeychainFindGenericPassword` (no password data asked for) and `SecKeychainItemDelete`, linked as `trust.rs` links its calls; it returns macOS's status for `device_key::removed`. |
