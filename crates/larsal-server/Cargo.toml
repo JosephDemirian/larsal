@@ -38,6 +38,8 @@ rusqlite = { workspace = true, features = ["bundled"] }
 # writes a device row. Only larsal-server's own tests and larsal-sync's test
 # server turn it on; a release server has none of it.
 # E20-S4 (WEB-02.8): the TEST release key of web.rs is built in with it.
+# E20-S5 (WEB-03.4): open_challenge, the web vault's challenge with a known
+# nonce.
 test-seams = []
 
 [dev-dependencies]

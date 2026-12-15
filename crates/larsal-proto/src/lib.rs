@@ -19,6 +19,8 @@
 //! steps and the family policy that client and server both run (SHR-02.6),
 //! and the group routes (SHR-02.8). Later stories add their routes and
 //! records here.
+//! E20-S5 adds [`webauthn`]: the reader of a passkey's answers and the records
+//! of the web vault's sign-in routes (WEB-03).
 //!
 //! Guarantees: every reader takes untrusted bytes and never panics; a record
 //! over its size limit is refused before it is parsed. This crate never
@@ -43,6 +45,7 @@ pub mod members;
 pub mod messages;
 pub mod routes;
 pub mod signin;
+pub mod webauthn;
 pub mod wrap;
 
 use std::fmt;

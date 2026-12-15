@@ -386,3 +386,19 @@ path = "fuzz_targets/proto_group_routes.rs"
 test = false
 doc = false
 bench = false
+
+# A passkey's client data JSON, authenticator data and CBOR attestation object with its COSE key (WEB-03.5, WEB-03.6, SYN-01.15; E20-S5).
+[[bin]]
+name = "webauthn_reader"
+path = "fuzz_targets/webauthn_reader.rs"
+test = false
+doc = false
+bench = false
+
+# The records of the web vault's sign-in routes (WEB-03.8, SYN-01.15; E20-S5).
+[[bin]]
+name = "proto_webauthn"
+path = "fuzz_targets/proto_webauthn.rs"
+test = false
+doc = false
+bench = false

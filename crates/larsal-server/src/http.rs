@@ -32,7 +32,9 @@
 //!
 //! With the web vault on (WEB-02, `web.rs`), the paths of its files are
 //! answered after the same rate limit and body limit, from the files checked
-//! at the start, and every reply has the header fields of WEB-02.5.
+//! at the start, and every reply has the header fields of WEB-02.5. A
+//! browser's sign-in routes (WEB-03.8) are in `webauthn.rs`; without the web
+//! vault they are answered as paths that are not served.
 
 use crate::Error;
 use crate::accounts;
@@ -42,6 +44,7 @@ use crate::blobs::Blobs;
 use crate::groups;
 use crate::keys;
 use crate::vaults::{self, FileBody};
+use crate::webauthn;
 use http_body_util::{Either, Full};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{self, HeaderValue};
@@ -273,6 +276,10 @@ async fn answer(req: Request<Incoming>, state: &State) -> (Response<Body>, &'sta
         return (closing(reply(status, Vec::new())), "head");
     }
     let found = routes::find(req.method().as_str(), req.uri().path());
+    let found = match state.auth.web {
+        None if req.uri().path().starts_with(routes::WEB) => Match::NotFound,
+        _ => found,
+    };
     let name = match found {
         Match::Route(route) => route.name(),
         Match::NotFound => "not_found",
@@ -339,8 +346,9 @@ async fn run(
     };
     // E17-S3 (ruling (10) (b)): a pending device's session (N between E's
     // seal and its own confirm) reads the account's keys only; its confirm
-    // and its refusal are approval routes, which check it themselves.
-    if caller.as_ref().is_some_and(|c| c.pending) && route != Route::KeysGet {
+    // and its refusal are approval routes, which check it themselves. A
+    // browser's session has its own short list (SYN-04.13).
+    if caller.as_ref().is_some_and(|c| !webauthn::serves(c, route)) {
         return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
     }
     match (route, caller) {
@@ -375,6 +383,12 @@ async fn run(
         (Route::GroupAppend(g), Some(c)) => {
             groups::append(headers, body, g, c.account, blobs).await
         }
+        (Route::WebChallenge, _) => webauthn::challenge(blobs, auth).await,
+        (Route::WebSignIn, _) => webauthn::sign_in(body, blobs, auth).await,
+        (Route::WebApprovalChallenge, _) => {
+            webauthn::approval_challenge(headers, blobs, auth).await
+        }
+        (Route::WebApprovalClaim, _) => webauthn::approval_claim(headers, body, blobs, auth).await,
         // A session route always has its caller here.
         (_, None) => unauthorized(),
     }

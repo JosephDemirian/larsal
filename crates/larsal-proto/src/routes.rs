@@ -4,8 +4,8 @@
 //! the account keys, key-file part and recovery routes (SYN-06.6, SYN-06.9,
 //! SYN-06.12), E17-S2 the approval routes (SYN-06.11, SYN-05), E17-S3 the
 //! device list and sign out everywhere (SYN-04.8, SYN-04.9), E18-S2 the
-//! group routes of the signed member list (SHR-02.8); each later story adds
-//! its routes to [`find`].
+//! group routes of the signed member list (SHR-02.8), E20-S5 the web vault's
+//! passkey sign-in (WEB-03.8); each later story adds its routes to [`find`].
 //!
 //! The ETag rules of SYN-01.6 (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2): an
 //! ETag is always strong, `"` + the version in decimal + `"`, and is
@@ -48,6 +48,17 @@ pub const SIGNOUT_EVERYWHERE: &str = "/v1/devices/signout-everywhere";
 /// The groups: a new one, and this account's list (SHR-02.8); a group's
 /// entries are under it.
 pub const GROUPS: &str = "/v1/groups";
+/// The web vault's routes are under this: a server without a web origin
+/// serves none of them (WEB-02.1).
+pub const WEB: &str = "/v1/web/";
+/// A passkey sign-in challenge (WEB-03.4).
+pub const WEB_CHALLENGE: &str = "/v1/web/signin/challenge";
+/// A passkey sign-in (WEB-03.6).
+pub const WEB_SIGNIN: &str = "/v1/web/signin";
+/// The challenge for a new passkey, by an approval code (WEB-03.4).
+pub const WEB_APPROVAL_CHALLENGE: &str = "/v1/web/approvals/challenge";
+/// The claim of an approval code with a new passkey (WEB-03.5).
+pub const WEB_APPROVAL_CLAIM: &str = "/v1/web/approvals/claim";
 
 /// A route the server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +130,18 @@ pub enum Route {
     /// `POST /v1/groups/{group_id}/entries`: the next entry, with
     /// `If-Match` naming the head's `seq`.
     GroupAppend(Id),
+    /// `POST /v1/web/signin/challenge`, no session: a one-time nonce for a
+    /// passkey sign-in (WEB-03.4).
+    WebChallenge,
+    /// `POST /v1/web/signin`, no session: a passkey's assertion for a
+    /// browser's session (WEB-03.6).
+    WebSignIn,
+    /// `POST /v1/web/approvals/challenge`, approval code: the challenge and
+    /// user handle of a new passkey (WEB-03.4).
+    WebApprovalChallenge,
+    /// `POST /v1/web/approvals/claim`, approval code: a browser claims the
+    /// request with its new passkey (WEB-03.5).
+    WebApprovalClaim,
 }
 
 impl Route {
@@ -156,6 +179,10 @@ impl Route {
             Route::Groups => "groups",
             Route::GroupEntries(..) => "group_entries",
             Route::GroupAppend(_) => "group_append",
+            Route::WebChallenge => "web_challenge",
+            Route::WebSignIn => "web_signin",
+            Route::WebApprovalChallenge => "web_approval_challenge",
+            Route::WebApprovalClaim => "web_approval_claim",
         }
     }
 
@@ -177,6 +204,10 @@ impl Route {
                 | Route::ApprovalCommit(_)
                 | Route::ApprovalReveal(_)
                 | Route::ApprovalDelete(_)
+                | Route::WebChallenge
+                | Route::WebSignIn
+                | Route::WebApprovalChallenge
+                | Route::WebApprovalClaim
         )
     }
 
@@ -192,6 +223,10 @@ impl Route {
                 | Route::RecoveryChallenge
                 | Route::RecoverySignIn
                 | Route::ApprovalClaim
+                | Route::WebChallenge
+                | Route::WebSignIn
+                | Route::WebApprovalChallenge
+                | Route::WebApprovalClaim
         )
     }
 }
@@ -225,6 +260,10 @@ pub fn find(method: &str, path: &str) -> Match {
         RECOVERY_SIGNIN => post(method, Route::RecoverySignIn),
         APPROVALS => post(method, Route::Approvals),
         APPROVAL_CLAIM => post(method, Route::ApprovalClaim),
+        WEB_CHALLENGE => post(method, Route::WebChallenge),
+        WEB_SIGNIN => post(method, Route::WebSignIn),
+        WEB_APPROVAL_CHALLENGE => post(method, Route::WebApprovalChallenge),
+        WEB_APPROVAL_CLAIM => post(method, Route::WebApprovalClaim),
         DEVICES if method == "GET" => Match::Route(Route::Devices),
         DEVICES => Match::MethodNotAllowed("GET"),
         SIGNOUT_EVERYWHERE => post(method, Route::SignOutEverywhere),
@@ -666,6 +705,15 @@ mod tests {
             (Route::Groups, true, false, "groups"),
             (Route::GroupEntries(id, 7), true, false, "group_entries"),
             (Route::GroupAppend(id), true, false, "group_append"),
+            (Route::WebChallenge, false, true, "web_challenge"),
+            (Route::WebSignIn, false, true, "web_signin"),
+            (
+                Route::WebApprovalChallenge,
+                false,
+                true,
+                "web_approval_challenge",
+            ),
+            (Route::WebApprovalClaim, false, true, "web_approval_claim"),
         ];
         for (route, session, signin, name) in all {
             assert_eq!(

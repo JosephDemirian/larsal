@@ -27,6 +27,10 @@
 //! their signed release manifest and served from memory, with the certificate
 //! given at the start and strict headers on every reply.
 //!
+//! E20-S5 lets a browser sign in to the web vault with its passkey
+//! (`webauthn.rs`; WEB-03): a new one joins by an approval code as a Mac does
+//! (SYN-06.15), and its session serves a short list of routes (SYN-04.13).
+//!
 //! Guarantees: the server listens on 127.0.0.1 only (architecture "Rules for
 //! this part" 5); every request is untrusted, and no reply holds text from
 //! a request. Its network and TLS code is the exception of P20 (LD-263 (18)):
@@ -57,6 +61,7 @@ mod keys;
 mod store;
 pub mod tls;
 mod vaults;
+mod webauthn;
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -159,7 +164,10 @@ impl Server {
             .map_err(|e| Error::new(format!("cannot read the bound address: {e}")))?;
         let origin = larsal_proto::signin::origin(&bound.ip().to_string(), bound.port());
         let origin = sign_in.map_or(origin, str::to_owned);
-        let auth = Arc::new(auth::Auth::new(origin)?);
+        let mut auth = auth::Auth::new(origin)?;
+        let web_origin = web.origin.as_deref();
+        auth.web = web_origin.map(webauthn::WebOrigin::of).transpose()?;
+        let auth = Arc::new(auth);
         // E17-S3 (ruling (10) (f)): every approval request past its 15
         // minutes ends at the start, with the pending device it registered.
         blobs.store(|db| store::sweep(db, auth.now()))?;
@@ -213,11 +221,12 @@ impl Server {
 
 /// Tests only: built with the `test-seams` feature, which only larsal-server's
 /// own tests and larsal-sync's test server turn on, so a release server has
-/// none of this. Five seams: the test clock (`set_clock`), the switch that
+/// none of this. Six seams: the test clock (`set_clock`), the switch that
 /// lets an account with no keys row upload unsigned (`allow_unsigned`, E16's
 /// tests), the request log (`requests`), the refused uploads
-/// (`refuse_uploads`) and the refused sessions (`refuse_sessions`), the last
-/// three E16-S9's. No seam writes a device row: a second device joins
+/// (`refuse_uploads`) and the refused sessions (`refuse_sessions`), these
+/// three E16-S9's, and the web vault's challenge with a known nonce
+/// (`open_challenge`, E20-S5). No seam writes a device row: a second device joins
 /// only by approval (SYN-06.11) or by Recovery Kit (SYN-06.12), as on a
 /// release server (E17-S2's ruling (7)).
 #[cfg(any(test, feature = "test-seams"))]
@@ -275,6 +284,21 @@ impl TestSeams {
             .refused
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// E20-S5: opens a challenge of the web vault with the nonce a test
+    /// names, in all else as the routes do (WEB-03.4), so an answer a browser
+    /// once gave can be sent again: a sign-in's, or with `registration` (the
+    /// approval's id and the user handle) a new passkey's.
+    ///
+    /// # Errors
+    /// The challenge cannot be stored.
+    pub fn open_challenge(
+        &self,
+        nonce: &[u8; 32],
+        registration: Option<(larsal_proto::messages::Id, [u8; 64])>,
+    ) -> Result<(), Error> {
+        webauthn::open_challenge(&self.blobs, &self.auth, nonce, registration)
+    }
 }
 
 #[cfg(test)]
@@ -294,8 +318,9 @@ mod tests {
     /// SYN-04 T14 as E17-S2 rewrites it (ruling (7)), with E16-S9's seams:
     /// no seam writes a device row. The seams are, in order, the clock
     /// (set_clock), the unsigned switch (allow_unsigned), the request log
-    /// (requests), the refused uploads (refuse_uploads) and the refused
-    /// sessions (refuse_sessions), and none opens the store or names a
+    /// (requests), the refused uploads (refuse_uploads), the refused
+    /// sessions (refuse_sessions) and, from E20-S5, the web vault's challenge
+    /// with a known nonce (open_challenge), and none opens the store or names a
     /// device; the store writes a device row in one place, which only
     /// sign-up, the recovery sign-in and the approval's seal call.
     #[test]
@@ -318,7 +343,8 @@ mod tests {
                 "allow_unsigned",
                 "requests",
                 "refuse_uploads",
-                "refuse_sessions"
+                "refuse_sessions",
+                "open_challenge"
             ],
             "the seams"
         );

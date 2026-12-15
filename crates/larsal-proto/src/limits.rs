@@ -3,6 +3,7 @@
 //! anything is allocated for the part it bounds. The server takes them as
 //! its defaults, and a test may lower any of them.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 /// The request line, in bytes: over this it gets 414 (SYN-01.10).
@@ -38,6 +39,20 @@ pub const MAX_RECORD_NUMBER: u64 = (1 << 53) - 1;
 pub const MAX_DEVICE_NAME: usize = 64;
 /// A sign-in signature: strict DER of P-256, at most 72 bytes (CRY-04.4).
 pub const MAX_SIGNATURE: usize = 72;
+/// The shortest strict DER signature of P-256, in bytes (WEB-03.8).
+pub const MIN_SIGNATURE: usize = 8;
+
+/// A passkey's credential id, in bytes (WEB-03.5 step 25; WebAuthn Level 3
+/// section 4).
+pub const CREDENTIAL_ID: RangeInclusive<usize> = 16..=1023;
+/// The client data JSON of a passkey's answer, in bytes (WEB-03.5).
+pub const MAX_CLIENT_DATA: usize = 4 * 1024;
+/// The authenticator data of a passkey sign-in, in bytes (WEB-03.6).
+pub const AUTHENTICATOR_DATA: RangeInclusive<usize> = 37..=4096;
+/// A new passkey's attestation object, in bytes (WEB-03.5).
+pub const MAX_ATTESTATION_OBJECT: usize = 16 * 1024;
+/// Levels of arrays and maps in a passkey's CBOR (WEB-03.5).
+pub const MAX_CBOR_DEPTH: usize = 8;
 
 /// A sign-in challenge is valid this long (SYN-04.3; WebAuthn Level 3's
 /// default ceremony timeout).
@@ -46,6 +61,9 @@ pub const CHALLENGE_SECONDS: u64 = 300;
 pub const SESSION_IDLE_SECONDS: u64 = 15 * 60;
 /// A session ends this long after it was made, used or not (SYN-04.5).
 pub const SESSION_MAX_SECONDS: u64 = 8 * 60 * 60;
+/// A browser's session ends this long after it was made, used or not
+/// (WEB-03.7, SYN-04.13).
+pub const WEB_SESSION_MAX_SECONDS: u64 = 4 * 60 * 60;
 /// An approval request lives this long from its creation, on the server's
 /// clock and on each Mac's own (SYN-06.11, SYN-05.6; Bitwarden's Log in
 /// with device: 15 minutes).
@@ -110,5 +128,16 @@ mod tests {
             (SIGNIN_PER_MINUTE, WRITES_PER_MINUTE, READS_PER_MINUTE),
             (10, 60, 200)
         );
+    }
+
+    #[test]
+    fn web03_limits_are_the_cards_values() {
+        assert_eq!((CREDENTIAL_ID, AUTHENTICATOR_DATA), (16..=1023, 37..=4096));
+        assert_eq!((MIN_SIGNATURE, MAX_SIGNATURE), (8, 72));
+        assert_eq!(
+            (MAX_CLIENT_DATA, MAX_ATTESTATION_OBJECT, MAX_CBOR_DEPTH),
+            (4096, 16_384, 8)
+        );
+        assert_eq!(WEB_SESSION_MAX_SECONDS, 14_400);
     }
 }

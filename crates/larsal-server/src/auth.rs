@@ -50,6 +50,9 @@ struct Window {
 pub(crate) struct Auth {
     /// The origin a sign-in signs (SYN-04.4): `https://127.0.0.1:<port>`.
     pub(crate) origin: String,
+    /// The web origin a passkey's answer must name (WEB-03.2); `None` with
+    /// the web vault off (WEB-02.1).
+    pub(crate) web: Option<crate::webauthn::WebOrigin>,
     /// The Ed25519 public key a keyless or unknown account's recovery
     /// sign-in is checked against, for the time only (SYN-06.12): drawn
     /// at start from larsal-crypto's random source, its seed wiped at once,
@@ -80,6 +83,7 @@ impl Auth {
         drop(seed);
         Ok(Self {
             origin,
+            web: None,
             decoy,
             windows: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-seams"))]

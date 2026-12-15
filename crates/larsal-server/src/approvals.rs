@@ -58,12 +58,13 @@ use larsal_proto::approval::{
 };
 use larsal_proto::limits::APPROVAL_SECONDS;
 use larsal_proto::messages::{ErrorCode, Id};
+use larsal_proto::routes::Route;
 use larsal_proto::wrap;
 use rusqlite::Connection;
 use std::sync::Arc;
 
 /// What a route came to.
-enum Done {
+pub(crate) enum Done {
     /// The reply.
     Reply(StatusCode, Vec<u8>),
     /// 401: no live request has this code.
@@ -76,7 +77,7 @@ enum Done {
     Forbidden,
 }
 
-fn answer(done: Result<Done, Error>) -> Response<Body> {
+pub(crate) fn answer(done: Result<Done, Error>) -> Response<Body> {
     match done {
         Ok(Done::Reply(status, body)) => reply(status, body),
         Ok(Done::Refused) => unauthorized_approval(),
@@ -88,7 +89,7 @@ fn answer(done: Result<Done, Error>) -> Response<Body> {
 }
 
 /// 401 for the code routes: `WWW-Authenticate: Approval`, one body.
-fn unauthorized_approval() -> Response<Body> {
+pub(crate) fn unauthorized_approval() -> Response<Body> {
     let mut r = unauthorized();
     r.headers_mut().insert(
         header::WWW_AUTHENTICATE,
@@ -99,7 +100,7 @@ fn unauthorized_approval() -> Response<Body> {
 
 /// The SHA-256 of the approval code of `headers`' one `Authorization: Approval`
 /// line; the code itself is wiped here.
-fn code_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
+pub(crate) fn code_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
     let lines: Vec<&[u8]> = headers
         .get_all(header::AUTHORIZATION)
         .iter()
@@ -112,7 +113,11 @@ fn code_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
 /// The live request of the code with SHA-256 `hash`; one past its 15
 /// minutes ends here and is `None`, as an unknown code is (401). Every
 /// request past its 15 minutes ends first (E17-S3's sweep, ruling (10) (f)).
-fn by_code(db: &mut Connection, hash: &[u8; 32], now: u64) -> Result<Option<Approval>, Error> {
+pub(crate) fn by_code(
+    db: &mut Connection,
+    hash: &[u8; 32],
+    now: u64,
+) -> Result<Option<Approval>, Error> {
     store::sweep(db, now)?;
     let Some(row) = store::approval_by_code(db, hash)? else {
         return Ok(None);
@@ -143,7 +148,8 @@ fn code_route(
 /// past its 15 minutes (E17-S3, ruling (10) (c): `…/keys` too, so E's
 /// client never takes it for a lost session). Every request past its 15
 /// minutes ends first (ruling (10) (f)). A pending device's session (N
-/// before its confirm) reaches only its own request's read: 403 elsewhere.
+/// before its confirm) reaches only its own request's read: 403 elsewhere,
+/// and so does a browser's, pending or not (SYN-04.13).
 fn session_route(
     db: &mut Connection,
     caller: &Caller,
@@ -154,14 +160,14 @@ fn session_route(
     let Some(row) = store::approval_of(db, id, &caller.account)? else {
         return Ok(Err(Done::NotFound));
     };
-    if caller.pending {
+    if caller.pending || caller.browser {
         return Ok(Err(Done::Forbidden));
     }
     Ok(Ok(row))
 }
 
 /// A message at the wrong stage: the request ends (SYN-05.2).
-fn conflict(db: &mut Connection, id: &Id) -> Result<Done, Error> {
+pub(crate) fn conflict(db: &mut Connection, id: &Id) -> Result<Done, Error> {
     store::end_approval(db, id)?;
     Ok(Done::Conflict)
 }
@@ -432,6 +438,7 @@ pub(crate) async fn seal(
                     &key,
                     &name,
                     &sealed,
+                    &record.device_signature,
                     now,
                 )? {
                     Sealed::Done => Ok(Done::Reply(StatusCode::NO_CONTENT, Vec::new())),
@@ -543,6 +550,9 @@ pub(crate) async fn delete(
         Ok(caller) => caller,
         Err(refused) => return *refused,
     };
+    if !crate::webauthn::serves(&caller, Route::ApprovalDelete(id)) {
+        return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
     let b = blobs.clone();
     answer(
         blocking(move || {
