@@ -18,10 +18,14 @@
 #       tests/web_open.rs, ignored in cargo test); LARSAL_WEB_SWEEP=1 adds the
 #       1 GiB and 4 GiB vaults of the ceiling sweep.
 #   scripts/web-jsc.sh abi              release.wasm's imports and exports
+#   scripts/web-jsc.sh signin           E20-S7's operations on release.wasm:
+#       both adds, the later visits, every refusal, the memory after each
+#       call; then the native check of the two signatures it made
 #   scripts/web-jsc.sh selftest [work]  the jsc build's checks; [work] is the
 #       JSON of the work's stack depths from a copy built without the wipe
 #       (T25: the `nowipe` mode on that copy prints it as its WORK line)
-#   scripts/web-jsc.sh t10cap           R2-2's T10 case on selftest-192m.wasm
+#   scripts/web-jsc.sh t10cap           R2-2's T10 case on selftest-192m.wasm,
+#       and E20-S7's account_unlock without its memory
 #   scripts/web-jsc.sh kat|listing|random|t25|nowipe|sweep <names>|time <runs>
 # LARSAL_WEB_WASM picks another wasm file (the debug build, a private copy).
 # Each jsc mode prints its checks and ends with RESULT PASS or RESULT FAIL;
@@ -78,6 +82,15 @@ run_jsc() {
   [ "$(printf '%s\n' "$log" | tail -n 1)" = "RESULT PASS" ]
 }
 
+# One ignored test of larsal-web's tests/web_open.rs, natively.
+native() {
+  local bin
+  bin=$(cargo test --offline --locked -j 3 -p larsal-web --test web_open --no-run 2>&1 |
+    sed -n 's/.*Executable tests\/web_open.rs (\(.*\))$/\1/p')
+  [ -x "$bin" ] || { echo "web-jsc: no web_open test program"; exit 1; }
+  LARSAL_WEB_FIXTURES=$fixtures "$bin" --ignored --exact "$1" --test-threads 1 --nocapture
+}
+
 case ${1:-} in
   build)
     wasm release "" release
@@ -86,12 +99,15 @@ case ${1:-} in
     wasm dev selftest selftest-debug
     ;;
   fixtures)
-    bin=$(cargo test --offline --locked -j 3 -p larsal-web --test web_open --no-run 2>&1 |
-      sed -n 's/.*Executable tests\/web_open.rs (\(.*\))$/\1/p')
-    [ -x "$bin" ] || { echo "web-jsc: no web_open test program"; exit 1; }
-    LARSAL_WEB_FIXTURES=$fixtures "$bin" --ignored --exact e20_s3_jsc_fixtures --test-threads 1
+    native e20_s3_jsc_fixtures
+    native e20_s7_jsc_fixtures
     ;;
   abi) run_jsc abi "${LARSAL_WEB_WASM:-$out/release.wasm}" ;;
+  signin)
+    run_jsc signin "${LARSAL_WEB_WASM:-$out/release.wasm}" | tee "$out/signin.log"
+    sed -n 's/^SIGNED //p' "$out/signin.log" >"$fixtures/signed.json"
+    native e20_s7_jsc_signatures
+    ;;
   t10cap) run_jsc t10cap "${LARSAL_WEB_WASM:-$out/selftest-192m.wasm}" ;;
   selftest | kat | listing | random | t25 | nowipe | sweep | time)
     mode=$1
@@ -99,7 +115,7 @@ case ${1:-} in
     run_jsc "$mode" "${LARSAL_WEB_WASM:-$out/selftest.wasm}" "$@"
     ;;
   *)
-    sed -n '2,36p' "$0"
+    sed -n '2,40p' "$0"
     exit 2
     ;;
 esac

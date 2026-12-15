@@ -5,6 +5,8 @@
 //! SYN-06.9 say, each with its native listing (walked here, not by
 //! larsal-web) and the values that must never reach JavaScript (T26), and
 //! (R2-1) one file for each random draw of larsal-format's read path.
+//! E20-S7 adds the fixture of its sign-in operations, whose account is
+//! tests/demo's, and the check of the signatures they made under `jsc`.
 //! Demo data only.
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +30,10 @@ use larsal_format::{Opened, Saved};
 use larsal_model::json::{Map, Value};
 use larsal_model::settings::{Argon2Kind, Kdf};
 use larsal_model::{Entry, Group, Icon, Time, Vault};
-use larsal_proto::account::{keypart_info, upload_message};
-use larsal_proto::messages::{AccountId, VaultId};
+use larsal_proto::account::{AccountKeys as AccountKeysRecord, keypart_info, upload_message};
+use larsal_proto::approval;
+use larsal_proto::messages::{AccountId, Id, VaultId};
+use larsal_proto::signin::web_recovery_verify;
 use larsal_web::ops::{self, Account, Session, Status};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -38,6 +42,10 @@ use std::time::Duration;
 // R2-1: larsal-format's own test builders of documents (g, entry, s, idt).
 #[path = "../../larsal-format/tests/write_common/mod.rs"]
 mod write_common;
+
+// E20-S7: the demo account of the sign-in operations.
+#[path = "demo/mod.rs"]
+mod signin;
 
 /// The fixed time of every run, 2026-12-08T00:00:00Z.
 const NOW_MS: f64 = 1_796_688_000_000.0;
@@ -810,4 +818,272 @@ fn e20_s3_jsc_fixtures() {
             fixture(&dir, name, &u, native_listing(&small, now), Vec::new());
         }
     }
+}
+
+/// A compare as one side sees it: the keys and nonces it holds.
+#[derive(Clone)]
+struct Side {
+    section: &'static str,
+    seed: Vec<u8>,
+    nonce_c: Vec<u8>,
+    keys_r: Vec<u8>,
+    nonce_r: Vec<u8>,
+}
+
+impl Side {
+    fn keys_c(&self) -> Vec<u8> {
+        let one_request = pq::xwing_public(&SecretBytes::new(self.seed.clone())).unwrap();
+        approval::keys_c(&signin::passkey(self.section).1, &one_request).unwrap()
+    }
+
+    /// The six digits this side shows.
+    fn shows(&self, ctx: &[u8]) -> String {
+        let keys_c = self.keys_c();
+        let code = approval::code(ctx, &self.keys_r, &keys_c, &self.nonce_r, &self.nonce_c);
+        approval::shown(code.unwrap()).replace(' ', "")
+    }
+}
+
+/// E20-S7's fixture (mode `signin`), into `LARSAL_WEB_FIXTURES`: signin.json,
+/// what the server and the Mac give a page that adds a browser to the
+/// account of tests/demo, and signin-vault, one of its vaults. The draws of
+/// `compare_commit` are scripted (seed, then `n_C`), so the Mac's side is
+/// played here: its answer, both screens' codes, and its seals.
+#[test]
+#[ignore = "writes the jsc fixtures; run by scripts/web-jsc.sh"]
+fn e20_s7_jsc_fixtures() {
+    let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
+    let drawn = |n: usize| random::bytes(n).unwrap().expose().to_vec();
+    // The ML-DSA half's seed is ACVP's keyGen tc=26: the harness knows its K
+    // (CRY-05 T27c).
+    let acvp = include_str!("../../larsal-crypto/tests/data/pq/mldsa65-acvp.txt");
+    let line = acvp.lines().find(|l| l.starts_with("keygen tc=26 "));
+    let ml_dsa = line.unwrap().split("seed=").nth(1).unwrap();
+    let ml_dsa = signin::unhex(ml_dsa.split(' ').next().unwrap());
+    let account = signin::Demo::of(
+        signin::new_id(),
+        &drawn(32),
+        &[ml_dsa, drawn(32)].concat(),
+        &drawn(32),
+    );
+    let keys = &account.keys;
+
+    let holder = DemoAccount {
+        id: account.id,
+        identity: signin::copy(keys.identity_private_key()),
+        identity_public: keys.identity_public_key().to_vec(),
+        kem_seed: signin::copy(keys.kem_seed()),
+        kem_public: keys.kem_public_key().to_vec(),
+    };
+    let now = Time::from_unix((NOW_MS / 1000.0) as i64).unwrap();
+    let password = "demo-pass-7";
+    let mut vault = demo("option-a-personal.larsalvault", password);
+    let u = upload(&holder, &mut vault, password, argon2(65_536, 2, 4));
+    let listing = native_listing(&vault, now);
+    fixture(&dir, "signin-vault", &u, listing, secrets(&vault));
+
+    // The compare: what N holds, and the Mac's true answer to its commitment.
+    let (approval, registration) = (signin::new_id(), signin::new_id());
+    let ctx = approval::ctx(&account.id, &approval).unwrap();
+    let mut n = Side {
+        section: "16.2",
+        seed: drawn(32),
+        nonce_c: drawn(32),
+        keys_r: Vec::new(),
+        nonce_r: Vec::new(),
+    };
+    let commitment = |n: &Side| approval::commitment(&ctx, &n.keys_c(), &n.nonce_c).unwrap();
+    let (mac, answer) = account.answer(&approval, commitment(&n).expose());
+    (n.keys_r, n.nonce_r) = (answer.keys, answer.nonce.to_vec());
+    let compared = mac.check(&n.keys_c(), n.nonce_c.as_slice().try_into().unwrap());
+    let code = compared.unwrap().code().replace(' ', "");
+    assert_eq!(code, n.shows(&ctx), "one code for one exchange");
+
+    let edit = |f: &dyn Fn(&mut Side)| {
+        let mut side = n.clone();
+        f(&mut side);
+        side
+    };
+    let other = signin::Demo::new();
+    let identity = other.keys.identity_public_key();
+    let keys_r = |identity: &[u8], device| approval::keys_r(identity, device).unwrap();
+    let own = keys.identity_public_key();
+    let same = || n.clone();
+    // What is swapped, what N holds, what the Mac holds.
+    let compares = [
+        ("nothing", same(), same()),
+        (
+            "the passkey's key before the Mac",
+            same(),
+            edit(&|s| s.section = "16.4"),
+        ),
+        (
+            "the one-request key before the Mac",
+            same(),
+            edit(&|s| s.seed[0] ^= 1),
+        ),
+        ("n_C before the Mac", same(), edit(&|s| s.nonce_c[0] ^= 1)),
+        (
+            "the identity key before the browser",
+            edit(&|s| s.keys_r = keys_r(identity, &signin::MAC_DEVICE)),
+            same(),
+        ),
+        (
+            "the Mac's device key before the browser",
+            edit(&|s| s.keys_r = keys_r(own, &[5; 65])),
+            same(),
+        ),
+        (
+            "n_R before the browser",
+            edit(&|s| s.nonce_r[31] ^= 1),
+            same(),
+        ),
+        (
+            "the passkey in the browser",
+            edit(&|s| s.section = "16.4"),
+            same(),
+        ),
+        (
+            "the one-request key in the browser",
+            edit(&|s| s.seed[31] ^= 1),
+            same(),
+        ),
+        ("n_C in the browser", edit(&|s| s.nonce_c[31] ^= 1), same()),
+    ];
+    let compares = compares.map(|(what, n, mac)| {
+        let (browser, mac) = (n.shows(&ctx), mac.shows(&ctx));
+        assert_eq!(browser == mac, what == "nothing", "{what}");
+        larsal_model::json!({
+            "what": what,
+            "section": n.section,
+            "seed": hexs(&n.seed),
+            "nonce_c": hexs(&n.nonce_c),
+            "keys_r": hexs(&n.keys_r),
+            "nonce_r": hexs(&n.nonce_r),
+            "commit": hexs(commitment(&n).expose()),
+            "keys_c": hexs(&n.keys_c()),
+            "browser": browser,
+            "mac": mac
+        })
+    });
+
+    let (device, one_request) = approval::split_keys_c(&n.keys_c()).unwrap();
+    let text = |json: Vec<u8>| Value::from(String::from_utf8(json).unwrap());
+    let seals = signin::seals(&account, &approval, &device, &one_request)
+        .into_iter()
+        .map(|(what, json, status)| Value::Array(vec![what.into(), text(json), status.into()]));
+    let seals: Vec<Value> = seals.collect();
+    let records = signin::records(&account);
+    let blob = AccountKeysRecord::read(&records[0].1).unwrap().blob;
+    let records: Vec<Value> = records
+        .into_iter()
+        .map(|(what, json, [kit, seal])| {
+            Value::Array(vec![what.into(), text(json), kit.into(), seal.into()])
+        })
+        .collect();
+
+    // What no reply may hold (C6), in every form, and what the memory may
+    // hold only while a value is kept, raw (T25).
+    let mut hidden = account.secrets();
+    hidden.push(("one-request key", n.seed.clone()));
+    let leaks: Vec<Value> = hidden
+        .iter()
+        .flat_map(|(name, value)| signin::forms(value).into_iter().map(move |f| (name, f)))
+        .map(|(name, (form, text))| {
+            Value::Array(vec![format!("{name}, {form}").into(), json_hex(&text)])
+        })
+        .collect();
+    let password = SecretString::from(signin::PASSWORD);
+    let salt = blob[2..34].try_into().unwrap();
+    let wrap_key = larsal_crypto::wrap::account_key(
+        &password,
+        salt,
+        keys.account_secret(),
+        account.id.as_bytes(),
+    );
+    let kit = account.kit();
+    let (_, kit_secret) = kit.expose().split_once("Secret: ").unwrap();
+    hidden.extend([
+        ("account key", wrap_key.unwrap().expose().to_vec()),
+        ("blob plaintext", keys.blob_plaintext().expose().to_vec()),
+        (
+            "kit's secret text",
+            kit_secret.trim_end().as_bytes().to_vec(),
+        ),
+    ]);
+    // Ed25519's expanded key (RFC 8032 section 5.1.5): the scalar's bytes
+    // that clamping leaves, and the prefix.
+    for (name, at) in [("identity key", 2), ("recovery key", 4)] {
+        let expanded = hash::sha512(&[&hidden[at].1]);
+        let (scalar, prefix) = expanded.expose().split_at(32);
+        hidden.push((name, scalar[1..31].to_vec()));
+        hidden.push((name, prefix.to_vec()));
+    }
+    let memory: Vec<Value> = hidden
+        .iter()
+        .map(|(name, value)| Value::Array(vec![(*name).into(), json_hex(value)]))
+        .collect();
+
+    let file = larsal_model::json!({
+        "id": account.id.to_string(),
+        "origin": signin::ORIGIN,
+        "server": signin::SERVER,
+        "kit": kit.expose(),
+        "password": signin::PASSWORD,
+        "nonce": json_hex(&drawn(32)),
+        "approval": approval.to_string(),
+        "registration": registration.to_string(),
+        "compares": compares.to_vec(),
+        "seals": seals,
+        "records": records,
+        "leaks": leaks,
+        "memory": memory
+    });
+    let file = larsal_model::json::to_string(&file);
+    write(&dir, "signin.json", file.as_bytes());
+}
+
+/// The native side of mode `signin` (the board's story; WEB-03 T14, CRY-05
+/// T33): the recovery signature verifies with larsal-proto's check for a
+/// browser, and the device approval with the account's identity key, both
+/// made by vault.wasm; `signed.json` is the run's `SIGNED` line.
+#[test]
+#[ignore = "checks the jsc run's signatures; run by scripts/web-jsc.sh"]
+fn e20_s7_jsc_signatures() {
+    let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
+    let read = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        larsal_model::json::from_slice(&bytes).unwrap()
+    };
+    let (fixture, signed) = (read("signin.json"), read("signed.json"));
+    let text = |v: &Value, name: &str| v.get(name).unwrap().as_str().unwrap().to_owned();
+    let id = |name: &str| Id::parse(&text(&fixture, name)).unwrap();
+    let good = fixture.get("records").unwrap().as_array().unwrap()[0]
+        .as_array()
+        .unwrap();
+    let record = AccountKeysRecord::read(good[1].as_str().unwrap().as_bytes()).unwrap();
+
+    let origin = text(&fixture, "origin");
+    let nonce: [u8; 32] = signin::unhex(&text(&fixture, "nonce")).try_into().unwrap();
+    let recovery: [u8; 64] = signin::unhex(&text(&signed, "recovery"))
+        .try_into()
+        .unwrap();
+    let key = &record.recovery_public_key;
+    assert!(web_recovery_verify(
+        key,
+        &origin,
+        &nonce,
+        &id("id"),
+        &recovery
+    ));
+
+    let device = signin::passkey("16.2").1;
+    let message = approval::device_message(&id("id"), &device, &id("registration")).unwrap();
+    let approval = signin::unhex(&text(&signed, "device"));
+    assert_eq!(approval.len(), pq::SIGNATURE);
+    assert_eq!(
+        pq::composite_verify(&record.identity_public_key, &message, &approval),
+        Ok(())
+    );
+    println!("e20_s7 both signatures of vault.wasm verify natively");
 }

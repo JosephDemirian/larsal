@@ -3,7 +3,11 @@
 //   jsc harness.js -- <mode> <vault.wasm> <fixtures dir> <repo root> [args]
 // Modes:
 //   abi       the release vault.wasm: exactly WEB-01.3's imports and exports
-//             (as E20-S3 builds them), no test seam, out-of-order status 7.
+//             (as its stories build them), no test seam, out-of-order status 7.
+//   signin    E20-S7's nine operations on the release vault.wasm: both adds
+//             and the later visits up to an open vault, every refusal and
+//             every order, what memory holds after each call, and no secret
+//             in any reply. Its SIGNED line is for the native check.
 //   selftest  the jsc build: known answers, the listing against the native
 //             one entry by entry, vault_open's statuses, a failing random
 //             import, T26's values, T27c's residue and T27d's depth.
@@ -96,14 +100,16 @@ function file(name) { return readFile(fixtures + "/" + name, "binary"); }
 function json(name) { return JSON.parse(readFile(fixtures + "/" + name)); }
 
 // ---- the instance and its imports -----------------------------------------
-const rng = { fail: false, queue: [], lens: [], state: 0x2545f491 };
+// `failAt`: the first call, counted in `lens`, that fails, with every one after
+// it (0: none).
+const rng = { fail: false, failAt: 0, queue: [], lens: [], state: 0x2545f491 };
 let inst = null;
 let nowMs = 0;
 function memory() { return new Uint8Array(inst.exports.memory.buffer); }
 function random(ptr, len) {
     ptr >>>= 0; len >>>= 0;
     rng.lens.push(len);
-    if (rng.fail) return 1;
+    if (rng.fail || (rng.failAt && rng.lens.length >= rng.failAt)) return 1;
     const out = new Uint8Array(inst.exports.memory.buffer, ptr, len);
     if (rng.queue.length) {
         const s = rng.queue.shift();
@@ -129,13 +135,14 @@ const imports = {
 const module = new WebAssembly.Module(readFile(wasmPath, "binary"));
 function fresh() { inst = new WebAssembly.Instance(module, imports); return inst; }
 
-// Calls `name` with `list` as WEB-01.4's fields (null: no input). Returns
-// the status and a copy of the reply (null when there is none).
+// Calls `name` with `list` as WEB-01.4's fields (null: no input; bytes: as
+// they are). Returns the status and a copy of the reply (null when there is
+// none).
 function call(name, list) {
     const ex = inst.exports;
     let ptr = 0, len = 0;
     if (list !== null) {
-        const input = fields(list);
+        const input = list instanceof Uint8Array ? list : fields(list);
         len = input.length;
         if (len) {
             ptr = ex.alloc(len) >>> 0;
@@ -173,11 +180,13 @@ function openInput(name, password) {
 
 // ---- abi ------------------------------------------------------------------
 const RELEASE_IMPORTS = ["larsal.now_ms:function", "larsal.random:function", "larsal.zone_offset:function"];
-// WEB-01.3's fixed exports and E20-S3's operations (the rest of the table
-// comes with E20-S7, E20-S8b and E20-S9).
+// WEB-01.3's fixed exports, E20-S3's operations and E20-S7's (the rest of the
+// table comes with E20-S8b and E20-S9).
 const RELEASE_EXPORTS = ["alloc:function", "free:function", "lock:function", "memory:memory",
     "reply_free:function", "reply_len:function", "reply_ptr:function", "vault_open:function",
-    "vault_tree:function"];
+    "vault_tree:function"].concat(["account_unlock:function", "compare_code:function",
+    "compare_commit:function", "device_sign:function", "kit_read:function", "passkey_key:function",
+    "recovery_sign:function", "seal_open:function", "signin_key:function"]).sort();
 
 function abi() {
     const im = WebAssembly.Module.imports(module).map((i) => i.module + "." + i.name + ":" + i.kind).sort();
@@ -188,7 +197,7 @@ function abi() {
     check(JSON.stringify(ex) === JSON.stringify(RELEASE_EXPORTS), "WEB-01.3 exactly the exports, no st_ seam");
     fresh();
     check(call("vault_tree", null).status === 7, "vault_tree with no open vault: 7");
-    check(call("vault_open", ["a"]).status === 7, "vault_open with no account (account_unlock is E20-S7): 7");
+    check(call("vault_open", ["a"]).status === 7, "vault_open with no account (no account_unlock yet): 7");
     check(call("lock", null).status === 0, "lock: 0");
     check(call("lock", ["x"]).status === 1, "lock with an input: 1");
     check(inst.exports.alloc(0) === 0, "alloc(0) is 0");
@@ -198,9 +207,9 @@ function abi() {
     // asserts on the jsc build (the same code with the seams added).
     const fns = WebAssembly.Module.exports(module).filter((e) => e.kind === "function").map((e) => e.name);
     check(fns.every((n) => n in EXPORT_DRAWS), "e20_s3_r2_1 every release export is in the table of drawing exports");
-    const drawing = fns.filter((n) => EXPORT_DRAWS[n]);
+    const drawing = fns.filter((n) => EXPORT_DRAWS[n]).sort();
     for (const n of drawing) print("DRAWS " + n + ": " + EXPORT_DRAWS[n]);
-    check(JSON.stringify(drawing) === JSON.stringify(["vault_open"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
+    check(JSON.stringify(drawing) === JSON.stringify(["account_unlock", "compare_commit", "device_sign", "vault_open"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
 }
 
 // ---- known answers -----------------------------------------------------------
@@ -283,9 +292,8 @@ function kats() {
 }
 
 // ---- the listing, vault_open's statuses, T26 -------------------------------
-function listing(name) {
-    fresh();
-    setAccount();
+function listing(name, start = () => { fresh(); setAccount(); }) {
+    start();
     const { v, input } = openInput(name);
     const t0 = preciseTime();
     const r = call("vault_open", input);
@@ -378,6 +386,13 @@ const EXPORT_DRAWS = {
     vault_open: READ_PATH,
     vault_tree: null,
     lock: null,
+    // E20-S7's operations. A refused check of account_unlock draws one byte
+    // more, to tell a failed check from a failed draw (ops/signin.rs refused).
+    kit_read: null, recovery_sign: null, passkey_key: null, signin_key: null,
+    compare_code: null, seal_open: null,
+    compare_commit: "ops::signin::compare_commit -> pq::xwing_keypair: random::bytes(32) (the one-request seed); then compare::Committer::new: random::bytes(32) (n_C)",
+    account_unlock: "ops::signin::account_unlock -> unlock::bound -> account::check_kem_binding -> pq::check_public: bridge::Secret::generate (random::bytes(32), the X25519 check of the record's key); then unlock::pinned -> account::pins_match -> pq::check_public: the same",
+    device_sign: "ops::signin::device_sign -> pq::composite_sign -> sign_with: random::bytes(32)",
     // The jsc build's seams (selftest.rs).
     st_account: null, st_ceiling: null, st_crypto_selftest: null, st_ed25519: null, st_gcm: null,
     st_xwing_public: null,
@@ -418,8 +433,10 @@ function exportCases() {
     const records = JSON.parse(readFile(repo + "/vendor/crates-io/hpke-0.14.1/test-vectors/pq-6433c8f.json"));
     const rec = records.find((x) => x.mode === 0 && x.kem_id === 25722 && x.kdf_id === 1 && x.aead_id === 3);
     const a = json("account.json");
+    demo = demo || json("signin.json");
     const none = () => {};
     const setup = (name, list) => () => { if (call(name, list).status !== 0) throw new Error("setup " + name); };
+    const after = (...ops) => () => { for (const op of ops) if (step(op).status !== 0) throw new Error("setup " + op); };
     const fixed = (f) => () => { f(); return { status: 0, reply: null }; };
     const ex = () => inst.exports;
     return {
@@ -431,6 +448,15 @@ function exportCases() {
         vault_open: READ_DRAWS.map(([name, lens]) => [name, none, openInput(name).input, lens, ["vault_tree", null]]),
         vault_tree: [["after an open", setup("vault_open", openInput("draw-none").input), null, []]],
         lock: [["no input", none, null, []]],
+        kit_read: [["the demo kit", none, opInput("kit_read"), []]],
+        recovery_sign: [["after kit_read", after("kit_read"), opInput("recovery_sign"), []]],
+        passkey_key: [["vector 16.2", none, opInput("passkey_key"), []]],
+        signin_key: [["vector 16.2", none, opInput("signin_key"), []]],
+        compare_commit: [["after passkey_key", after("passkey_key"), opInput("compare_commit"), [32, 32], ["compare_code", opInput("compare_code")]]],
+        compare_code: [["after compare_commit", after("passkey_key", "compare_commit"), opInput("compare_code"), []]],
+        seal_open: [["the request's seal", after(...COMPARED), opInput("seal_open"), []]],
+        account_unlock: [["after kit_read", after("kit_read"), opInput("account_unlock"), [32, 32], ["account_unlock", opInput("account_unlock")]]],
+        device_sign: [["in the kit's add", after(...KITS_ADD.slice(0, 4)), opInput("device_sign"), [32], ["device_sign", opInput("device_sign")]]],
         st_account: [["the account again", none, [a.id, unhex(a.identity_public), unhex(a.kem_seed)], []]],
         st_ceiling: [["256 MiB", none, [new Uint8Array([0, 0, 0, 0, 0x10, 0, 0, 0])], []]],
         st_crypto_selftest: [["the known answers", none, null, []]],
@@ -549,7 +575,8 @@ function painted(f) {
     return { status, depth: mark - low, low, mark };
 }
 
-function t25(wipe) {
+// `depths`: those of E20-S7's operations (signinT25), checked with these.
+function t25(wipe, depths) {
     fresh();
     nowMs = 0;
     const a = acvp();
@@ -564,7 +591,6 @@ function t25(wipe) {
         print("RESIDUE after " + after + ": K " + c[0] + ", seeds " + JSON.stringify(c.slice(1)));
         counts.push([after, c]);
     };
-    const depths = {};
     const run = (name, list) => {
         const p = painted(() => call(name, list).status);
         check(p.status === 0, name + " status 0");
@@ -698,21 +724,437 @@ function timing() {
     print("TIMES " + JSON.stringify(times.map((t) => +t.toFixed(1))) + " MEDIAN " + sorted[(sorted.length - 1) >> 1].toFixed(1));
 }
 
+// ---- E20-S7: sign in, add, unlock (WEB-03.10 to WEB-03.12) --------------------
+// Mode signin, on the release vault.wasm: no seam. signin.json
+// (tests/web_open.rs) holds what the server and the Mac give the page. The
+// draws of compare_commit are scripted, so the Mac's answer, its code and its
+// seals are for the one-request key made here.
+let demo = null;
+const given = []; // every reply of the nine operations
+
+// A WebAuthn Level 3 vector (sections 16.2 to 16.6) as the page gets it. The
+// key is the COSE key's x and y, at the end of the attestation object.
+const vectors = {};
+function passkey(section) {
+    if (!vectors[section]) {
+        const file = readFile(repo + "/crates/larsal-proto/testdata/webauthn-l3-vectors.txt");
+        const lines = file.split("\n[").find((s) => s.startsWith(section + " ")).split("\n");
+        const value = (name) => unhex(lines.find((l) => l.startsWith(name + " = ")).slice(name.length + 3));
+        const object = value("registration.attestationObject"), n = object.length;
+        vectors[section] = {
+            object,
+            id: value("registration.credential_id"),
+            key: concat(new Uint8Array([4]), object.slice(n - 67, n - 35), object.slice(n - 32)),
+            data: value("authentication.authenticatorData"),
+            client: value("authentication.clientDataJSON"),
+            signature: value("authentication.signature"),
+        };
+    }
+    return vectors[section];
+}
+
+// The input `op` gets in its path; `o` names what a case changes.
+function opInput(op, o = {}) {
+    const c = o.compare || demo.compares[0], p = passkey(o.section || c.section);
+    switch (op) {
+        case "kit_read": return [demo.kit];
+        case "recovery_sign": return [demo.origin, unhex(demo.nonce), demo.id];
+        case "passkey_key": return [p.object];
+        case "signin_key": return [p.key, p.data, p.client, p.signature];
+        case "compare_commit": return [demo.id, demo.approval];
+        case "compare_code": return [unhex(c.keys_r), unhex(c.nonce_r)];
+        case "seal_open": return [o.seal || demo.seals[0][1]];
+        case "account_unlock": return [o.password || demo.password, o.record || demo.records[0][1]];
+        case "device_sign": return [demo.id, demo.registration];
+    }
+    throw new Error("no such operation: " + op);
+}
+
+function step(op, o = {}) {
+    const c = o.compare || demo.compares[0];
+    if (op === "compare_commit") rng.queue.push(unhex(c.seed), unhex(c.nonce_c));
+    const r = call(op, o.input === undefined ? opInput(op, o) : o.input);
+    rng.queue.length = 0;
+    if (r.reply) given.push(r.reply);
+    return r;
+}
+
+// A new instance, then each of `ops` with success.
+function steps(ops, o = {}) {
+    demo = demo || json("signin.json");
+    fresh();
+    nowMs = json("account.json").now_ms;
+    rng.fail = false;
+    rng.failAt = 0;
+    for (const op of ops) {
+        const r = step(op, o);
+        if (r.status !== 0) throw new Error(op + " gives status " + r.status);
+    }
+}
+const KITS_ADD = ["kit_read", "recovery_sign", "account_unlock", "passkey_key", "device_sign", "signin_key"];
+const CODES_ADD = ["passkey_key", "compare_commit", "compare_code", "seal_open", "signin_key", "account_unlock"];
+const COMPARED = CODES_ADD.slice(0, 3);
+
+// F-904, LD-876 (3): all of linear memory, read through the instance's own
+// WebAssembly.Memory at each check. A grow detaches the buffer read before it,
+// and nothing is found in an empty one.
+function whole() {
+    const m = memory();
+    if (m.byteLength === 0) throw new Error("memory.buffer is detached");
+    return m;
+}
+// Where each secret lies while a value of tests/demo/paths.txt is kept: once,
+// in that value's own SecretBytes. Every other secret is nowhere, and K, the
+// expanded identity key, never.
+const HELD_BY = {
+    "account secret": ["kit", "kit-signed", "seal", "account-secret"],
+    "identity key, ML-DSA seed": ["identity-key"],
+    "identity key, Ed25519 seed": ["identity-key"],
+    "receiving seed": ["account"],
+    "one-request key": ["asked", "compared"],
+};
+function residue(keeps, when) {
+    const m = whole(), wrong = [], once = [];
+    const K = hex(acvp().sk.slice(32, 64));
+    for (const [name, value] of demo.memory.concat([["K", K]])) {
+        const want = (HELD_BY[name] || []).filter((v) => keeps.split(" ").includes(v)).length;
+        const found = count(m, unhex(value));
+        if (found !== want) wrong.push(name + " " + found + " times (want " + want + ")");
+        else if (want) once.push(name);
+    }
+    check(wrong.length === 0, when + ": in " + m.byteLength + " bytes of memory once [" + once.join("; ") + "], no other secret and no K" + (wrong.length ? ": FOUND " + wrong.join("; ") : ""));
+}
+
+// C2 to C5: every path of tests/demo/paths.txt. After each step the kept
+// secrets are where the table says, and every operation it names gives status
+// 7 and no reply with the input its own path gives it; the path then goes on,
+// so nothing had changed.
+function paths() {
+    const table = readFile(repo + "/crates/larsal-web/tests/demo/paths.txt").split("\n== ").slice(1);
+    check(table.length === 5, "e20_s7 five paths in the table");
+    for (const part of table) {
+        const [path, ...lines] = part.split("\n");
+        steps([]);
+        for (const line of lines.filter((l) => l.includes("|"))) {
+            const [op, keeps, refused] = line.split("|").map((s) => s.trim());
+            const when = "e20_s7 " + path + ", " + op;
+            if (op !== "start") {
+                const r = op === "lock" ? call("lock", null) : step(op);
+                check(r.status === 0, when + ": status " + r.status);
+            }
+            residue(keeps, when);
+            const wrong = refused.split(" ").filter((name) => {
+                const r = step(name);
+                return r.status !== 7 || r.reply !== null;
+            });
+            check(wrong.length === 0, when + ": status 7, no reply: " + refused + (wrong.length ? "; NOT " + wrong : ""));
+        }
+    }
+}
+
+// C3: the kit's add, its replies and the two signatures the native side
+// checks (web-jsc.sh), up to an open vault.
+function kitsAdd() {
+    const p = passkey("16.2"), signed = {};
+    listing("signin-vault", () => {
+        steps([]);
+        const replies = {};
+        for (const op of KITS_ADD) {
+            const r = step(op);
+            check(r.status === 0, "e20_s7 the kit's add, " + op + ": status " + r.status);
+            replies[op] = r.reply;
+        }
+        check(equal(replies.kit_read, fields([demo.server, demo.id])), "e20_s7 kit_read gives the Server value as written and the account id");
+        check(equal(replies.passkey_key, fields([p.key, p.id])), "e20_s7 passkey_key gives the key and the credential id");
+        check(replies.recovery_sign.length === 64 && replies.device_sign.length === 3373, "e20_s7 the signatures: 64 and 3,373 bytes");
+        check(replies.account_unlock === null && replies.signin_key === null, "e20_s7 account_unlock and signin_key give no reply");
+        signed.recovery = hex(replies.recovery_sign);
+        signed.device = hex(replies.device_sign);
+    });
+    print("SIGNED " + JSON.stringify(signed));
+}
+
+// C2: the add by a code; one code on both screens, another when a key or a
+// nonce is not the same on both sides; only the request's own seal opens.
+function codesAdd() {
+    listing("signin-vault", () => {
+        steps([]);
+        for (const op of CODES_ADD) {
+            const r = step(op);
+            check(r.status === 0, "e20_s7 the code's add, " + op + ": status " + r.status);
+        }
+    });
+    const again = ["kit_read", "account_unlock"].map((op) => step(op).status).join();
+    check(again === "0,0" && call("vault_tree", null).status === 7, "e20_s7 a second unlock takes the first one's place, and its open vault's");
+    for (const c of demo.compares) {
+        steps(["passkey_key"], { compare: c });
+        const commit = step("compare_commit", { compare: c });
+        const r = step("compare_code", { compare: c });
+        check(equal(commit.reply, unhex(c.commit)), "e20_s7 swapped " + c.what + ": the commitment is SYN-05.1's");
+        check(equal(r.reply, fields([unhex(c.keys_c), unhex(c.nonce_c), c.browser])), "e20_s7 swapped " + c.what + ": K_C, n_C and the code " + c.browser);
+        check((c.browser === c.mac) === (c.what === "nothing"), "e20_s7 swapped " + c.what + ": the Mac shows " + c.mac);
+    }
+    for (const [what, seal, want] of demo.seals) {
+        steps(COMPARED);
+        const r = step("seal_open", { seal });
+        check(r.status === want && r.reply === null, "e20_s7 seal_open, " + what + ": status " + r.status + " (want " + want + "), no reply");
+        residue(want ? "passkey" : "passkey seal", "e20_s7 after " + what);
+        if (want) check(step("seal_open").status === 7 && step("account_unlock").status === 7, "e20_s7 after " + what + ": seal_open and account_unlock give 7");
+    }
+}
+
+// C7: WEB-01.7's order and statuses, after a kit and after a seal.
+function records() {
+    const ways = [["a kit", ["kit_read"], "kit"], ["a seal", CODES_ADD.slice(0, 4), "passkey seal"]];
+    demo.records.forEach(([what, record, ...wants]) => ways.forEach(([way, ops, keeps], i) => {
+        steps(ops);
+        const want = wants[i], before = whole().byteLength;
+        const t0 = preciseTime();
+        const r = step("account_unlock", { record });
+        const ms = ((preciseTime() - t0) * 1000).toFixed(1), grown = whole().byteLength - before;
+        const when = "e20_s7 account_unlock after " + way + ", " + what;
+        check(r.status === want && r.reply === null, when + ": status " + r.status + " (want " + want + "), no reply, " + ms + " ms, memory grown by " + grown);
+        // The Argon2id run takes 64 MiB: none before the version is read.
+        if (want === 5 || want === 0) check(want ? grown === 0 : grown >= 1 << 26, when + (want ? ": no Argon2id run" : ": one Argon2id run"));
+        const passkeys = i ? "passkey" : "";
+        residue(want === 0 ? "account " + passkeys : want === 2 ? keeps : passkeys, when);
+        if (want === 2) check(step("account_unlock").status === 0, when + ": then the account's record opens");
+        else check(step("account_unlock").status === 7, when + ": then 7");
+        check(step("device_sign").status === 7, when + ": device_sign gives 7");
+    }));
+    for (const [way, ops, keeps] of ways) {
+        steps(ops);
+        for (const password of ["demo-account-pass-8", "x"]) {
+            const r = step("account_unlock", { password });
+            check(r.status === 2 && r.reply === null, "e20_s7 after " + way + ", a wrong password: status " + r.status);
+            residue(keeps, "e20_s7 after " + way + " and a wrong password");
+        }
+        check(step("account_unlock").status === 0, "e20_s7 after " + way + ", the right password after two wrong ones: 0");
+    }
+    const times = [1, 2, 3, 4, 5].map(() => {
+        steps(["kit_read"]);
+        const input = opInput("account_unlock");
+        const t0 = preciseTime();
+        if (call("account_unlock", input).status !== 0) throw new Error("account_unlock");
+        return (preciseTime() - t0) * 1000;
+    });
+    print("TIME account_unlock (Argon2id 64 MiB, t=3, p=4) ms " + JSON.stringify(times.map((t) => +t.toFixed(1))));
+}
+
+// C8: WebAuthn Level 3's vectors.
+function webauthn() {
+    for (const section of ["16.2", "16.3", "16.4", "16.5", "16.6"]) {
+        steps([]);
+        const p = passkey(section), made = step("passkey_key", { section });
+        // 16.3's attestation is packed: Larsal asks for none and takes none.
+        if (section === "16.3") check(made.status === 1 && made.reply === null, "e20_s7 vector 16.3, a packed attestation: " + made.status);
+        else check(made.status === 0 && equal(made.reply, fields([p.key, p.id])), "e20_s7 vector " + section + ": its key and its credential id (" + p.id.length + " bytes)");
+        check(step("signin_key", { section }).status === 0, "e20_s7 vector " + section + ": its key verifies its assertion");
+        check(step("compare_commit").status === 0, "e20_s7 vector " + section + ": the key is kept");
+    }
+    const p = passkey("16.2"), other = passkey("16.4"), short = passkey("16.3");
+    const bit = (b, at) => { const c = b.slice(); c[at] ^= 1; return c; };
+    const alg = p.object.findIndex((b, i) => b === 3 && p.object[i + 1] === 0x26 && p.object[i - 1] === 2);
+    const eddsa = p.object.slice();
+    eddsa[alg + 1] = 0x27;
+    for (const [what, op, want, input] of [
+        ["another algorithm", "passkey_key", 1, [eddsa]],
+        ["a point off the curve", "passkey_key", 1, [bit(p.object, p.object.length - 1)]],
+        ["a byte after the object", "passkey_key", 1, [concat(p.object, new Uint8Array(1))]],
+        ["no object", "passkey_key", 1, [""]],
+        ["another passkey's key", "signin_key", 3, [other.key, p.data, p.client, p.signature]],
+        ["a point off the curve", "signin_key", 3, [bit(p.key, 64), p.data, p.client, p.signature]],
+        ["changed authenticator data", "signin_key", 3, [p.key, bit(p.data, 36), p.client, p.signature]],
+        ["changed client data", "signin_key", 3, [p.key, p.data, bit(p.client, 40), p.signature]],
+        ["a changed signature byte", "signin_key", 3, [p.key, p.data, p.client, bit(p.signature, 20)]],
+        ["a byte after the signature", "signin_key", 3, [short.key, short.data, short.client, concat(short.signature, new Uint8Array(1))]],
+        ["a key of 64 bytes", "signin_key", 1, [p.key.slice(0, 64), p.data, p.client, p.signature]],
+        ["a signature over its size", "signin_key", 1, [p.key, p.data, p.client, new Uint8Array(73).fill(0x30)]],
+    ]) {
+        steps([]);
+        const r = step(op, { input });
+        check(r.status === want && r.reply === null, "e20_s7 " + op + ", " + what + ": status " + r.status + " (want " + want + ")");
+        check(step("compare_commit").status === 7, "e20_s7 " + op + ", " + what + ": no key kept");
+    }
+}
+
+// C9, WEB-01 T04: hostile input, each with a marker that must be gone from
+// memory after the call; [operation, the steps before it, what is kept after].
+const HOSTILE = [
+    ["kit_read", ["kit_read"], ""],
+    ["recovery_sign", ["kit_read"], ""],
+    ["passkey_key", [], ""],
+    ["signin_key", KITS_ADD.slice(0, 5), "account passkey"],
+    ["compare_commit", COMPARED, "passkey"],
+    ["compare_code", COMPARED.slice(0, 2), "passkey"],
+    ["seal_open", COMPARED, "passkey"],
+    ["account_unlock", ["kit_read"], ""],
+    ["device_sign", KITS_ADD.slice(0, 4), "account passkey account-secret"],
+];
+function hostile() {
+    const marker = new Uint8Array(32).map((_, i) => (i * 91 + 0x6d) & 0xff);
+    const padded = (text, len) => text.slice(0, -1) + " ".repeat(len - text.length) + text.slice(-1);
+    for (const [op, before, keeps] of HOSTILE) {
+        steps(before);
+        const good = opInput(op).map((f) => typeof f === "string" ? utf8(f) : f);
+        const last = good[good.length - 1], rest = good.slice(0, -1);
+        const p = passkey("16.2"), all = fields(good);
+        const inputs = [
+            ["one byte short", fields([...rest, concat(last, marker)]).slice(0, -1)],
+            ["one field too many", fields([...good, marker])],
+            ["a length past the end", concat(all, new Uint8Array([0, 0, 1, 0]), marker)],
+            ["a first length of 4 GiB", concat(new Uint8Array([255, 255, 255, 255]), marker, all)],
+            ["a field left out", fields(rest)],
+        ];
+        // Not the kit's server, and not its account: nothing is signed.
+        if (op === "recovery_sign") inputs.push(
+            ["another origin", fields(["https://vault.example.com", unhex(demo.nonce), demo.id])],
+            ["the origin with its default port", fields([demo.origin + ":443", unhex(demo.nonce), demo.id])],
+            ["another account", fields([demo.origin, unhex(demo.nonce), demo.approval])]);
+        if (op === "device_sign") inputs.push(["another account", fields([demo.approval, demo.registration])]);
+        if (op === "passkey_key") inputs.push(["an object over 16 KiB", fields([concat(new Uint8Array(16385 - 32), marker)])]);
+        if (op === "signin_key") inputs.push(
+            ["client data over 4 KiB", fields([p.key, p.data, concat(new Uint8Array(4097 - 32), marker), p.signature])],
+            ["authenticator data over 4 KiB", fields([p.key, concat(new Uint8Array(4097 - 32), marker), p.client, p.signature])]);
+        if (op === "seal_open") inputs.push(["a record of 16 KiB and one byte", fields([padded(demo.seals[0][1], 16385)])]);
+        if (op === "account_unlock") inputs.push(["a record of 1 MiB and one byte", fields([demo.password, padded(demo.records[0][1], 1048577)])]);
+        for (const [what, input] of inputs) {
+            steps(before);
+            const r = step(op, { input });
+            const left = count(whole(), marker.slice(0, 24));
+            check(r.status === 1 && r.reply === null && left === 0, "e20_s7 " + op + ", " + what + " (" + input.length + " bytes): status " + r.status + " (want 1), no reply, the input " + left + " times in memory");
+            residue(keeps, "e20_s7 " + op + ", " + what);
+        }
+        // The control: the marker is found while the input is there.
+        const ptr = inst.exports.alloc(32) >>> 0;
+        new Uint8Array(inst.exports.memory.buffer, ptr, 32).set(marker);
+        check(count(whole(), marker.slice(0, 24)) === 1, "e20_s7 " + op + ": the control finds the marker in an input buffer");
+        inst.exports.free(ptr, 32);
+    }
+}
+
+// WEB-01 T03: with a random import that fails at either draw, compare_commit
+// gives 7, no reply and no key; account_unlock and device_sign the same.
+function noRandom() {
+    for (const [op, before, draws, keeps, next] of [
+        ["compare_commit", ["passkey_key"], 2, "passkey", "compare_code"],
+        ["account_unlock", ["kit_read"], 2, "", "account_unlock"],
+        ["device_sign", KITS_ADD.slice(0, 4), 1, "account passkey account-secret", "device_sign"],
+    ]) {
+        steps(before);
+        rng.lens.length = 0;
+        const ok = step(op);
+        check(ok.status === 0 && rng.lens.length === draws && rng.lens.every((n) => n === 32), "e20_s7 " + op + ": draws " + JSON.stringify(rng.lens));
+        for (let at = 1; at <= draws; at++) {
+            steps(before);
+            rng.lens.length = 0;
+            rng.failAt = at;
+            const r = step(op);
+            rng.failAt = 0;
+            check(r.status === 7 && r.reply === null, "e20_s7 " + op + ", draw " + at + " fails: status " + r.status + ", no reply");
+            residue(keeps, "e20_s7 " + op + ", draw " + at + " failed");
+            check(step(next).status === 7, "e20_s7 " + op + ", draw " + at + " failed: " + next + " after it gives 7");
+        }
+    }
+}
+
+// WEB-01.4: the two secrets JavaScript writes itself are in the input buffer
+// before the call and nowhere after it.
+function inputsWiped() {
+    for (const [op, before, name] of [
+        ["kit_read", [], "kit's secret text"],
+        ["account_unlock", ["kit_read"], "account password"],
+    ]) {
+        steps(before);
+        const secret = unhex(demo.memory.find(([n]) => n === name)[1]);
+        const ex = inst.exports, input = fields(opInput(op));
+        const ptr = ex.alloc(input.length) >>> 0;
+        new Uint8Array(ex.memory.buffer, ptr, input.length).set(input);
+        const had = count(whole(), secret), status = ex[op](ptr, input.length), left = count(whole(), secret);
+        check(had === 1 && status === 0 && left === 0, "e20_s7 " + op + ": the " + name + " " + had + " time in memory before the call, " + left + " after it");
+    }
+}
+
+// C6: no reply of this whole run holds a secret in any form; the control
+// finds each one planted in a reply.
+function leaks() {
+    const bytes = given.reduce((n, r) => n + r.length, 0);
+    const found = [], blind = [];
+    for (const [what, needle] of demo.leaks) {
+        const n = unhex(needle);
+        if (given.some((r) => count(r, n) > 0)) found.push(what);
+        if (count(concat(given[0], n, given[0]), n) !== 1) blind.push(what);
+    }
+    check(given.length > 100 && found.length === 0, "e20_s7 " + given.length + " replies, " + bytes + " bytes: none of " + demo.leaks.length + " forms of a secret" + (found.length ? ": FOUND " + found.join("; ") : ""));
+    check(blind.length === 0, "e20_s7 the control finds each form planted in a reply");
+}
+
+function signin() {
+    kitsAdd();
+    codesAdd();
+    paths();
+    records();
+    webauthn();
+    hostile();
+    noRandom();
+    inputsWiped();
+    leaks();
+}
+
+// WEB-01 T25 with the operations themselves, on the jsc build: K after each
+// call, and the depth each one writes. In the copy without the wipe K is
+// found. Gives the depths of the four that run one of CRY-05.17's calls, for
+// T27d; the others' work lies under larsal-crypto's 32 KiB wipe.
+function signinT25(wipe) {
+    const K = acvp().sk.slice(32, 64), depths = {}, found = {};
+    for (const ops of [KITS_ADD, CODES_ADD]) {
+        steps([]);
+        for (const op of ops) {
+            const p = painted(() => step(op).status);
+            check(p.status === 0, "e20_s7 T25 " + op + " status 0");
+            if (!depths[op] || depths[op].depth < p.depth) depths[op] = p;
+            found[op] = count(whole(), K);
+            if (wipe) check(found[op] === 0, "e20_s7 T27c after " + op + ": K 0 times");
+        }
+        call("lock", null);
+    }
+    print("RESIDUE K after each operation " + JSON.stringify(found));
+    if (!wipe) check(found.account_unlock > 0 && found.device_sign > 0, "e20_s7 without the wipe: K found after account_unlock and device_sign");
+    const pq = ["compare_commit", "seal_open", "account_unlock", "device_sign"];
+    for (const [n, d] of Object.entries(depths)) if (!pq.includes(n)) print("DEPTH " + n + " " + d.depth);
+    return Object.fromEntries(pq.map((n) => [n, depths[n]]));
+}
+
+// WEB-01.4's status 4: no 64 MiB for the password's Argon2id run. Nothing
+// kept has changed, so the same password works once there is room.
+function unlockCap() {
+    steps(["kit_read"]);
+    const room = 150 << 20, ptr = inst.exports.alloc(room) >>> 0;
+    check(ptr !== 0, "e20_s7 150 MiB of the 192 MiB are taken");
+    let r;
+    try { r = step("account_unlock"); } catch (e) { r = { status: "trap: " + e, reply: null }; }
+    check(r.status === 4 && r.reply === null, "e20_s7 account_unlock without its 64 MiB: status " + r.status + " (want 4), no reply");
+    residue("kit", "e20_s7 after status 4");
+    inst.exports.free(ptr, room);
+    check(step("account_unlock").status === 0, "e20_s7 account_unlock with its memory back: 0");
+}
+
 try {
     if (mode === "abi") abi();
+    else if (mode === "signin") signin();
     else if (mode === "selftest") {
         kats();
         listing("personal");
         listing("rich");
         statuses();
         failingRandom();
-        t25(true);
+        t25(true, signinT25(true));
     } else if (mode === "kat") kats();
     else if (mode === "listing") { listing("personal"); listing("rich"); }
     else if (mode === "random") failingRandom();
-    else if (mode === "t25") t25(true);
-    else if (mode === "nowipe") t25(false);
-    else if (mode === "t10cap") t10cap();
+    else if (mode === "t25") t25(true, signinT25(true));
+    else if (mode === "nowipe") t25(false, signinT25(false));
+    else if (mode === "t10cap") { t10cap(); unlockCap(); }
     else if (mode === "sweep") sweep();
     else if (mode === "time") timing();
     else throw new Error("unknown mode " + mode);

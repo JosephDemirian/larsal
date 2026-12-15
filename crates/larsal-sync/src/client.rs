@@ -128,31 +128,9 @@ impl fmt::Debug for Reply {
     }
 }
 
-/// `address` as `(base URL, origin)`: `https://`, a host of letters,
-/// digits, dots and dashes (an IPv4 address included), an optional port
-/// (443 when left out) and an optional `/`. The origin is SYN-04.4's, with
-/// the port always written.
-#[must_use]
-pub fn parse_address(address: &str) -> Option<(String, String)> {
-    let rest = address.strip_prefix("https://")?;
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => {
-            let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-            (host, digits.then(|| port.parse::<u16>().ok()).flatten()?)
-        }
-        None => (rest, 443),
-    };
-    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
-    if host.is_empty() || host.len() > 253 || !host.bytes().all(ok) || port == 0 {
-        return None;
-    }
-    let host = host.to_ascii_lowercase();
-    Some((
-        format!("https://{host}:{port}"),
-        signin::origin(&host, port),
-    ))
-}
+// E20-S7: an address and a fingerprint as the Recovery Kit holds them are
+// larsal-proto's, shared with the web vault; their names stay here.
+pub use larsal_proto::kit::{parse_address, printed, read_printed};
 
 /// SYN-01.2: the SHA-256 of the certificate the server at `address` shows,
 /// read in one handshake that sends no request.
@@ -162,30 +140,6 @@ pub fn parse_address(address: &str) -> Option<(String, String)> {
 pub fn fingerprint(address: &str) -> Result<[u8; 32], Fail> {
     let (base, _) = parse_address(address).ok_or(Fail::Address)?;
     net::read_fingerprint(&base, timeouts()).map_err(|_| Fail::Offline)
-}
-
-/// SYN-01.2's printed form: 64 uppercase hex digits in 8 groups of 8.
-#[must_use]
-pub fn printed(pin: &[u8; 32]) -> String {
-    let hex: Vec<String> = pin.iter().map(|b| format!("{b:02X}")).collect();
-    hex.chunks(4)
-        .map(<[String]>::concat)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// [`printed`] read back, spaces ignored and either case taken.
-#[must_use]
-pub fn read_printed(text: &str) -> Option<[u8; 32]> {
-    let hex: Vec<u8> = text.bytes().filter(|b| *b != b' ').collect();
-    if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let mut pin = [0u8; 32];
-    for (byte, pair) in pin.iter_mut().zip(hex.chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(pin)
 }
 
 /// The time limits: a vault may be 1 GiB (SYN-01.10), so the total limit

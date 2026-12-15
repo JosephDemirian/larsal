@@ -1,6 +1,11 @@
 //! Larsal's sync wire format (E16; spec SYN-01), shared by Larsal's sync server
 //! and its client.
 //!
+//! It also holds what the Mac and the web vault run in common with no
+//! network (E20-S7): [`compare`] (SYN-05's two roles and the seal's opening),
+//! [`kit`] (the Recovery Kit's text) and [`unlock`] (the account blob and the
+//! checks of an account keys record).
+//!
 //! E16-S3 holds the parts the server skeleton needs: [`limits`] (every size
 //! and time of SYN-01.10 and SYN-01.11), [`routes`] (the paths it serves and
 //! the 404 and 405 rule of SYN-01.3) and [`messages`] (the record rules of
@@ -47,6 +52,11 @@ pub mod routes;
 pub mod signin;
 pub mod webauthn;
 pub mod wrap;
+
+// E20-S7: no wire format, but the code larsal-sync and larsal-web both run.
+pub mod compare;
+pub mod kit;
+pub mod unlock;
 
 use std::fmt;
 

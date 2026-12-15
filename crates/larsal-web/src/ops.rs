@@ -1,18 +1,16 @@
-//! The operations of WEB-01.3's table that E20-S3 builds, on one session,
-//! with WEB-01.4's input fields and statuses. `abi` calls them with the
-//! input buffer it owns and wipes.
+//! The operations of WEB-01.3's table, on one session, with WEB-01.4's
+//! input fields and statuses. `abi` calls them with the input buffer it owns
+//! and wipes. Here the vault's (E20-S3); in [`signin`] the sign-in, the add
+//! and the account's unlock (E20-S7), which give the session its account:
+//! until then `vault_open` returns status 7 (out of order).
 //!
 //! The rest of the table comes with its story, not as stubs (LD-881):
-//! - E20-S7 (WEB-03's sign-in and add): `kit_read`, `recovery_sign`,
-//!   `passkey_key`, `signin_key`, `compare_commit`, `compare_code`,
-//!   `seal_open`, `account_unlock`, `device_sign`. Until `account_unlock`
-//!   exists the session has no account, so a release `vault_open` returns
-//!   status 7 (out of order); the `jsc` build sets a test account
-//!   (`selftest`).
 //! - E20-S9 (the PRF blob): `prf_keep`, `prf_open`, `prf_wrap`.
 //! - E20-S8b (larsal-core in wasm): `vault_search`, `entry_detail`,
 //!   `entry_value`, `otp_code`.
 #![forbid(unsafe_code)]
+
+pub mod signin;
 
 use crate::host;
 use larsal_crypto::kdf::KdfParams;
@@ -44,11 +42,13 @@ const RESERVE_SLACK: u64 = 1 << 20;
 pub enum Status {
     /// An input or a server record that does not read.
     Unreadable = 1,
-    /// A secret that does not open (here: the master password).
+    /// A secret that does not open: a master password, an account password
+    /// or a Recovery Kit.
     WrongSecret = 2,
     /// A signature or a signer that does not verify.
     BadSignature = 3,
-    /// The vault's Argon2 memory is over the ceiling, or cannot be had.
+    /// The vault's Argon2 memory is over the ceiling, or a run's memory (a
+    /// vault's or the account password's) cannot be had.
     TooCostly = 4,
     /// A file version this build does not read.
     NeedsUpdate = 5,
@@ -62,8 +62,8 @@ pub enum Status {
 pub type Reply = Result<Option<SecretBytes>, Status>;
 
 /// The account the session's unlock gave (WEB-01.7): its id, its identity
-/// public key and its receiving seed. From E20-S7's `account_unlock`; only
-/// the `jsc` build's seam sets it in E20-S3.
+/// public key and its receiving seed. From [`signin::account_unlock`], or
+/// the `jsc` build's seam.
 pub struct Account {
     /// The account id (SYN-04.2).
     pub id: AccountId,
@@ -79,6 +79,8 @@ pub struct Session {
     pub account: Option<Account>,
     /// The open vault, one at a time.
     pub vault: Option<Box<OpenedVault>>,
+    /// What the sign-in, the add and the unlock keep (E20-S7).
+    pub signin: signin::Signin,
     /// The Argon2 memory ceiling in bytes (WEB-01.10).
     pub ceiling: u64,
     /// The `jsc` build's kept keys (`selftest`); `lock` drops them too.
@@ -91,6 +93,7 @@ impl Default for Session {
         Self {
             account: None,
             vault: None,
+            signin: signin::Signin::default(),
             ceiling: WEB_ARGON2_MAX_MEMORY,
             #[cfg(feature = "selftest")]
             kept: crate::selftest::Kept::default(),

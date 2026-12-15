@@ -186,6 +186,15 @@ macro_rules! export_ops {
 }
 
 export_ops! {
+    kit_read => ops::signin::kit_read,
+    recovery_sign => ops::signin::recovery_sign,
+    passkey_key => ops::signin::passkey_key,
+    signin_key => ops::signin::signin_key,
+    compare_commit => ops::signin::compare_commit,
+    compare_code => ops::signin::compare_code,
+    seal_open => ops::signin::seal_open,
+    account_unlock => ops::signin::account_unlock,
+    device_sign => ops::signin::device_sign,
     vault_open => ops::vault_open,
     vault_tree => |s, input| ops::vault_tree(s, input, host::clock()),
     lock => ops::lock,

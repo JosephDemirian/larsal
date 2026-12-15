@@ -2,7 +2,8 @@
 //! SYN-06.14): E, the Mac that holds the account's keys, approves N, the
 //! new Mac, after both users compared one 6-digit code.
 //!
-//! - [`Committer`] and [`Responder`] are SYN-05's two roles with no network:
+//! - [`Committer`] and [`Responder`] are SYN-05's two roles with no network
+//!   (larsal-proto `compare.rs`, which the web vault runs too, E20-S7):
 //!   C (N) sends its commitment first and its keys and nonce only after it
 //!   has R's message (2); R (E) answers only a commitment it holds, draws
 //!   `n_R` only then, and checks the reveal against the commitment, whole,
@@ -36,22 +37,23 @@ use crate::account::{AccountFail, JSON, Keep, status_fail};
 use crate::client::{Fail, Server, Signer, signin_fail};
 use crate::sync::Clock;
 use larsal_crypto::secret::{SecretBytes, SecretString, ct_eq};
-use larsal_crypto::{pq, random, wrap_record};
+use larsal_crypto::{Error as CryptoError, pq, random, wrap_record};
 use larsal_platform::net::Method;
 use larsal_proto::account::AccountKeys as KeysRecord;
 use larsal_proto::approval::{
     self as wire, ApprovalClaim, ApprovalClaimed, ApprovalCreate, ApprovalSeal, ApprovalStart,
-    ApprovalState, CODE_BYTES, CompareCommit, CompareKeys, DEVICE_KEY, KEYS_C, KEYS_R,
+    ApprovalState, CODE_BYTES, CompareCommit, CompareKeys, DEVICE_KEY, KEYS_C,
 };
+use larsal_proto::compare::{self, NONCE};
 use larsal_proto::limits::{APPROVAL_SECONDS, MAX_JSON};
 use larsal_proto::messages::{AccountId, DeviceId, Id};
 use larsal_proto::{routes, wrap as record};
 use std::fmt;
 
+pub use larsal_proto::compare::{Committer, Compared};
+
 /// A request's life on this Mac's own clock (SYN-06.11: 15 minutes).
 pub const LIFE_MS: u64 = APPROVAL_SECONDS.saturating_mul(1000);
-/// SYN-05's nonces.
-const NONCE: usize = 32;
 /// The name N's claim gives the new device: never the computer's name.
 const NAME: &str = "Mac";
 
@@ -73,101 +75,27 @@ fn store<E>(_: E) -> AccountFail {
     AccountFail::Store
 }
 
-fn nonce_of(bytes: &SecretBytes) -> Result<[u8; NONCE], AccountFail> {
-    <[u8; NONCE]>::try_from(bytes.expose()).map_err(code_failed)
-}
-
-/// SYN-05's role C (N's side): message (1), the commitment, first; `K_C`
-/// and `n_C` leave only in message (3).
-pub struct Committer {
-    ctx: Vec<u8>,
-    keys: Vec<u8>,
-    nonce: SecretBytes,
-    commit: SecretBytes,
-}
-
-/// Names no value.
-impl fmt::Debug for Committer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[hidden]")
+/// A compare that could not draw its nonce; its other errors never happen
+/// in practice.
+fn compare_fail(e: CryptoError) -> AccountFail {
+    match e {
+        CryptoError::RandomSource => AccountFail::Store,
+        _ => AccountFail::CodeFailed,
     }
 }
 
-impl Committer {
-    /// Draws `n_C` from larsal-crypto's random source and makes the
-    /// commitment over (`sync-compare-commit-v1`, `ctx`, `K_C` = `keys`,
-    /// `n_C`) (SYN-05.1).
-    ///
-    /// # Errors
-    /// [`AccountFail::Store`] when the random source fails.
-    pub fn new(ctx: Vec<u8>, keys: Vec<u8>) -> Result<Self, AccountFail> {
-        let nonce = random::bytes(NONCE).map_err(store)?;
-        let commit = wire::commitment(&ctx, &keys, nonce.expose()).map_err(code_failed)?;
-        Ok(Self {
-            ctx,
-            keys,
-            nonce,
-            commit,
-        })
-    }
-
-    /// Message (1).
-    ///
-    /// # Errors
-    /// Never in practice.
-    pub fn commit(&self) -> Result<[u8; 32], AccountFail> {
-        <[u8; 32]>::try_from(self.commit.expose()).map_err(code_failed)
-    }
-
-    /// Message (2), `K_R` and `n_R`, in; message (3), `K_C` and `n_C`, out,
-    /// with the code (SYN-05.4: the fields in R's order, then C's).
-    ///
-    /// # Errors
-    /// [`AccountFail::CodeFailed`] for a `K_R` of another length.
-    pub fn reveal(
-        self,
-        keys_r: &[u8],
-        nonce_r: &[u8; NONCE],
-    ) -> Result<(CompareKeys, Compared), AccountFail> {
-        if keys_r.len() != KEYS_R {
-            return Err(AccountFail::CodeFailed);
-        }
-        let code = wire::code(&self.ctx, keys_r, &self.keys, nonce_r, self.nonce.expose())
-            .map_err(code_failed)?;
-        let message = CompareKeys {
-            nonce: nonce_of(&self.nonce)?,
-            keys: self.keys,
-        };
-        Ok((
-            message,
-            Compared {
-                code,
-                other: keys_r.to_vec(),
-            },
-        ))
-    }
-}
-
-/// SYN-05's role R (E's side): message (2) answers a commitment already
-/// held, with `n_R` drawn only then; message (3) is checked against the
-/// commitment.
-pub struct Responder {
-    ctx: Vec<u8>,
-    keys: Vec<u8>,
-    nonce: SecretBytes,
-    commit: SecretBytes,
-}
+/// SYN-05's role R (E's side), larsal-proto's with this crate's failures.
+pub struct Responder(compare::Responder);
 
 /// Names no value.
 impl fmt::Debug for Responder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[hidden]")
+        self.0.fmt(f)
     }
 }
 
 impl Responder {
-    /// SYN-05.2: with the commitment `commit` held, draws `n_R` and makes
-    /// message (2) with `K_R` = `keys`.
+    /// SYN-05.2 ([`compare::Responder::answer`]).
     ///
     /// # Errors
     /// [`AccountFail::Store`] when the random source fails.
@@ -176,71 +104,19 @@ impl Responder {
         keys: Vec<u8>,
         commit: &[u8; 32],
     ) -> Result<(Self, CompareKeys), AccountFail> {
-        let nonce = random::bytes(NONCE).map_err(store)?;
+        let (role, message) =
+            compare::Responder::answer(ctx, keys, commit).map_err(compare_fail)?;
         #[cfg(test)]
         probe::drew_nonce_r();
-        let message = CompareKeys {
-            keys: keys.clone(),
-            nonce: nonce_of(&nonce)?,
-        };
-        let commit = SecretBytes::new(commit.to_vec());
-        Ok((
-            Self {
-                ctx,
-                keys,
-                nonce,
-                commit,
-            },
-            message,
-        ))
+        Ok((Self(role), message))
     }
 
-    /// SYN-05.3: message (3) in; the commitment is made again from it and
-    /// compared with the one held, all 32 bytes, in constant time. Only a
-    /// match gives the code.
+    /// SYN-05.3 ([`compare::Responder::check`]).
     ///
     /// # Errors
     /// [`AccountFail::CodeFailed`]: no code is shown.
     pub fn check(self, keys_c: &[u8], nonce_c: &[u8; NONCE]) -> Result<Compared, AccountFail> {
-        let again = wire::commitment(&self.ctx, keys_c, nonce_c).map_err(code_failed)?;
-        if !ct_eq(again.expose(), self.commit.expose()) {
-            return Err(AccountFail::CodeFailed);
-        }
-        let code = wire::code(&self.ctx, &self.keys, keys_c, self.nonce.expose(), nonce_c)
-            .map_err(code_failed)?;
-        Ok(Compared {
-            code,
-            other: keys_c.to_vec(),
-        })
-    }
-}
-
-/// Both messages in: the code to compare and the other side's key list.
-pub struct Compared {
-    code: u32,
-    other: Vec<u8>,
-}
-
-/// The code is shown on the screen; the key list is public.
-impl fmt::Debug for Compared {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Compared")
-            .field("code", &wire::shown(self.code))
-            .finish_non_exhaustive()
-    }
-}
-
-impl Compared {
-    /// SYN-05.4's code as shown: 6 digits in two groups of 3 (`042 917`).
-    #[must_use]
-    pub fn code(&self) -> String {
-        wire::shown(self.code)
-    }
-
-    /// The other side's key list (`K_C` for R, `K_R` for C).
-    #[must_use]
-    pub fn other_keys(&self) -> &[u8] {
-        &self.other
+        self.0.check(keys_c, nonce_c).ok_or(AccountFail::CodeFailed)
     }
 }
 
@@ -453,7 +329,8 @@ impl<K: Signer> Server<K> {
             let (seed, xwing) = pq::xwing_keypair().map_err(store)?;
             let ctx = wire::ctx(&claimed.account_id, &id).map_err(code_failed)?;
             let keys_c = wire::keys_c(&device, &xwing).map_err(code_failed)?;
-            Ok::<_, AccountFail>((seed, Committer::new(ctx, keys_c)?))
+            let committer = Committer::new(ctx, keys_c).map_err(compare_fail)?;
+            Ok::<_, AccountFail>((seed, committer))
         })();
         let (seed, committer) = match made {
             Ok(made) => made,
@@ -463,7 +340,7 @@ impl<K: Signer> Server<K> {
             }
         };
         let body = CompareCommit {
-            commit: committer.commit()?,
+            commit: committer.commit().map_err(code_failed)?,
         }
         .to_json();
         post_by_code(self, &id, "/commit", &code, &body)?;
@@ -769,7 +646,7 @@ impl<K: Signer> Claimant<K> {
             return Err(end_by_code(server, &self.id, &self.code));
         }
         let state = state_by_code(server, &self.id, &self.code)?;
-        let commit = self.committer.commit()?;
+        let commit = self.committer.commit().map_err(code_failed)?;
         let ours = state
             .device_public_key
             .is_some_and(|k| ct_eq(&k, &self.device))
@@ -793,12 +670,8 @@ impl<K: Signer> Claimant<K> {
             seed,
             committer,
         } = self;
-        let (reveal, compared) = match committer.reveal(&keys_r, &nonce_r) {
-            Ok(done) => done,
-            Err(e) => {
-                end_by_code(server, &id, &code);
-                return Err(e);
-            }
+        let Some((reveal, compared)) = committer.reveal(&keys_r, &nonce_r) else {
+            return Err(end_by_code(server, &id, &code));
         };
         post_by_code(server, &id, "/reveal", &code, &reveal.to_json())?;
         Ok(Polled::Ready(NCompared {
@@ -921,7 +794,7 @@ impl<K: Signer> NMatched<K> {
         };
         // E17-S3 (ruling (10) (b)): a seal N refuses ends the request, which
         // removes the device the seal registered (pending until N confirms).
-        let Ok(secret) = open_seal(&sealed, n) else {
+        let Some(secret) = open_seal(&sealed, n) else {
             return Err(end_by_code(server, &n.id, &n.code));
         };
         let n = self.0;
@@ -938,19 +811,10 @@ impl<K: Signer> NMatched<K> {
     }
 }
 
-/// Opens E's seal: the signer and the signature (with the compared
-/// identity key), then the info N builds, then the one-request seed.
-fn open_seal<K: Signer>(sealed: &[u8], n: &NCompared<K>) -> Result<SecretBytes, AccountFail> {
-    let seal = record::read(sealed).map_err(code_failed)?;
-    if !ct_eq(&seal.signer, n.account.as_bytes()) {
-        return Err(AccountFail::CodeFailed);
-    }
-    let info = wire::seal_info(&n.account, &n.id, &n.device).map_err(code_failed)?;
-    let secret = wrap_record::open(&seal, &n.identity, &info, &n.seed).map_err(code_failed)?;
-    if secret.len() != 32 {
-        return Err(AccountFail::CodeFailed);
-    }
-    Ok(secret)
+/// Opens E's seal ([`compare::open_seal`]) with what N compared.
+fn open_seal<K: Signer>(sealed: &[u8], n: &NCompared<K>) -> Option<SecretBytes> {
+    let seal = record::read(sealed).ok()?;
+    compare::open_seal(&seal, &n.account, &n.id, &n.device, &n.identity, &n.seed)
 }
 
 /// N with E's seal opened: `S_acct` and the identity key both Macs
@@ -1055,6 +919,16 @@ impl NSealed {
             s => Err(status_fail(s, r.retry_after)),
         }
     }
+}
+
+#[cfg(test)]
+use larsal_proto::approval::KEYS_R;
+
+/// `n_C` or `n_R` as a message holds it, for the tests that build one by
+/// hand.
+#[cfg(test)]
+fn nonce_of(bytes: &SecretBytes) -> Result<[u8; NONCE], AccountFail> {
+    <[u8; NONCE]>::try_from(bytes.expose()).map_err(code_failed)
 }
 
 /// Test-only counts on this thread (SYN-05 T04, T08; SYN-06 T09): `n_R`

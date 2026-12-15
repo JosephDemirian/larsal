@@ -1,10 +1,11 @@
 //! larsal-web: the vault code of the web vault, built for
 //! `wasm32-unknown-unknown` into `vault.wasm` (E20-S3; WEB-01, B14 to B16).
 //!
-//! - [`ops`]: the operations of WEB-01.3's table that E20-S3 builds
-//!   (`vault_open`, `vault_tree`, `lock`) on one [`ops::Session`], with
-//!   WEB-01.4's input fields and statuses. The rest of the table comes with
-//!   its story (E20-S7, E20-S8b, E20-S9; see `ops`).
+//! - [`ops`]: the operations of WEB-01.3's table on one [`ops::Session`],
+//!   with WEB-01.4's input fields and statuses: the vault's (E20-S3:
+//!   `vault_open`, `vault_tree`, `lock`) and the sign-in, the add and the
+//!   account's unlock (E20-S7: [`ops::signin`]). The rest of the table comes
+//!   with its story (E20-S8b, E20-S9; see `ops`).
 //! - [`host`]: what the page's imports give, without the foreign calls: the
 //!   random draw in chunks of at most 65,536 bytes, the clock from `now_ms`
 //!   clamped to the civil range, and the KDF host of an open.

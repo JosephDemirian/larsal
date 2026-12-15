@@ -22,7 +22,7 @@
 //! - The pins are the public keys of the keys this Mac holds: after every
 //!   GET of the keys the binding is checked with the record's identity key
 //!   and both public keys are compared whole, in constant time, with this
-//!   Mac's ([`pins_match`]). A failure stops the account: no upload is
+//!   Mac's ([`unlock::pinned`]). A failure stops the account: no upload is
 //!   signed and no wrap opened until the user acts (`MSG-ACCOUNT-KEYS-
 //!   CHANGED`).
 //! - A wrong kit or a wrong password gives one [`AccountFail::RestoreFailed`],
@@ -39,37 +39,40 @@
 //! `SecretBytes` and `SecretString`, wiped on drop; [`Kit`]'s `Debug` prints
 //! `[hidden]`; no error holds one. Crypto only through larsal-crypto.
 
-use crate::client::{Fail, Server, Signer, parse_address, printed, read_printed, signin_fail};
+use crate::client::{Fail, Server, Signer, signin_fail};
 use crate::sync::Message;
-use larsal_crypto::account::{AccountKeys, BLOB_PLAINTEXT, check_kem_binding, pins_match};
+use larsal_crypto::account::{AccountKeys, BLOB_PLAINTEXT};
 use larsal_crypto::secret::{SecretBytes, SecretString, ct_eq};
-use larsal_crypto::{pq, random, sign, wrap, wrap_record};
+use larsal_crypto::{Error as CryptoError, pq, sign, wrap_record};
 use larsal_platform::net::Method;
 use larsal_proto::account::{
     AccountKeys as KeysRecord, Recovered, RecoveryChallengeRequest, RecoverySignIn, keypart_info,
     upload_message,
 };
+use larsal_proto::kit::{self, SECRET};
 use larsal_proto::limits::MAX_JSON;
 use larsal_proto::messages::{AccountCreated, AccountId, Challenge, VaultId};
-use larsal_proto::{base32, routes, signin, wrap as wire};
+use larsal_proto::unlock::{self, Blob};
+use larsal_proto::{routes, signin, wrap as wire};
 use std::fmt;
+
+// E20-S7: the blob and the recovery seed are larsal-proto's, shared with the
+// web vault; their names stay here.
+pub use larsal_proto::unlock::{BLOB_LEN, BLOB_VERSION};
+pub(crate) use larsal_proto::unlock::{make_blob, recovery_seed};
+
+// What the tests of this module name of the moved code and of larsal-crypto.
+#[cfg(test)]
+use {
+    crate::client::printed,
+    larsal_crypto::{account::check_kem_binding, random, wrap},
+    larsal_proto::unlock::{blob_aad, make_blob_with},
+};
 
 /// SYN-06.2: the shortest account password, in characters.
 pub const MIN_PASSWORD: usize = 8;
-/// SYN-06.4: the one blob version this build writes and reads.
-pub const BLOB_VERSION: u16 = 1;
-/// SYN-06.4: version (2) ‖ salt (32) ‖ nonce (12) ‖ ciphertext (96) ‖ tag (16).
-pub const BLOB_LEN: usize = 158;
-/// The label of the blob's associated data (CRY-04.2, SYN-06.4).
-const BLOB_LABEL: &[u8] = b"sync-account-blob-v1";
-/// The info of the recovery key's HKDF (SYN-06.5).
-const RECOVERY_INFO: &[u8] = b"sync-recovery-key-v1";
-/// `S_acct`'s bytes.
-const SECRET: usize = 32;
 /// The device store item of one account: `S_acct` ‖ the blob's plaintext.
 const KEPT: usize = SECRET + BLOB_PLAINTEXT;
-/// `S_acct` in the kit: 52 characters, 12 hyphens.
-const SECRET_TEXT: usize = 64;
 
 /// Why an account call did not end well. It holds no secret and no server
 /// text.
@@ -206,115 +209,26 @@ impl Kit {
         self.account
     }
 
-    /// The kit's text, built in one buffer of its final size, so it never
-    /// moves and leaves no unwiped copy:
-    ///
-    /// ```text
-    /// Larsal Recovery Kit
-    /// Format: 1
-    /// Server: https://127.0.0.1:8443
-    /// Fingerprint: <64 hex digits in 8 groups of 8>
-    /// Account: <32 hex digits>
-    /// Secret: <52 base32 characters in 13 groups of 4>
-    /// ```
+    /// The kit's text ([`kit::text`]).
     #[must_use]
     pub fn text(&self) -> SecretString {
-        let head = format!(
-            "Larsal Recovery Kit\nFormat: 1\nServer: {}\nFingerprint: {}\nAccount: {}\nSecret: ",
-            self.address,
-            printed(&self.pin),
-            self.account
-        );
-        let mut text = String::with_capacity(head.len().saturating_add(SECRET_TEXT + 1));
-        text.push_str(&head);
-        base32::push(&mut text, self.secret.expose(), true);
-        text.push('\n');
-        SecretString::new(text)
+        kit::text(&self.address, &self.pin, &self.account, &self.secret)
     }
 
-    /// Reads a kit's text as a user types it: labels and base32 in either
-    /// case, hyphens and spaces in the secret ignored, lines without a
-    /// known label (the title) skipped. Each of the five lines must be
-    /// there once.
+    /// Reads a kit's text as a user types it ([`kit::read`]).
     ///
     /// # Errors
-    /// [`AccountFail::RestoreFailed`] for anything else, with no detail.
+    /// [`AccountFail::RestoreFailed`] for a text that does not read, with no
+    /// detail.
     pub fn read(text: &SecretString) -> Result<Self, AccountFail> {
-        let mut fields: [Option<&str>; 5] = [None; 5];
-        for line in text.expose().lines() {
-            let Some((label, value)) = line.split_once(':') else {
-                continue;
-            };
-            let at = ["format", "server", "fingerprint", "account", "secret"]
-                .iter()
-                .position(|l| label.trim().eq_ignore_ascii_case(l));
-            if let Some(slot) = at.and_then(|i| fields.get_mut(i)) {
-                if slot.is_some() {
-                    return Err(AccountFail::RestoreFailed);
-                }
-                *slot = Some(value.trim());
-            }
-        }
-        let [
-            Some(format),
-            Some(server),
-            Some(fingerprint),
-            Some(account),
-            Some(secret),
-        ] = fields
-        else {
-            return Err(AccountFail::RestoreFailed);
-        };
-        let fail = AccountFail::RestoreFailed;
-        if format != "1" {
-            return Err(fail);
-        }
-        let (address, _) = parse_address(server).ok_or(fail)?;
+        let kit = kit::read(text.expose()).ok_or(AccountFail::RestoreFailed)?;
         Ok(Self {
-            address,
-            pin: read_printed(fingerprint).ok_or(fail)?,
-            account: AccountId::parse(&account.to_ascii_lowercase()).ok_or(fail)?,
-            secret: base32::read(secret, SECRET).ok_or(fail)?,
+            address: kit.address,
+            pin: kit.pin,
+            account: kit.account,
+            secret: kit.secret,
         })
     }
-}
-
-/// SYN-06.4's associated data: the field list (`sync-account-blob-v1`,
-/// `account_id`, the version as a u16 big endian, the salt).
-fn blob_aad(account: &AccountId, version: u16, salt: &[u8; 32]) -> Result<Vec<u8>, AccountFail> {
-    sign::field_list(&[BLOB_LABEL, account.as_bytes(), &version.to_be_bytes(), salt])
-        .map_err(|_| AccountFail::Store)
-}
-
-/// SYN-06.4: the blob of `keys` for `account` under `password`, with a
-/// fresh 32-byte salt from larsal-crypto's random source.
-pub(crate) fn make_blob(
-    keys: &AccountKeys,
-    account: &AccountId,
-    password: &SecretString,
-) -> Result<Vec<u8>, AccountFail> {
-    let mut salt = [0u8; 32];
-    random::fill(&mut salt).map_err(|_| AccountFail::Store)?;
-    make_blob_with(keys, account, password, &salt)
-}
-
-/// [`make_blob`] with the salt `salt` (SYN-06 T03's known value).
-fn make_blob_with(
-    keys: &AccountKeys,
-    account: &AccountId,
-    password: &SecretString,
-    salt: &[u8; 32],
-) -> Result<Vec<u8>, AccountFail> {
-    let key = wrap::account_key(password, salt, keys.account_secret(), account.as_bytes())
-        .map_err(|_| AccountFail::Store)?;
-    let aad = blob_aad(account, BLOB_VERSION, salt)?;
-    let sealed =
-        wrap::seal(&key, &aad, keys.blob_plaintext().expose()).map_err(|_| AccountFail::Store)?;
-    let mut blob = Vec::with_capacity(BLOB_LEN);
-    blob.extend_from_slice(&BLOB_VERSION.to_be_bytes());
-    blob.extend_from_slice(salt);
-    blob.extend_from_slice(&sealed);
-    Ok(blob)
 }
 
 /// SYN-06.4: the blob's plaintext under `secret` (`S_acct`) and
@@ -328,33 +242,14 @@ pub(crate) fn open_blob(
     secret: &SecretBytes,
     password: &SecretString,
 ) -> Result<SecretBytes, AccountFail> {
-    let fail = AccountFail::RestoreFailed;
-    let (version, rest) = blob.split_first_chunk::<2>().ok_or(fail)?;
-    if u16::from_be_bytes(*version) != BLOB_VERSION {
-        return Err(AccountFail::NeedsUpdate);
-    }
-    if blob.len() != BLOB_LEN {
-        return Err(fail);
-    }
-    let (salt, sealed) = rest.split_first_chunk::<32>().ok_or(fail)?;
+    let blob = Blob::read(blob).map_err(|e| match e {
+        CryptoError::Unsupported => AccountFail::NeedsUpdate,
+        _ => AccountFail::RestoreFailed,
+    })?;
     #[cfg(test)]
     probe::argon2id();
-    let key = wrap::account_key(password, salt, secret, account.as_bytes()).map_err(|_| fail)?;
-    let plaintext =
-        wrap::open(&key, &blob_aad(account, BLOB_VERSION, salt)?, sealed).map_err(|_| fail)?;
-    if plaintext.len() != BLOB_PLAINTEXT {
-        return Err(fail);
-    }
-    Ok(plaintext)
-}
-
-/// SYN-06.5: the recovery key's seed: HKDF-SHA256 with salt `account`,
-/// input key material `S_acct` and info `sync-recovery-key-v1`.
-pub(crate) fn recovery_seed(
-    account: &AccountId,
-    secret: &SecretBytes,
-) -> Result<SecretBytes, AccountFail> {
-    wrap::hkdf_sha256(account.as_bytes(), secret, RECOVERY_INFO).map_err(|_| AccountFail::Store)
+    blob.open(account, secret, password)
+        .map_err(|_| AccountFail::RestoreFailed)
 }
 
 /// The device store item of `keys`: `S_acct` ‖ the blob's plaintext.
@@ -378,6 +273,10 @@ fn from_kept(item: &SecretBytes) -> Result<AccountKeys, AccountFail> {
         &SecretBytes::new(rest.to_vec()),
     )
     .map_err(|_| AccountFail::NoKeys)
+}
+
+fn store<E>(_: E) -> AccountFail {
+    AccountFail::Store
 }
 
 /// A JSON route's status other than its success (SYN-03.10).
@@ -482,7 +381,7 @@ impl<K: Signer> Server<K> {
                 keys
             }
         };
-        let seed = recovery_seed(account, keys.account_secret())?;
+        let seed = recovery_seed(account, keys.account_secret()).map_err(store)?;
         let record = KeysRecord {
             identity_public_key: keys.identity_public_key().to_vec(),
             kem_public_key: keys.kem_public_key().to_vec(),
@@ -490,7 +389,7 @@ impl<K: Signer> Server<K> {
                 .kem_signature(account.as_bytes())
                 .map_err(|_| AccountFail::Store)?,
             recovery_public_key: sign::ed25519_public(&seed).map_err(|_| AccountFail::Store)?,
-            blob: make_blob(&keys, account, password)?,
+            blob: make_blob(&keys, account, password).map_err(store)?,
         };
         drop(seed);
         let body = record.to_json();
@@ -596,19 +495,8 @@ impl<K: Signer> Server<K> {
         let account = self.account_id().ok_or(AccountFail::NoKeys)?;
         let record = self.get_keys()?;
         let (_, keys) = self.account.as_ref().ok_or(AccountFail::NoKeys)?;
-        let bound = check_kem_binding(
-            &record.identity_public_key,
-            account.as_bytes(),
-            &record.kem_public_key,
-            &record.kem_signature,
-        )
-        .is_ok();
-        let pinned = pins_match(
-            keys.identity_public_key(),
-            keys.kem_public_key(),
-            &record.identity_public_key,
-            &record.kem_public_key,
-        );
+        let bound = unlock::bound(&record, &account);
+        let pinned = unlock::pinned(&record, keys);
         if bound && pinned {
             Ok(record)
         } else {
@@ -742,7 +630,7 @@ impl<K: Signer> Server<K> {
             return Err(AccountFail::OtherServer);
         }
         let account = kit.account;
-        let seed = recovery_seed(&account, &kit.secret)?;
+        let seed = recovery_seed(&account, &kit.secret).map_err(store)?;
         let device_public_key = key.public_key().map_err(AccountFail::Net)?;
         let ask = RecoveryChallengeRequest {
             account_id: account,
@@ -869,19 +757,8 @@ impl<K: Signer> Server<K> {
         {
             return Err(AccountFail::KeysChanged);
         }
-        let bound = check_kem_binding(
-            &record.identity_public_key,
-            account.as_bytes(),
-            &record.kem_public_key,
-            &record.kem_signature,
-        )
-        .is_ok();
-        let pinned = pins_match(
-            keys.identity_public_key(),
-            keys.kem_public_key(),
-            &record.identity_public_key,
-            &record.kem_public_key,
-        );
+        let bound = unlock::bound(record, &account);
+        let pinned = unlock::pinned(record, &keys);
         if !(bound && pinned) {
             return Err(AccountFail::KeysChanged);
         }

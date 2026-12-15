@@ -862,6 +862,72 @@ fn syn06_11_t10_a_relay_that_swaps_n_s_one_request_key_gives_other_codes() {
     assert_eq!(n.sign_in(), Err(Fail::Key));
 }
 
+/// CRY-05 T31, CRY-05.8 (LD-670): N offers a one-request key that is none:
+/// 1,216 bytes whose ML-KEM part has a coefficient of 3,329, which FIPS 203's
+/// check refuses, and a 32-byte X25519 key. N keeps every rule of the
+/// compare, so the first one's codes match; even then E seals and signs
+/// nothing and ends the request. The second one never reaches a code.
+#[test]
+fn cry05_8_t31_the_mac_seals_nothing_to_a_bad_one_request_key() {
+    let w = World::plain();
+    let mut e = w.e();
+    let n = w.client();
+    let clock = TestClock::at(0);
+    let device = DeviceKey::test_seam().unwrap().public_key().unwrap();
+    let (_, mut modulus) = pq::xwing_keypair().unwrap();
+    (modulus[0], modulus[1]) = (0x01, (modulus[1] & 0xf0) | 0x0d);
+    for (key, reads) in [(modulus, true), (vec![9; 32], false)] {
+        w.later();
+        let before = probe::counts();
+        let approver = e.c.approval_start(&*clock).unwrap();
+        let code = wire::read_code(approver.code().expose()).unwrap();
+        let claim = ApprovalClaim {
+            device_public_key: device,
+            device_name: NAME.to_owned(),
+        };
+        let auth = wire::authorization(&code);
+        let claimed = n
+            .send_alone(
+                Method::Post(&claim.to_json()),
+                routes::APPROVAL_CLAIM,
+                &[JSON, ("authorization", auth.expose())],
+                MAX_JSON as u64,
+            )
+            .unwrap();
+        let claimed = ApprovalClaimed::read(&claimed.body).unwrap();
+        let id = claimed.approval_id;
+        let keys_c = larsal_crypto::sign::field_list(&[&device, &key]).unwrap();
+        assert_eq!(wire::split_keys_c(&keys_c).is_some(), reads);
+        let ctx = wire::ctx(&claimed.account_id, &id).unwrap();
+        let committer = Committer::new(ctx, keys_c).unwrap();
+        let commit = CompareCommit {
+            commit: committer.commit().unwrap(),
+        };
+        post_by_code(&n, &id, "/commit", &code, &commit.to_json()).unwrap();
+        let approver = waiting(approver.poll(&mut e.c, &*clock).unwrap());
+        let (keys_r, nonce_r) = state_by_code(&n, &id, &code).unwrap().keys_r.unwrap();
+        let (reveal, n_side) = committer.reveal(&keys_r, &nonce_r).unwrap();
+        let sent = post_by_code(&n, &id, "/reveal", &code, &reveal.to_json());
+        assert_eq!(sent.is_ok(), reads, "the server reads no other length");
+        let e_side = approver.poll(&mut e.c, &*clock);
+        if reads {
+            let e_side = ready(e_side.unwrap());
+            assert_eq!(e_side.code(), n_side.code());
+            let got = e_side.codes_match().seal(&mut e.c, &*clock);
+            assert_eq!(got.err(), Some(AccountFail::Store));
+        } else {
+            assert_eq!(e_side.err(), Some(AccountFail::CodeFailed));
+        }
+        assert_eq!(&probe::counts()[1..], &before[1..], "nothing sealed");
+        assert_eq!(
+            state_by_code(&n, &id, &code).err(),
+            Some(AccountFail::CodeFailed),
+            "the request ended"
+        );
+    }
+    assert!(!w.seen().iter().any(|(q, _)| q.path.ends_with("/seal")));
+}
+
 /// SYN-06.11, T11, ruling (9): a claim after 15 min 1 s on the server's
 /// clock gets 401; a second claim gets 409 and ends the request; and each
 /// client refuses after its own 15 minutes, ending the request.
