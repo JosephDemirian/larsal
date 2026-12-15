@@ -1,6 +1,6 @@
 # WEB-03 Signing in with a passkey and adding a browser
 
-Status: draft
+Status: draft (built by E20-S5, on the server: WEB-03.2, WEB-03.4 to WEB-03.7 and the first four routes of WEB-03.8, with T02, T04, T05, T06, T07 and T08 for them; the recovery session's and the registration's rows of T04 and T08 wait for E20-S7, the PRF routes' for E20-S9)
 Epics: E20-S5 (the WebAuthn reader, the checks, the sign-in routes and the code path's claim on the server), E20-S7 (adding a browser: the page and server sides, the kit path, later visits, the device list), E20-S9 (PRF), E20-S6 (the frames), E20-S11 (attacks)
 Parity rows: none in the reference app (it has no server or web vault). Larsal's own rows: SW-03, SW-08 (proposed for plan/security.md); AT-M03, AT-M04, AT-M05, AT-M07, AT-M10 (proposed for plan/attacks-and-checks.md); AT-L12
 
@@ -39,10 +39,10 @@ WEB-03.3 **User handle and names** (WebAuthn Level 3 section 14.6.1, "User Handl
 
 WEB-03.4 **Challenges** (B23, SYN-04.3; LD-327 (7); WebAuthn Level 3 sections 13.4.3 and 15.1). Each challenge is a nonce of 32 bytes from larsal-crypto's random source, valid 300 s, used once, in SYN-02.3's `challenges` table with its own kind beside kinds 0 and 1:
 - kind 2, **sign-in**: `POST /v1/web/signin/challenge` answers `{"nonce","expires"}` to anyone, with no device id and no account id (the user picks a discoverable passkey, so the server learns the device only from the assertion). It is bound to its kind and its expiry only. No count of open sign-in challenges is kept; SYN-01.12's rate limit and the expiry bound them (as SYN-04.3).
-- kind 3, **registration**: bound to one approval id (code path, `POST /v1/web/approvals/challenge`) or one registration id (kit path, `POST /v1/web/registration/challenge`). One is open per id: a new one replaces the one before. It also ends with its request.
-A nonce of one kind never passes a route of another kind, nor SYN-04.4 or SYN-06.12 (kinds 0 and 1). A nonce is deleted at the first request that names it and passes SYN-01.8's body checks, whether that request then passes or fails.
+- kind 3, **registration**: bound to one approval id (code path, `POST /v1/web/approvals/challenge`) or one registration id (kit path, `POST /v1/web/registration/challenge`). One is open per id: a new one replaces the one before. It also ends with its request, so `expires` is never later than the request's own end. A request that is claimed already gives none: 409 `conflict`, and the request ends, as at a second claim (SYN-06.11).
+A nonce of one kind never passes a route of another kind, nor SYN-04.4 or SYN-06.12 (kinds 0 and 1). A sign-in uses up the nonce of its nonce field. A claim whose code is right uses up its request's challenge and the nonce its client data names.
 
-WEB-03.5 **Registration checks** (B23; WebAuthn Level 3 section 7.1, steps as the Recommendation numbers them; LD-868). The server checks a new passkey at `POST /v1/web/approvals/claim` (SYN-06.15) and at `POST /v1/web/registration` (SYN-06.16), with larsal-proto `webauthn.rs` (a CBOR and COSE reader with a fuzz target, SYN-01.15). Steps 1 to 4 run in the page. A failed check gets 400 `bad_request` (409 where the table says so), stores nothing and uses up the challenge. WebAuthn Level 3's test vectors check the reader and the signature, not this policy: the authenticators they come from do not verify the user (the vector "ES256 Credential with No Attestation" has the flags byte 0x59 at registration and 0x19 at sign-in, so UV is clear in both). So E20-S5's larsal-proto tests parse each vector and verify its assertion's signature with its credential key, and the server then refuses the vector's claim at step 16 (400); the claim that passes is a virtual authenticator's with user verification (T05).
+WEB-03.5 **Registration checks** (B23; WebAuthn Level 3 section 7.1, steps as the Recommendation numbers them; LD-868). The server checks a new passkey at `POST /v1/web/approvals/claim` (SYN-06.15) and at `POST /v1/web/registration` (SYN-06.16), with larsal-proto `webauthn.rs` (a CBOR and COSE reader with a fuzz target, SYN-01.15). Steps 1 to 4 run in the page. A failed check gets 400 `bad_request` (409 where the table says so), stores nothing and uses up the challenge, and any other nonce the client data names; the request stays open, so the page may ask for another challenge until the request's 15 minutes end. WebAuthn Level 3's test vectors check the reader and the signature, not this policy: the authenticators they come from do not verify the user (the vector "ES256 Credential with No Attestation" has the flags byte 0x59 at registration and 0x19 at sign-in, so UV is clear in both). So E20-S5's larsal-proto tests parse each vector and verify its assertion's signature with its credential key, and the server then refuses the vector's claim at step 16 (400); the claim that passes is a virtual authenticator's with user verification (T05).
 
 | Section 7.1 step | What it checks | Larsal's choice |
 |---|---|---|
@@ -53,7 +53,7 @@ WEB-03.5 **Registration checks** (B23; WebAuthn Level 3 section 7.1, steps as th
 | 10 | `crossOrigin` | Absent or `false`; `true` is refused (the page is never framed, WEB-02.5) |
 | 11 | `topOrigin` | Absent; present is refused |
 | 12 | Hash of `clientDataJSON` | SHA-256, kept for nothing else (attestation `none`) |
-| 13 | `attestationObject` decoded as CBOR into `fmt`, `authData`, `attStmt` | Definite lengths only, no tags, no duplicate map key, at most 16,384 bytes and 8 levels; the AT flag set; extension data (ED flag) read past and ignored |
+| 13 | `attestationObject` decoded as CBOR into `fmt`, `authData`, `attStmt` | CTAP2's canonical form, which section 2.4 says every authenticator and browser must write: definite lengths, the shortest head, no tags, the keys of a map in order and each once; any other form is refused. At most 16,384 bytes, and extension data at most 8 levels deep, its own map counted; the AT flag set; extension data (ED flag) is one map, read past and ignored |
 | 14 | `rpIdHash` | The SHA-256 of the RP ID |
 | 15 | UP flag | Set (Larsal never uses conditional mediation) |
 | 16 | UV flag | Set: user verification is required |
@@ -68,7 +68,7 @@ WEB-03.5 **Registration checks** (B23; WebAuthn Level 3 section 7.1, steps as th
 | 28 | Extensions | The server does not see client extension results; authenticator extension outputs are ignored |
 | 29 | Store | The code path stores the record in the approval's row at the claim and makes the device at the seal (SYN-06.15); the kit path makes the device at once (SYN-06.16) |
 
-WEB-03.6 **Sign-in checks** (B23; WebAuthn Level 3 section 7.2; LD-868). `POST /v1/web/signin` with WebSignIn (WEB-03.8). Every failure gets 401 `unauthorized` with one body for every reason, as SYN-04.4; a body that fails SYN-01.8 gets 400 and leaves its nonce. Steps 1 to 4 run in the page; step 5 does not apply (`allowCredentials` is empty). Steps 7 to 25 are numbered as the editor's draft of section 7.2 numbers them (read 2026-11-23, and checked against the draft's source by E20-S1's Spec review); the Recommendation's page could not be read past step 6 with the tools at hand, so Verify checks those numbers against it; the checks themselves are the same list.
+WEB-03.6 **Sign-in checks** (B23; WebAuthn Level 3 section 7.2; LD-868). `POST /v1/web/signin` with WebSignIn (WEB-03.8). Every failure gets 401 `unauthorized` with one body for every reason, as SYN-04.4; a body that fails SYN-01.8 gets 400 and leaves its nonce. Steps 1 to 4 run in the page; step 5 does not apply (`allowCredentials` is empty). The steps are numbered as the Recommendation of 25 August 2026 numbers section 7.2, all 25 of them (read 2026-12-14, E20-S5); the editor's draft numbers them the same.
 
 | Section 7.2 step | What it checks | Larsal's choice |
 |---|---|---|
@@ -78,7 +78,7 @@ WEB-03.6 **Sign-in checks** (B23; WebAuthn Level 3 section 7.2; LD-868). `POST /
 | 11 | `challenge` | The base64url of the request's `nonce`, an open kind 2 nonce |
 | 12 | `origin` | Exactly the web origin |
 | 13, 14 | `crossOrigin`, `topOrigin` | As WEB-03.5 steps 10 and 11 |
-| 15 | `rpIdHash` | The SHA-256 of the RP ID; `authenticator_data` 37 to 4,096 bytes, its extension data read past |
+| 15 | `rpIdHash` | The SHA-256 of the RP ID; `authenticator_data` 37 to 4,096 bytes with the AT flag clear (section 6.1 lets only a registration set it), its extension data read past as in WEB-03.5 step 13 |
 | 16 | UP flag | Set |
 | 17 | UV flag | Set |
 | 18 | BE and BS | BS set with BE clear is refused |
@@ -106,7 +106,7 @@ WEB-03.8 **Routes** (SYN-01.4). The browser's new routes; every record is one JS
 | `GET /v1/web/prf` | session of a browser device | none | PrfBlob | 200, 401, 403, 404 | E20-S9 | SYN-06.18 |
 
 The records:
-- **WebSignIn** `{"nonce","credential_id","client_data_json","authenticator_data","signature","user_handle"}`: nonce 32 bytes; credential id 16 to 1,023; client data 1 to 4,096 (the bytes the browser gave); authenticator data 37 to 4,096; signature 8 to 72 (DER); user handle 64.
+- **WebSignIn** `{"nonce","credential_id","client_data_json","authenticator_data","signature","user_handle"}`: nonce 32 bytes; credential id 16 to 1,023; client data 1 to 4,096 (the bytes the browser gave); authenticator data 37 to 4,096; signature 8 to 72 (DER); user handle 64. `user_handle` alone may be missing (the browser's field is null when the authenticator gave none): the record then passes SYN-01.8 and fails WEB-03.6 step 6, so 401, with the nonce used up. One of another length, the empty string too, is 400.
 - **WebSession** `{"token","idle_seconds","expires","device_id","account_id","public_key"}`: the public key 65 bytes.
 - **WebRegistrationChallenge** `{"id","account_id","challenge","user_handle","expires"}`: `id` the approval id (code path) or the registration id (kit path); challenge 32 bytes; user handle 64; `expires` the first second at which the challenge is refused.
 - **WebClaim** `{"device_name","credential_id","client_data_json","attestation_object"}`: device name as SYN-04.2 (the page sends `Browser`); attestation object 1 to 16,384 bytes.
@@ -275,7 +275,7 @@ Headless Chrome through extension/test/driver.py's private Chromium with a throw
 
 - Public sources only; the reference app has no server or web vault (clean room).
 - spec/research/browser-and-web.md B20, B23, B24 and its WebAuthn and PRF sections; spec/research/sync-server.md P5, P6, P10.
-- Web Authentication Level 3, W3C Recommendation, read 2026-11-23: <https://www.w3.org/TR/webauthn-3/>. Sections 5.4 (creation options), 6.1 (flags UP, UV, BE, BS, AT, ED), 6.3.2 (a provider keys discoverable credentials by RP ID and user handle), 7.1 (registration, steps 1 to 29), 7.2 (assertion; steps 1 to 6 read in the Recommendation), 13.4.3 (challenges of at least 16 bytes), 15.1 (timeouts). The editor's draft, read 2026-11-23 for section 7.2's steps 7 to 25, the PRF extension (section 10.1.4: `eval.first`, `results.first`, `enabled`; the client hashes the input with the `WebAuthn PRF` prefix; evaluation at creation is not always possible), the user handle (section 14.6.1: 64 random bytes recommended; no personal data) and the test vectors (an ES256 credential with no attestation): <https://w3c.github.io/webauthn/> and its source <https://raw.githubusercontent.com/w3c/webauthn/main/index.bs>.
+- Web Authentication Level 3, W3C Recommendation, read 2026-11-23: <https://www.w3.org/TR/webauthn-3/>. Sections 5.4 (creation options), 6.1 (flags UP, UV, BE, BS, AT, ED), 6.3.2 (a provider keys discoverable credentials by RP ID and user handle), 7.1 (registration, steps 1 to 29), 7.2 (assertion, steps 1 to 25; steps 7 to 25 read in the Recommendation on 2026-12-14, E20-S5), 2.4 (every CBOR item in CTAP2's canonical form), 6.1 (the AT flag clear at an assertion), 16.2 to 16.6 (the ES256 test vectors), 13.4.3 (challenges of at least 16 bytes), 15.1 (timeouts). The editor's draft, read 2026-11-23 for section 7.2's steps 7 to 25, the PRF extension (section 10.1.4: `eval.first`, `results.first`, `enabled`; the client hashes the input with the `WebAuthn PRF` prefix; evaluation at creation is not always possible), the user handle (section 14.6.1: 64 random bytes recommended; no personal data) and the test vectors (an ES256 credential with no attestation): <https://w3c.github.io/webauthn/> and its source <https://raw.githubusercontent.com/w3c/webauthn/main/index.bs>.
 - RFC 9052 and RFC 9053 (COSE keys: `kty` 2, `crv` 1, `alg` -7): <https://www.rfc-editor.org/rfc/rfc9053.html>. RFC 8949 (CBOR, definite lengths): <https://www.rfc-editor.org/rfc/rfc8949.html>. RFC 4648 (base64url): <https://www.rfc-editor.org/rfc/rfc4648.html>.
 - OWASP Session Management Cheat Sheet (absolute expiry 4 to 8 hours), read 2026-10-31: <https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html>.
 - Bitwarden, Log in with passkeys (PRF keeps the encryption key wrapped on the server per passkey; without PRF the passkey only signs in): <https://bitwarden.com/help/login-with-passkeys/>; Bitwarden, Log in with device (15 minutes): <https://bitwarden.com/help/log-in-with-device/>.
