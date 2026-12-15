@@ -164,10 +164,12 @@
   "pq_signature": "7e603920f68ca73d065e720eb4911293d44c1b95e2ed789c5d061761f4599843",
   "hwkey_cbor": "c31324e1dd449895c3fb32c3630025b17b7af8e39f38484e16af2a5ad5a51dbe",
   "hwkey_ctaphid": "173238c587524c7208e0d47c538de93c5255a90b1ce0c5e2f1be526e5b5fc331",
-  "proto_approval": "8876cfc33ad602386a183efc90cda5a82a4b0eaa9ae29bee7a2510bdf0c9671a",
+  "proto_approval": "40ba7f569764015c4424f76c07c0375fdd864fb7a7db3aac4063e55e810ee858",
   "passkey_key_read": "c64e30ea93e165dfcff30ac4049d58741075a91b1eb6e98fe876e0b186357eb7",
   "proto_group_routes": "83819123859f05c5b050d16d6f9e6458155cca9695ae88df7017f615b2ace3d7",
-  "proto_members": "0b087805a7eddef0491eb20ef976e0fbede41f119c7d59abd175f0f3ddc586f3"
+  "proto_members": "0b087805a7eddef0491eb20ef976e0fbede41f119c7d59abd175f0f3ddc586f3",
+  "proto_webauthn": "3ee3fa2d7edd728ceef60a46d6cd76d203625bf1abbac61a7a4bac3f089272ac",
+  "webauthn_reader": "1a6232526febf2426d5a824bf5f24d36d31e10630a23d44852f86171edd41db0"
  },
  "fuzz_bins": {
   "autotype_match": [
@@ -467,6 +469,20 @@
   "proto_members": [
    "name = \"proto_members\"",
    "path = \"fuzz_targets/proto_members.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "proto_webauthn": [
+   "name = \"proto_webauthn\"",
+   "path = \"fuzz_targets/proto_webauthn.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "webauthn_reader": [
+   "name = \"webauthn_reader\"",
+   "path = \"fuzz_targets/webauthn_reader.rs\"",
    "test = false",
    "doc = false",
    "bench = false"
