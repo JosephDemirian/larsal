@@ -181,7 +181,7 @@ FEA-01.30 **Result header.** While a search is active, the list title says it is
 FEA-01.31 **Invalid expression notice (Larsal).** When any `*` term is invalid, or exceeds the FEA-01.32 limits, the results are exactly as FEA-01.8 says. In addition, the search box shows a small notice that the regular expression is invalid. The notice never repeats any field value. Lead decision (the reference shows nothing).
 
 FEA-01.32 **Limits and dialect (Larsal).** The reference has no limits here. The numbers below are Larsal's own (lead decision).
-- Query text: at most 1,024 characters. The box stops accepting input at the limit. The core refuses a longer query, for example from a hostile saved search, with a QueryTooLong error. The current results stay unchanged, and the screen shows a short notice.
+- Query text: at most 1,024 characters. The box stops accepting input at the limit; on the web it takes a longer paste and the screen says that it is too long (WEB-01.12). The core refuses a longer query, for example from a hostile saved search, with a QueryTooLong error. The current results stay unchanged, and the screen shows a short notice.
 - Regular expressions run on an engine whose time grows linearly with the text length (no backtracking blow-up).
 - Compiled size and work: the bounds of LD-113, LD-116, LD-120, LD-122 and LD-123 (at most 256 KiB compiled, scaled down for long texts, one folding budget per query, one slow-engine budget per run). Nesting: at most 100 levels. A pattern over a limit counts as invalid.
 - Wildcard values compile under the same limits.
