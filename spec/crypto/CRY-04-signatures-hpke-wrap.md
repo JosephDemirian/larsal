@@ -64,6 +64,9 @@ CRY-04.2 **Field lists** (Larsal's own arrangement). Where a card says "the fiel
 | `sync-share-upload-v1` | an upload signature on a shared vault (Ed25519) | SHR-03.10 |
 | `sync-invite-v1` | the compare's `ctx` for an invite | SHR-03.7 |
 | `larsal-release-manifest-v1` | the signature on the web vault's release manifest (composite, Larsal's release key, CRY-05.20) | WEB-02.8 |
+| `sync-web-prf-input-v1` | the PRF input `P_in` (its SHA-256) | WEB-03.13, SYN-06.18 |
+| `sync-web-prf-key-v1` | HKDF info of `K_prf`, with the credential id | SYN-06.18 |
+| `sync-web-prf-blob-v1` | associated data of the PRF blob | SYN-06.18 |
 
 CRY-04.3 **Ed25519** (RFC 8032 section 5.1). Pure Ed25519: no prehash, no context. The private key is a 32-byte seed (section 5.1.5), the public key 32 bytes, a signature 64 bytes (section 5.1.6). Verification is strict (ed25519-dalek `verify_strict`): it refuses a signature whose S is not below the group order L (section 5.1.7), and refuses small-order public keys and R values. A public key that does not decode is `SignatureInvalid`.
 
