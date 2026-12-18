@@ -398,6 +398,7 @@ fn web03_2_t02_a_sign_in_names_this_servers_origin() {
             ("https://site-a.test", "site-a.test", 401),
             ("http://site-a.test:8443", "site-a.test", 401),
             ("https://site-a.test:8443/", "site-a.test", 401),
+            ("https://SITE-A.test:8443", "site-a.test", 401),
             (ORIGIN, "site-a.test", 200),
         ] {
             let call = Call {
@@ -494,18 +495,23 @@ fn web03_4_t04_challenge_kinds_and_lifetime() {
         // 299 s old and 301 s old, at the sign-in and at the claim.
         for (age, signs_in) in [(299, 200), (300, 401), (301, 401)] {
             set_clock(&site.s, T0);
-            let nonce = site.nonce().await;
+            let r = site.call("POST", CHALLENGE, "", b"").await;
+            let made = Challenge::read(&r.body).unwrap();
+            assert_eq!(made.expires, T0 + 300);
             set_clock(&site.s, T0 + age);
-            let r = site.sign_in(&p.sign_in(&get(nonce))).await;
+            let r = site.sign_in(&p.sign_in(&get(made.nonce))).await;
             assert_eq!(r.status, signs_in, "{age} s");
         }
-        set_clock(&site.s, T0);
-        let made = site.registration(&ask).await;
-        assert_eq!(made.expires, T0 + 300);
-        set_clock(&site.s, T0 + 301);
-        let new = Passkey::new(made.user_handle);
-        let r = site.claim(&ask, &new.claim(&create(made.challenge))).await;
-        r.assert_error(400, "bad_request");
+        let late = site.ask().await;
+        for (age, claims) in [(301, 400), (300, 400), (299, 201)] {
+            set_clock(&site.s, T0);
+            let made = site.registration(&late).await;
+            assert_eq!(made.expires, T0 + 300);
+            set_clock(&site.s, T0 + age);
+            let new = Passkey::new(made.user_handle);
+            let r = site.claim(&late, &new.claim(&create(made.challenge))).await;
+            assert_eq!(r.status, claims, "{age} s");
+        }
         // One that nobody used is gone when the next one opens after its 300 s;
         // that one is used twice, the first time with success.
         set_clock(&site.s, T0);
@@ -515,6 +521,25 @@ fn web03_4_t04_challenge_kinds_and_lifetime() {
         assert_eq!(site.open(), [2]);
         assert_eq!(site.sign_in(&record).await.status, 200);
         site.sign_in(&record).await.assert_unauthorized();
+
+        // Two people sign in at once, and two requests register: one challenge
+        // leaves the other, and each is used with success.
+        let both = [site.nonce().await, site.nonce().await];
+        assert_eq!(site.open(), [2, 2]);
+        for nonce in both {
+            assert_eq!(site.sign_in(&p.sign_in(&get(nonce))).await.status, 200);
+        }
+        let asks = [site.ask().await, site.ask().await];
+        let both = [
+            site.registration(&asks[0]).await,
+            site.registration(&asks[1]).await,
+        ];
+        assert_eq!(site.open(), [3, 3]);
+        for (ask, made) in asks.iter().zip(both) {
+            let new = Passkey::new(made.user_handle);
+            let r = site.claim(ask, &new.claim(&create(made.challenge))).await;
+            assert_eq!(r.status, 201, "{r:?}");
+        }
 
         // Two registration challenges: the first is replaced, and the claim
         // that names it uses up the second as well.
@@ -683,9 +708,10 @@ const CLAIMS: &[(&str, MakeClaim)] = &[
             ..with_id(p, &c, 1024)
         }
     }),
-    ("credential_id unlike the attested one", |p, c| WebClaim {
-        credential_id: [&p.credential_id[..31], &[0]].concat(),
-        ..p.claim(&c)
+    ("credential_id unlike the attested one", |p, c| {
+        let mut claim = p.claim(&c);
+        claim.credential_id[31] ^= 1;
+        claim
     }),
     ("AT clear", |p, c| {
         p.claim(&Call {
@@ -720,6 +746,7 @@ fn web03_5_t05_registration_checks() {
     block_on(async {
         let site = Site::new().await;
         let (known, _) = site.browser().await;
+        let (_, sealed) = site.pending().await;
         let claimed = {
             let ask = site.ask().await;
             let made = site.registration(&ask).await;
@@ -750,14 +777,15 @@ fn web03_5_t05_registration_checks() {
             assert_eq!(site.open(), [3], "{length}");
             assert_eq!(values(&site.s, &["challenges"]), before, "{length}");
         }
-        // In use: a browser's credential id, an open claim's, a browser's key
-        // and a Mac's.
+        // In use: a browser's credential id, an open claim's, a browser's key,
+        // a Mac's and that of a browser that has not confirmed yet.
         let mac: [u8; 65] = site.mac.key.public().try_into().unwrap();
         for (id, key) in [
             (Some(&known.credential_id), None),
             (Some(&claimed.credential_id), None),
             (None, Some(known.public_key())),
             (None, Some(mac)),
+            (None, Some(sealed.public_key())),
         ] {
             let made = site.registration(&ask).await;
             let mut p = Passkey::new(made.user_handle);
@@ -788,9 +816,19 @@ fn web03_5_t05_registration_checks() {
             assert_eq!(r.status, 204, "{r:?}");
             let row = device_row(&site.s, &p.public_key());
             let of = |name: &str| row.iter().find(|(n, _)| n == name).unwrap().1.clone();
-            assert_eq!(of("credential_id"), Value::Blob(p.credential_id));
+            assert_eq!(of("credential_id"), Value::Blob(p.credential_id.clone()));
             let counted = ["sign_count", "backup_eligible", "backup_state"].map(of);
             assert_eq!(counted, stored.map(Value::Integer));
+            // BE is for the passkey's life: the other value is refused.
+            for (be, status) in [(backup ^ BE, 401), (backup, 200)] {
+                let call = Call {
+                    flags: UP | UV | be,
+                    count: 8,
+                    ..get(site.nonce().await)
+                };
+                let r = site.sign_in(&p.sign_in(&call)).await;
+                assert_eq!(r.status, status, "{be}");
+            }
         }
     });
 }
@@ -837,6 +875,57 @@ fn web03_5_t05_the_published_vector_is_refused_for_user_verification() {
         verified.attestation_object[flags] |= UV;
         open();
         assert_eq!(site.claim(&ask, &verified).await.status, 201);
+    });
+}
+
+/// WEB-03 T06: the one published assertion with UV set (section 16.6, the
+/// very long credential id) signs in with its own bytes, once the claim of
+/// its registration, the UV bit set as above, has passed and E has sealed it.
+#[test]
+fn web03_6_t06_a_published_assertion_signs_in() {
+    let text = include_str!("../../larsal-proto/testdata/webauthn-l3-vectors.txt");
+    let vector = text.split("[16.6 ").nth(1).unwrap();
+    let value = |name: &str| {
+        let line = vector.lines().find(|l| l.starts_with(name)).unwrap();
+        unhex(line.split(" = ").nth(1).unwrap())
+    };
+    let nonce = |name: &str| -> [u8; 32] { value(name).try_into().unwrap() };
+    let mut object = value("registration.attestationObject");
+    let flags = 31 + 32;
+    assert_eq!(object[flags], UP | BE | AT);
+    object[flags] |= UV;
+    let claim = WebClaim {
+        device_name: "Browser".to_owned(),
+        credential_id: value("registration.credential_id"),
+        client_data_json: value("registration.clientDataJSON"),
+        attestation_object: object,
+    };
+    block_on(async {
+        let site = Site::at("https://example.org", Config::default()).await;
+        let seams = site.s.seams.as_ref().unwrap();
+        let ask = site.ask().await;
+        let (challenge, handle) = (nonce("registration.challenge"), [9; 64]);
+        seams
+            .open_challenge(&challenge, Some((ask.id, handle)))
+            .unwrap();
+        assert_eq!(site.claim(&ask, &claim).await.status, 201);
+        let path = format!("/v1/approvals/{}", ask.id);
+        let r = site.call("GET", &path, &site.s.auth, b"").await;
+        let key = ApprovalState::read(&r.body).unwrap().device_public_key;
+        let key = key.unwrap();
+        assert_eq!(site.seal(&ask, &key, &key).await.status, 204);
+        let nonce = nonce("authentication.challenge");
+        seams.open_challenge(&nonce, None).unwrap();
+        let record = WebSignIn {
+            nonce,
+            credential_id: claim.credential_id,
+            client_data_json: value("authentication.clientDataJSON"),
+            authenticator_data: value("authentication.authenticatorData"),
+            signature: value("authentication.signature"),
+            user_handle: Some(handle),
+        };
+        let r = site.sign_in(&record).await;
+        assert_eq!(r.status, 200, "{r:?}");
     });
 }
 

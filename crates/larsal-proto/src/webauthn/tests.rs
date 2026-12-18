@@ -234,6 +234,18 @@ fn web03_5_other_attestation_objects_are_refused() {
         ("another order", "a36761747453746d74a063666d74646e6f6e65"),
         ("a byte string", "a343666d74646e6f6e656761747453746d74a0"),
         (
+            "another first name",
+            "a363666d78646e6f6e656761747453746d74a0",
+        ),
+        (
+            "another second name",
+            "a363666d74646e6f6e656761747453746d78a0",
+        ),
+        (
+            "a head for four members",
+            "a463666d74646e6f6e656761747453746d74a0",
+        ),
+        (
             "a fourth member",
             "a463666d74646e6f6e656761747453746d74a061610063",
         ),
@@ -245,6 +257,10 @@ fn web03_5_other_attestation_objects_are_refused() {
     ] {
         refused(&map(&hex(head)), why);
     }
+    let mut other = object.clone();
+    let at = object.windows(8).position(|w| w == b"authData").unwrap();
+    other[at] = b'A';
+    refused(&other, "another third name");
 
     let id = "0020f91f391db4c9b2fde0ea70189cba3fb63f579ba6122b33ad94ff3ec330084be4";
     let with_id = |len: usize| {
@@ -298,10 +314,16 @@ fn web03_5_extension_data_is_read_past_in_its_one_form() {
         ("hmac-secret", format!("a16b{}f5", "686d61632d736563726574")),
         ("prf", "a163707266a167656e61626c6564f5".to_owned()),
         ("integers", "a3000a1818382018641904d2".to_owned()),
+        ("24 before -1", "a21818002000".to_owned()),
+        ("the shorter list", "a28300000000821818181800".to_owned()),
         ("floats", "a26161f93e006162fb3ff199999999999a".to_owned()),
         ("a simple value", "a16161f820".to_owned()),
         ("bytes and text", "a24161430102036162623a29".to_owned()),
         ("8 levels", nested(8)),
+        (
+            "a number before a shorter text",
+            "a21903e800616100".to_owned(),
+        ),
     ] {
         assert!(with(&good), "{what}");
     }
@@ -315,9 +337,13 @@ fn web03_5_extension_data_is_read_past_in_its_one_form() {
         ("a longer key first", "a262616100616201".to_owned()),
         ("the later key first", "a2616200616101".to_owned()),
         ("text before bytes", "a2616100416101".to_owned()),
+        ("-1 before 24", "a22000181800".to_owned()),
+        ("the longer list", "a28218181818008300000000".to_owned()),
         ("a long head", "b8016161f5".to_owned()),
         ("a long integer", "a161611817".to_owned()),
         ("a longer integer", "a161611900ff".to_owned()),
+        ("one of 4 bytes", "a161611a0000ffff".to_owned()),
+        ("one of 8 bytes", "a161611b00000000ffffffff".to_owned()),
         ("a long length", "a1780161f5".to_owned()),
         ("an indefinite map", "bf6161f5ff".to_owned()),
         ("an indefinite text", "a161617f6161ff".to_owned()),
