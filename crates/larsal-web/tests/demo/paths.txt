@@ -56,6 +56,11 @@ seal_open      | account identity-key passkey seal                    | recovery
 kit_read       | account identity-key passkey kit                     | compare_code seal_open device_sign prf_keep prf_open prf_wrap
 recovery_sign  | account identity-key passkey kit-signed              | compare_code seal_open device_sign prf_keep prf_open prf_wrap
 account_unlock | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock prf_open prf_wrap
+kit_read       | account identity-key passkey kit may-sign account-secret | compare_code seal_open prf_open prf_wrap
+account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+kit_read       | account identity-key passkey kit                     | compare_code seal_open device_sign prf_keep prf_open prf_wrap
+recovery_sign  | account identity-key passkey kit-signed              | compare_code seal_open device_sign prf_keep prf_open prf_wrap
+account_unlock | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock prf_open prf_wrap
 signin_key     | account identity-key passkey may-sign                | recovery_sign compare_code seal_open account_unlock prf_keep prf_open prf_wrap
 lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
 
