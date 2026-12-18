@@ -7,7 +7,8 @@
 //!
 //! A PUT, in this order: no `Content-Length` (none, or a chunked body)
 //! gets 411; then the precondition (428 or 400,
-//! [`routes::put_precondition`]); then `Upload-Signature` (SYN-01.7): none,
+//! [`routes::put_precondition`]); a browser's session that asks for a new
+//! vault gets 403 (WEB-04.11); then `Upload-Signature` (SYN-01.7): none,
 //! or one that is not 4,498 base64url characters, gets 400 before the store
 //! is asked; then a cheap look at the current version, so a stale upload
 //! gets 412 before one body byte is read; then the body streams into a temp
@@ -25,7 +26,7 @@
 use crate::Error;
 use crate::blobs::Blobs;
 use crate::http::{Body, blocking, error, failed, reply};
-use crate::store::{self, Cas, Signed};
+use crate::store::{self, Caller, Cas, Signed};
 use http_body_util::{BodyExt, Either};
 use hyper::body::{Body as _, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -119,9 +120,10 @@ pub(crate) async fn put(
     headers: &HeaderMap,
     body: &mut Incoming,
     id: VaultId,
-    account: AccountId,
+    caller: Caller,
     blobs: &Arc<Blobs>,
 ) -> Response<Body> {
+    let account = caller.account;
     // 411 first: without the preconditions the reply would be 411 too
     // (RFC 9110 section 13.2.1). hyper reads a request with neither header
     // as a body of 0 bytes (RFC 9112 section 6.3), so the header itself
@@ -148,6 +150,10 @@ pub(crate) async fn put(
             return error(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
         }
     };
+    // WEB-04.11: a browser makes no vault.
+    if caller.browser && matches!(want, Precondition::Create) {
+        return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
     // SYN-01.7: read before the store is asked; a field that does not read
     // is refused like a missing one.
     let sig_name = HeaderName::from_static(UPLOAD_SIGNATURE);

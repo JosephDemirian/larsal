@@ -10,7 +10,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use super::super::{lock, vault_open, vault_tree};
+use super::super::{change, lock, vault_open, vault_tree};
 use super::*;
 use larsal_proto::compare::Responder;
 use larsal_proto::limits::{MAX_JSON, MAX_WRAP};
@@ -48,9 +48,11 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
     let Session {
         account,
         vault,
+        change,
         ratings,
         signin,
         ceiling,
+        refused_mib,
         #[cfg(feature = "selftest")]
             kept: _,
     } = s;
@@ -59,7 +61,7 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
         asked,
         compared,
         locked,
-        signer,
+        may_sign,
         secret,
     } = signin;
     let request = |r: &Request| {
@@ -73,15 +75,21 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
         [&ids, &device[..], seed.expose()].concat()
     };
     let mut out = vec![("ceiling", ceiling.to_be_bytes().to_vec())];
+    if let Some(mib) = refused_mib {
+        out.push(("refused-mib", mib.to_be_bytes().to_vec()));
+    }
     if let Some(Account {
         id,
         identity_public,
         kem_seed,
+        identity,
     }) = account
     {
         let bytes = [id.as_bytes(), &identity_public[..], kem_seed.expose()].concat();
         out.push(("account", bytes));
+        out.push(("identity-key", identity.expose().to_vec()));
     }
+    out.extend(change.kept().map(|name| (name, Vec::new())));
     if vault.is_some() {
         out.push(("vault", Vec::new()));
     }
@@ -120,10 +128,11 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
         };
         out.push((name, [account.as_bytes(), secret.expose(), from].concat()));
     }
-    for (name, value) in [("identity-key", signer), ("account-secret", secret)] {
-        if let Some(value) = value {
-            out.push((name, value.expose().to_vec()));
-        }
+    if *may_sign {
+        out.push(("may-sign", Vec::new()));
+    }
+    if let Some(secret) = secret {
+        out.push(("account-secret", secret.expose().to_vec()));
     }
     out
 }
@@ -139,7 +148,7 @@ fn twin(s: &Session) -> Session {
         asked,
         compared,
         locked,
-        signer,
+        may_sign,
         secret,
     } = &s.signin;
     Session {
@@ -147,6 +156,7 @@ fn twin(s: &Session) -> Session {
             id: a.id,
             identity_public: a.identity_public.clone(),
             kem_seed: copy(&a.kem_seed),
+            identity: copy(&a.identity),
         }),
         signin: Signin {
             passkey: passkey.clone(),
@@ -173,7 +183,7 @@ fn twin(s: &Session) -> Session {
                     },
                 },
             }),
-            signer: signer.as_ref().map(copy),
+            may_sign: *may_sign,
             secret: secret.as_ref().map(copy),
         },
         ..Session::default()
@@ -384,7 +394,7 @@ fn e20_s7_web01_3_lock_drops_every_value() {
     let asked = page.s.signin.asked.take();
     page.steps(&["compare_commit", "compare_code", "kit_read"]);
     (page.s.signin.asked, page.s.ceiling) = (asked, 1);
-    let every = "account passkey asked compared kit identity-key account-secret";
+    let every = "account identity-key passkey asked compared kit may-sign account-secret";
     assert_eq!(names(&page.s).join(" "), every);
     assert!(lock(&mut page.s, &[]).unwrap().is_none());
     assert!(kept(&page.s) == kept(&Session::default()));
@@ -411,6 +421,19 @@ fn e20_s7_web01_7_the_unlock_gives_the_session_its_account() {
     assert_eq!(account.id, demo.id);
     assert_eq!(account.identity_public, demo.keys.identity_public_key());
     assert_eq!(account.kem_seed.expose(), demo.keys.kem_seed().expose());
+}
+
+/// WEB-04.10: an open vault and its editor go when an account signs in.
+#[test]
+fn web04_t13_an_unlock_closes_what_was_open() {
+    let mut page = Page::new();
+    page.steps(&["kit_read"]);
+    page.s.vault = change::tests::session(&change::tests::demo()).vault;
+    change::new_draft(&mut page.s, &[]).unwrap();
+    assert_eq!(page.s.change.kept().collect::<Vec<_>>(), ["doing"]);
+    page.steps(&["account_unlock"]);
+    assert!(page.s.vault.is_none());
+    assert_eq!(page.s.change.kept().count(), 0);
 }
 
 /// The replies of WEB-01.3's table, as WEB-01.4's fields where there is more
@@ -468,12 +491,13 @@ fn e20_s7_replies_and_signatures_are_what_the_server_checks() {
         assert!(pq::composite_verify(demo.keys.identity_public_key(), &message, half).is_err());
     }
 
-    // For the unlocked account only; that refusal wipes the identity key too.
+    // For the unlocked account only; that refusal counts as the one run.
     page.steps(&["kit_read", "recovery_sign", "account_unlock"]);
     let [other, registration] = [demo::new_id(), page.registration].map(|id| id.to_string());
     let other = input(&[other.as_bytes(), registration.as_bytes()]);
     assert_eq!(page.call("device_sign", &other), Err(1));
-    assert!(!names(&page.s).contains(&"identity-key"));
+    assert!(!names(&page.s).contains(&"may-sign"));
+    assert!(names(&page.s).contains(&"identity-key"));
 }
 
 /// `recovery_sign` signs for the kit's own account and the one text a browser
@@ -683,7 +707,8 @@ fn e20_s7_web01_3_a_wrong_password_changes_nothing() {
         page.steps(&["account_unlock"]);
         let add = steps.contains(&"recovery_sign");
         let kept = names(&page.s);
-        assert_eq!(kept.contains(&"identity-key"), add, "{steps:?}");
+        assert!(kept.contains(&"identity-key"), "{steps:?}");
+        assert_eq!(kept.contains(&"may-sign"), add, "{steps:?}");
         assert_eq!(kept.contains(&"account-secret"), add, "{steps:?}");
     }
 }
@@ -884,7 +909,7 @@ fn e20_s7_web01_4_hostile_input_is_status_1_and_keeps_no_secret() {
             let secret = match op {
                 // The unlock of the kit's add is not what this call uses.
                 "signin_key" => &["kit", "account-secret"][..],
-                "device_sign" => &["identity-key"],
+                "device_sign" => &["may-sign"],
                 _ => &["kit", "kit-signed", "seal", "asked", "compared"],
             };
             assert!(!left.iter().any(|k| secret.contains(k)), "{op}: {left:?}");

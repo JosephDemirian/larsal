@@ -1170,7 +1170,7 @@ fn answers(route: Route) -> [Want; 8] {
         Route::Health => [OK; 8],
         Route::Vaults => [B, B, B, B, OK, F, OK, F],
         Route::VaultGet(_) => [B, B, B, B, NONE, F, NONE, F],
-        Route::VaultPut(_) => [B, B, B, B, PRE, F, F, F],
+        Route::VaultPut(_) => [B, B, B, B, PRE, F, PRE, F],
         Route::Accounts => [BAD; 8],
         Route::Challenge => [BAD; 8],
         Route::SignIn => [BAD; 8],

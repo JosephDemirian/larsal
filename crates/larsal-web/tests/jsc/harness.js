@@ -12,6 +12,13 @@
 //             sign-in by the kit: every call of browse.json gives the native
 //             operation's status and bytes, FEA-01's queries among them; what
 //             a value leaves in memory; the times on 10,000 entries.
+//   edit      E20-S10's eight operations on the release vault.wasm: one visit
+//             that edits, deletes and adds, call by call as visit.json has it
+//             from the native operations (WEB-04 T12); where the kept secrets
+//             lie (T13); the times and the memory of a save and of a merge;
+//             an edit 500 groups down and the stack it takes. Its SEALED line
+//             (each file sealed, each hash a reply gave) is for the native
+//             check.
 //   selftest  the jsc build: known answers, the listing against the native
 //             one entry by entry, vault_open's statuses, a failing random
 //             import, T26's values, T27c's residue and T27d's depth.
@@ -20,7 +27,8 @@
 //             T26; R2-1's table of the exports that draw, each with a
 //             failing random import; T27c and T27d).
 //   t10cap    R2-2: WEB-01 T10's test build, linked with a 192 MiB memory
-//             maximum, under the default 256 MiB ceiling.
+//             maximum, under the default 256 MiB ceiling; and E20-S10's
+//             status 10 with less and less memory left.
 //   nowipe    a private copy built without the wipe: T27c finds K, and
 //             T27d's depths of the work itself.
 //   sweep     the Argon2 ceiling: one open per vault named in args, each in a
@@ -163,10 +171,11 @@ function call(name, list) {
 }
 
 // ---- the account and the vaults of the fixtures ---------------------------
+const accountFields = (a) => [a.id, unhex(a.identity_public), unhex(a.kem_seed), unhex(a.identity)];
 function setAccount(ceiling) {
     const a = json("account.json");
     nowMs = a.now_ms;
-    check(call("st_account", [a.id, unhex(a.identity_public), unhex(a.kem_seed)]).status === 0, "st_account");
+    check(call("st_account", accountFields(a)).status === 0, "st_account");
     if (ceiling !== undefined) {
         const c = new Uint8Array(8);
         new DataView(c.buffer).setBigUint64(0, BigInt(ceiling));
@@ -185,15 +194,17 @@ function openInput(name, password) {
 
 // ---- abi ------------------------------------------------------------------
 const RELEASE_IMPORTS = ["larsal.now_ms:function", "larsal.random:function", "larsal.zone_offset:function"];
-// WEB-01.3's fixed exports and the operations of E20-S3, E20-S7 and E20-S8b
-// (the rest of the table comes with E20-S9).
+// WEB-01.3's fixed exports and the operations of E20-S3, E20-S7, E20-S8b and
+// E20-S10 (the rest of the table comes with E20-S9).
 const RELEASE_EXPORTS = ["alloc:function", "free:function", "lock:function", "memory:memory",
     "reply_free:function", "reply_len:function", "reply_ptr:function", "vault_open:function",
     "vault_tree:function"].concat(["account_unlock:function", "compare_code:function",
     "compare_commit:function", "device_sign:function", "kit_read:function", "passkey_key:function",
     "recovery_sign:function", "seal_open:function", "signin_key:function"]).concat([
     "vault_search:function", "entry_detail:function", "entry_value:function",
-    "otp_code:function"]).sort();
+    "otp_code:function"]).concat(["entry_draft:function", "new_draft:function", "delete_ask:function",
+    "change_make:function", "change_seal:function", "vault_update:function", "change_done:function",
+    "change_drop:function"]).sort();
 
 function abi() {
     const im = WebAssembly.Module.imports(module).map((i) => i.module + "." + i.name + ":" + i.kind).sort();
@@ -205,7 +216,10 @@ function abi() {
     fresh();
     check(call("vault_tree", null).status === 7, "vault_tree with no open vault: 7");
     check(call("vault_open", ["a"]).status === 7, "vault_open with no account (no account_unlock yet): 7");
-    for (const [op, input] of [["vault_search", ["a"]], ["entry_detail", ["0".repeat(32)]], ["entry_value", ["0".repeat(32), "Password"]], ["otp_code", ["0".repeat(32)]]]) {
+    const none = "0".repeat(32);
+    for (const [op, input] of [["vault_search", ["a"]], ["entry_detail", [none]], ["entry_value", [none, "Password"]], ["otp_code", [none]],
+        ["entry_draft", [none]], ["new_draft", null], ["delete_ask", [none]], ["change_make", ["edit", none]], ["change_seal", null],
+        ["vault_update", ["a", "\"1\"", "a", none]], ["change_done", ["\"2\""]], ["change_drop", null]]) {
         check(call(op, input).status === 7, op + " with no open vault: 7");
     }
     check(call("lock", null).status === 0, "lock: 0");
@@ -219,7 +233,7 @@ function abi() {
     check(fns.every((n) => n in EXPORT_DRAWS), "e20_s3_r2_1 every release export is in the table of drawing exports");
     const drawing = fns.filter((n) => EXPORT_DRAWS[n]).sort();
     for (const n of drawing) print("DRAWS " + n + ": " + EXPORT_DRAWS[n]);
-    check(JSON.stringify(drawing) === JSON.stringify(["account_unlock", "compare_commit", "device_sign", "vault_open"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
+    check(JSON.stringify(drawing) === JSON.stringify(["account_unlock", "change_make", "change_seal", "compare_commit", "device_sign", "new_draft", "vault_open", "vault_update"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
 }
 
 // ---- known answers -----------------------------------------------------------
@@ -347,9 +361,10 @@ function listing(name, start = () => { fresh(); setAccount(); }) {
         if (hit) { found++; print("  found a " + kind + " value in a reply (demo data): " + val.slice(0, 64)); }
     }
     check(found === 0, name + ": T26 none of " + (v.secrets.length - alsoShown) + " protected, passkey, one-time password or attachment values (raw, hex, base64) in vault_open's or vault_tree's reply (" + alsoShown + " more are also shown text of the listing)");
-    // The master password is nowhere in wasm memory after the open (its
-    // input buffer and every copy wiped).
-    check(count(memory(), utf8(v.password)) === 0, name + ": the master password is not in memory.buffer after vault_open");
+    // The master password is in wasm memory once after the open, in the open
+    // vault's credentials (WEB-04.10): its input buffer and every other copy are
+    // wiped. Mode edit shows that a lock wipes that one too.
+    check(count(memory(), utf8(v.password)) === 1, name + ": the master password is in memory.buffer once after vault_open");
     return got;
 }
 
@@ -396,6 +411,7 @@ function statuses() {
 // function export of the module is here: the path that draws, or null for
 // one that never draws. `failingRandom` asserts the table both ways.
 const READ_PATH = "ops::vault_open -> larsal_format::open -> document::read: fresh_id (read.rs:719, random::uuid_v4) at read.rs:1292 (a custom icon id seen before), read.rs:1499 (a group with the zero id) and read.rs:1563 (an entry with the zero id); resolve_bins at read.rs:1937 (two attachments of one name, other contents): random::bytes(4)";
+const NEW_ID = "larsal_core::edit::new_entry -> random::uuid_v4: random::bytes(16)";
 const SEAL_PATH = "pq::seal -> public_key: bridge::Secret::generate (random::bytes(32), the X25519 check of the key), then seal_with: random::bytes(64)";
 const EXPORT_DRAWS = {
     // WEB-01.3's fixed exports and E20-S3's operations (release and jsc).
@@ -412,6 +428,12 @@ const EXPORT_DRAWS = {
     device_sign: "ops::signin::device_sign -> pq::composite_sign -> sign_with: random::bytes(32)",
     // E20-S8b's operations.
     vault_search: null, entry_detail: null, entry_value: null, otp_code: null,
+    // E20-S10's operations.
+    entry_draft: null, delete_ask: null, change_done: null, change_drop: null,
+    new_draft: "ops::change::new_draft -> " + NEW_ID,
+    change_make: "ops::change::change_make -> Editor::add -> " + NEW_ID + " (the editor's own id takes its place); Question::make -> recycle::delete_entries, a vault's first bin: random::bytes(16)",
+    change_seal: "ops::change::change_seal -> larsal_format::save: the header's and the document's random values; then pq::composite_sign -> sign_with: random::bytes(32)",
+    vault_update: READ_PATH.replace("vault_open -> larsal_format", "change::vault_update -> unsealed -> larsal_format"),
     // The jsc build's seams (selftest.rs).
     st_account: null, st_ceiling: null, st_crypto_selftest: null, st_ed25519: null, st_gcm: null,
     st_xwing_public: null, st_bits: null,
@@ -463,6 +485,13 @@ function exportCases() {
         setup("vault_open", openInput(name).input)();
         return [JSON.parse(text(call("vault_tree", null).reply)).entries.find(pick).id, ...rest];
     };
+    // The open control vault, after the calls of `ops`; its one entry is `first`.
+    const first = "02".repeat(16);
+    const opened = (...ops) => () => {
+        setup("vault_open", openInput("draw-none").input)();
+        for (const [op, input] of ops) if (call(op, Array.isArray(input) || input === null ? input : [input]).status !== 0) throw new Error("setup " + op);
+    };
+    const EDITED = [["entry_draft", first], ["change_make", ["edit", first, "Title", "x"]]];
     return {
         alloc: [["alloc(16)", none, fixed(() => ex().free(ex().alloc(16), 16)), []]],
         free: [["free(alloc(16))", none, fixed(() => ex().free(ex().alloc(16), 16)), []]],
@@ -476,6 +505,18 @@ function exportCases() {
         entry_detail: [["after an open", entry("draw-none", () => true), undefined, []]],
         entry_value: [["a password", entry("personal", () => true, "Password"), undefined, []]],
         otp_code: [["an entry with a code", entry("personal", (e) => e.code), undefined, []]],
+        entry_draft: [["after an open", entry("draw-none", () => true), undefined, []]],
+        new_draft: [["after an open", opened(), null, [16], ["change_make", ["new", ROOT_ID]]]],
+        delete_ask: [["after an open", entry("draw-none", () => true), undefined, []]],
+        change_make: [
+            ["an edit", opened(["entry_draft", first]), ["edit", first, "Title", "x"], []],
+            ["a new entry", opened(["new_draft", null]), ["new", ROOT_ID, "Title", "x"], [16], ["change_seal", null]],
+            ["a delete into the vault's first bin", opened(["delete_ask", first]), ["delete", first], [16], ["change_seal", null]]],
+        change_seal: [["after an edit", opened(...EDITED), null, SAVE_DRAWS, ["change_done", ["\"2\""]]]],
+        change_done: [["after change_seal", opened(...EDITED, ["change_seal", null]), ["\"2\""], []]],
+        change_drop: [["after an edit", opened(...EDITED), null, []]],
+        vault_update: [["the version it holds", opened(), copyInput("draw-none"), []],
+            ["a newer copy with an entry of the zero id", opened(), copyInput("draw-update"), [16]]],
         kit_read: [["the demo kit", none, opInput("kit_read"), []]],
         recovery_sign: [["after kit_read", after("kit_read"), opInput("recovery_sign"), []]],
         passkey_key: [["vector 16.2", none, opInput("passkey_key"), []]],
@@ -485,7 +526,7 @@ function exportCases() {
         seal_open: [["the request's seal", after(...COMPARED), opInput("seal_open"), []]],
         account_unlock: [["after kit_read", after("kit_read"), opInput("account_unlock"), [32, 32], ["account_unlock", opInput("account_unlock")]]],
         device_sign: [["in the kit's add", after(...KITS_ADD.slice(0, 4)), opInput("device_sign"), [32], ["device_sign", opInput("device_sign")]]],
-        st_account: [["the account again", none, [a.id, unhex(a.identity_public), unhex(a.kem_seed)], []]],
+        st_account: [["the account again", none, accountFields(a), []]],
         st_ceiling: [["256 MiB", none, [new Uint8Array([0, 0, 0, 0, 0x10, 0, 0, 0])], []]],
         st_crypto_selftest: [["the known answers", none, null, []]],
         st_ed25519: [["RFC 8032 vector 1", none, [unhex(RFC8032[0][0]), new Uint8Array(0)], []]],
@@ -508,6 +549,27 @@ function exportCases() {
     };
 }
 
+const ROOT_ID = "01".repeat(16);
+// What change_seal draws, call by call: larsal-format's save (the key
+// derivation's salt, the master seed, the cipher's nonce, the inner stream's key,
+// the padding's length, the padding), then the signature. A pair is a range.
+const SAVE_DRAWS = [32, 32, 16, 64, 4, [64, 511], 32];
+const sameDraws = (got, want) => got.length === want.length && got.every((n, i) => Array.isArray(want[i]) ? n >= want[i][0] && n <= want[i][1] : n === want[i]);
+// The key derivation's salt in a version 4 file's header: the 32 bytes of its
+// parameters' entry "S" (type 0x42, the name's length, "S", the value's).
+function kdfSalt(bytes) {
+    const mark = [0x42, 1, 0, 0, 0, 0x53, 32, 0, 0, 0];
+    for (let i = 0; i + mark.length + 32 <= bytes.length; i++) {
+        if (mark.every((x, j) => bytes[i + j] === x)) return bytes.slice(i + mark.length, i + mark.length + 32);
+    }
+    throw new Error("no salt in the header");
+}
+// The server's copy `name` as vault_update takes it.
+function copyInput(name) {
+    const v = json(name + ".json");
+    return [file(name + ".vault"), v.etag, v.signature, v.signer];
+}
+
 // One case in a fresh instance with the demo account: its setup with the
 // working import, then the call with the import working or failing (and a
 // scripted draw first, if given). Gives the status, the reply and the import
@@ -518,7 +580,7 @@ function runCase(name, [, setup, input], fail, scripted) {
     nowMs = a.now_ms;
     rng.fail = false;
     rng.queue.length = 0;
-    if (call("st_account", [a.id, unhex(a.identity_public), unhex(a.kem_seed)]).status !== 0) throw new Error("st_account");
+    if (call("st_account", accountFields(a)).status !== 0) throw new Error("st_account");
     const made = setup();
     const list = input === undefined ? made : input;
     if (scripted) rng.queue.push(scripted);
@@ -550,7 +612,7 @@ function failingRandom() {
             const [what, , , lens, keptCheck] = c;
             const ok = runCase(name, c, false);
             drew = drew || ok.lens.length > 0;
-            check(ok.status === 0 && JSON.stringify(ok.lens) === JSON.stringify(lens), "e20_s3_r2_1 " + name + " (" + what + "), import working: status " + ok.status + ", import calls " + JSON.stringify(ok.lens) + " (want 0, " + JSON.stringify(lens) + ")");
+            check(ok.status === 0 && sameDraws(ok.lens, lens), "e20_s3_r2_1 " + name + " (" + what + "), import working: status " + ok.status + ", import calls " + JSON.stringify(ok.lens) + " (want 0, " + JSON.stringify(lens) + ")");
             const bad = runCase(name, c, true);
             if (ok.lens.length > 0) {
                 let keptOk = true;
@@ -579,6 +641,13 @@ function failingRandom() {
         const after = call("vault_tree", null);
         check(bad.status === 7 && bad.reply === null && after.status === 7 && after.reply === null && count(memory(), zeros) === 0, "e20_s3_r2_1 vault_open " + name + ", import failing: status " + bad.status + ", no reply, vault_tree after it " + after.status + " (no vault kept), no zero-made value (" + hex(zeros) + ") in memory");
     }
+    // LD-92: a save whose drawn salt is the one in the open file's header would
+    // make the key the vault opened with; larsal-format refuses it, so
+    // change_seal gives 7 and no reply, and with the next draw it seals.
+    const salt = kdfSalt(file("draw-none.vault"));
+    const same = runCase("change_seal", cases.change_seal[0], false, salt);
+    const next = call("change_seal", null);
+    check(same.status === 7 && same.reply === null && next.status === 0 && next.reply !== null, "web04_ld92 change_seal with the open file's salt drawn again (" + hex(salt.slice(0, 8)) + "...): status " + same.status + ", " + (same.reply === null ? "no reply" : "a reply") + "; with another salt: status " + next.status);
     // The largest call: 65,536, never more (B16), on a draw of 3 MiB.
     fresh();
     rng.lens.length = 0;
@@ -703,7 +772,7 @@ function t10cap() {
     let r;
     try { r = call("vault_open", openInput("t10-256m").input); } catch (e) { r = { status: "trap: " + e, reply: null }; }
     const after = inst.exports.memory.buffer.byteLength;
-    check(r.status === 4 && r.reply === null, "e20_s3_r2_2 t10-256m (Argon2id 256 MiB) under the 192 MiB maximum and the default 256 MiB ceiling: status " + r.status + " (want 4, TOO-COSTLY), no trap, no reply");
+    check(r.status === 4 && r.reply !== null && text(r.reply) === "256", "e20_s3_r2_2 t10-256m (Argon2id 256 MiB) under the 192 MiB maximum and the default 256 MiB ceiling: status " + r.status + " (want 4, TOO-COSTLY), no trap, and the reply is its MiB: " + (r.reply && text(r.reply)));
     check(after === before, "e20_s3_r2_2 memory not grown past what it was: " + before + " -> " + after + " bytes");
     // T10's "no lock": the refusal keeps the session, so the same account
     // (no new st_account) opens the 64 MiB demo vault next.
@@ -947,7 +1016,9 @@ function records() {
         // The Argon2id run takes 64 MiB: none before the version is read.
         if (want === 5 || want === 0) check(want ? grown === 0 : grown >= 1 << 26, when + (want ? ": no Argon2id run" : ": one Argon2id run"));
         const passkeys = i ? "passkey" : "";
-        residue(want === 0 ? "account " + passkeys : want === 2 ? keeps : passkeys, when);
+        // The account keeps the blob's identity key, which here is not the demo's.
+        const identity = what === "another identity key in the blob too" ? "" : "identity-key ";
+        residue(want === 0 ? "account " + identity + passkeys : want === 2 ? keeps : passkeys, when);
         if (want === 2) check(step("account_unlock").status === 0, when + ": then the account's record opens");
         else check(step("account_unlock").status === 7, when + ": then 7");
         check(step("device_sign").status === 7, when + ": device_sign gives 7");
@@ -1014,12 +1085,12 @@ const HOSTILE = [
     ["kit_read", ["kit_read"], ""],
     ["recovery_sign", ["kit_read"], ""],
     ["passkey_key", [], ""],
-    ["signin_key", KITS_ADD.slice(0, 5), "account passkey"],
+    ["signin_key", KITS_ADD.slice(0, 5), "account identity-key passkey"],
     ["compare_commit", COMPARED, "passkey"],
     ["compare_code", COMPARED.slice(0, 2), "passkey"],
     ["seal_open", COMPARED, "passkey"],
     ["account_unlock", ["kit_read"], ""],
-    ["device_sign", KITS_ADD.slice(0, 4), "account passkey account-secret"],
+    ["device_sign", KITS_ADD.slice(0, 4), "account identity-key passkey account-secret"],
 ];
 function hostile() {
     const marker = new Uint8Array(32).map((_, i) => (i * 91 + 0x6d) & 0xff);
@@ -1069,7 +1140,7 @@ function noRandom() {
     for (const [op, before, draws, keeps, next] of [
         ["compare_commit", ["passkey_key"], 2, "passkey", "compare_code"],
         ["account_unlock", ["kit_read"], 2, "", "account_unlock"],
-        ["device_sign", KITS_ADD.slice(0, 4), 1, "account passkey account-secret", "device_sign"],
+        ["device_sign", KITS_ADD.slice(0, 4), 1, "account identity-key passkey account-secret", "device_sign"],
     ]) {
         steps(before);
         rng.lens.length = 0;
@@ -1354,23 +1425,323 @@ function browseTimes(signIn) {
     check(r.status === 0 && took.length > 1 && hex(r.reply) === hex(whole.reply) && !JSON.parse(text(r.reply)).more, "e20_s8b is:weak comes in " + took.length + " calls, the longest " + Math.max(...took) + " ms, and ends as one call that rates nothing does");
 }
 
+// ---- E20-S10 part 1: one change and its save (WEB-04) --------------------------
+// Mode edit, on the release vault.wasm: no seam. visit.json (tests/web_open.rs)
+// holds an account and the calls of one visit, each with the status and the
+// reply the same operation gave natively on the same vault.
+function split(reply) {
+    const out = [], view = new DataView(reply.buffer, reply.byteOffset, reply.length);
+    for (let at = 0; at < reply.length;) {
+        const len = view.getUint32(at);
+        out.push(reply.slice(at + 4, at + 4 + len));
+        at += 4 + len;
+    }
+    return out;
+}
+const editSignIn = () => {
+    demo = json("visit.json");
+    steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+};
+// Runs the visit's calls in the open vault; `f` takes each one's call, and
+// gives its status and reply, and `after` sees each result.
+function editRun(f, after) {
+    let sealed = null;
+    for (const [n, [op, list, at, status, reply]] of demo.steps.entries()) {
+        nowMs = at * 1000;
+        const input = list.map((p) => typeof p === "string" ? p : "file" in p ? file(p.file) : "fill" in p ? new Uint8Array(p.fill).fill(0x78) : sealed[p.sealed]);
+        const r = f(op, input, n);
+        if (op === "change_seal" && r.reply) sealed = split(r.reply);
+        after({ n, op, list, status, reply, r, sealed });
+    }
+}
+// What the open vault keeps (WEB-04.10): the identity key, and the credentials
+// it opened with.
+const KEPT = { "identity key, ML-DSA seed": 1, "identity key, Ed25519 seed": 1, "the vault's master password": 1, "the vault's key-file part": 1 };
+function edit() {
+    editSignIn();
+    const { input } = openInput("edit");
+    const done = {}, files = [], hashes = [], replies = [];
+    let wrong = 0, high = 0, saved = false;
+    // The file whose bytes the copy held is (E19-S2's Version-Hash names
+    // them): a file of the fixtures, or the number of a file sealed here.
+    let held = "edit.vault";
+    const open = call("vault_open", input);
+    const opened = open.status === 0 ? JSON.parse(text(open.reply)) : {};
+    check(open.status === 0 && opened.name === demo.name, "e20_s10 the vault opens, and the reply names it: " + JSON.stringify(opened.name));
+    hashes.push([opened.hash, held]);
+    replies.push(open.reply);
+    holds("after the open", KEPT);
+    editRun(call, ({ n, op, list, status, reply, r, sealed }) => {
+        done[op] = (done[op] || 0) + 1;
+        high = Math.max(high, whole().byteLength);
+        let got = null;
+        if (op === "change_seal" && r.status === 0) {
+            const hash = sealed.length === 4 ? text(sealed[3]) : "";
+            files.push([hex(sealed[0]), text(sealed[1]), text(sealed[2]), hash]);
+            hashes.push([hash, held]);
+            got = sealed.length === 4 && sealed[1].length === 4498 && /^[0-9a-f]{64}$/.test(hash) ? text(sealed[2]) : "not a sealed file";
+        } else if (r.reply) {
+            got = text(r.reply);
+            replies.push(r.reply);
+        }
+        if (op === "vault_update" && r.status === 0) {
+            held = "file" in list[0] ? list[0].file : files.length - 1;
+            hashes.push([JSON.parse(got).hash, held]);
+        }
+        if (op === "change_done" && r.status === 0) held = files.length - 1;
+        // A new entry's id is drawn: the shape of the reply alone. A hash names
+        // a copy's bytes, and a file sealed here is not the one sealed natively:
+        // e20_s10_jsc_files checks each hash against its file (SEALED).
+        const plain = (s) => {
+            if (typeof s !== "string") return s;
+            if (op === "change_make" && list[0] === "new") s = s.replace(/"entry":"[0-9a-f]{32}"/, '"entry":"new"');
+            return op === "vault_update" ? s.replace(/"hash":"[0-9a-f]{64}"/, '"hash":"its own"') : s;
+        };
+        if (r.status !== status || plain(got) !== plain(reply)) {
+            wrong++;
+            print("  step " + n + " " + op + " " + JSON.stringify(list).slice(0, 160) + " differs: status " + r.status + " (native " + status + "), " + String(got).slice(0, 300) + " (native " + String(reply).slice(0, 300) + ")");
+        }
+        // T13 in the visit: after the first save that is stored, after a
+        // change refused once a user name was typed, after the lock.
+        if (op === "change_done" && r.status === 0 && !saved) {
+            saved = true;
+            holds("after a save", KEPT, true);
+        }
+        if (op === "change_make" && r.status === 7 && list[2] === "UserName") holds("after a change that is refused, with a user name typed", KEPT);
+        if (op === "lock") holds("after the lock", {});
+    });
+    check(wrong === 0 && files.length === demo.files.length && saved, "e20_s10 " + demo.steps.length + " calls give the native operations' statuses and replies: " + JSON.stringify(done));
+    print("MEMORY the demo vault (" + (input[2].length >> 10) + " KiB file), every call of the visit: at most " + (high >> 20) + " MiB");
+    print("SEALED " + JSON.stringify({ files, hashes }));
+
+    // WEB-04.10: another vault takes the first one's place, the key stays.
+    editSignIn();
+    const other = openInput("edit-other");
+    const keys = { "identity key, ML-DSA seed": 1, "identity key, Ed25519 seed": 1 };
+    check(call("vault_open", openInput("edit").input).status === 0 && call("vault_open", other.input).status === 0, "e20_s10 another vault opens after the first");
+    holds("after another vault opened", { ...keys, "the other vault's master password": 1 });
+    // T21: the kit's device_sign, and one more.
+    editSignIn();
+    const add = ["kit_read", "recovery_sign", "account_unlock", "passkey_key", "device_sign"];
+    demo.origin = json("signin.json").origin;
+    demo.nonce = json("signin.json").nonce;
+    const ran = add.map((op) => step(op, { compare: { section: "16.2" } }).status).join();
+    const again = step("device_sign", { compare: { section: "16.2" } });
+    check(ran === "0,0,0,0,0" && again.status === 7 && again.reply === null, "web04_t21 device_sign runs once: " + ran + ", then " + again.status);
+    check(call("vault_open", openInput("edit").input).status === 0 && call("entry_draft", ["3a".repeat(16)]).status === 0
+        && call("change_make", ["edit", "3a".repeat(16), "Title", "x"]).status === 0 && call("change_seal", null).status === 0, "web04_t21 a save in the visit that added the browser");
+
+    const found = [], blind = [];
+    for (const [name, forms] of demo.memory) for (const [form, needle] of forms) {
+        const b = unhex(needle);
+        if (replies.some((x) => count(x, b) > 0)) found.push(name + ", " + form);
+        if (count(concat(replies[0], b, replies[0]), b) !== 1) blind.push(name + ", " + form);
+    }
+    check(found.length === 0 && blind.length === 0 && replies.length > 10, "web04_t13 no reply of " + replies.length + " holds one of the " + demo.memory.length + " values in any form; the control finds each" + (found.length + blind.length ? ": FOUND " + found + " BLIND " + blind : ""));
+    editTimes();
+}
+// WEB-04 T13: each value of visit.json's memory in the whole memory, raw and
+// in each form of hex, base32 and base64: `want` says how often one lies there
+// raw, every other value and form 0 times, and K never. Once a change took
+// them the open vault holds what was typed: `typedHeld` leaves out their raw
+// form alone.
+const TYPED_VALUES = ["the typed password", "the typed user name"];
+function holds(when, want, typedHeld = false) {
+    const m = whole(), K = acvp().sk.slice(32, 64), wrong = [];
+    for (const [name, forms] of demo.memory) {
+        for (const [form, needle] of forms) {
+            if (typedHeld && form === "raw" && TYPED_VALUES.includes(name)) continue;
+            const n = count(m, unhex(needle)), right = form === "raw" ? want[name] || 0 : 0;
+            if (n !== right) wrong.push(name + ", " + form + " " + n + " times (want " + right + ")");
+        }
+    }
+    const once = Object.keys(want).join("; ") || "none";
+    check(wrong.length === 0 && count(m, K) === 0, "web04_t13 " + when + ": in " + m.byteLength + " bytes of memory, raw once: " + once + "; 0 times: the other " + (demo.memory.length - Object.keys(want).length) + " values raw" + (typedHeld ? " (but the typed ones, which the vault holds)" : "") + ", all " + demo.memory.length + " in hex, base32 and base64, and K" + (wrong.length ? ": FOUND " + wrong.join("; ") : ""));
+}
+// WEB-04 R9: 10,000 entries, under AES-KDF with 1,000 rounds (a real vault's key
+// derivation comes on top, mode time), and the highest memory of each step.
+function editTimes() {
+    for (const name of ["edit", "browse-big"]) {
+        if (name === "edit") editSignIn();
+        else {
+            demo = json("browse.json");
+            steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+        }
+        const { v, input } = openInput(name), times = {}, high = {};
+        const timed = (what, op, list) => {
+            const t0 = preciseTime(), r = call(op, list);
+            if (r.status !== 0) throw new Error(name + " " + op + " gives status " + r.status);
+            times[what] = Math.round((preciseTime() - t0) * 1000);
+            high[what] = whole().byteLength >> 20;
+            return r.reply;
+        };
+        timed("vault_open", "vault_open", input);
+        const tree = JSON.parse(text(timed("vault_tree", "vault_tree", null)));
+        const id = tree.entries[tree.entries.length >> 1].id;
+        timed("entry_draft", "entry_draft", [id]);
+        timed("change_make", "change_make", ["edit", id, "Title", "x"]);
+        const [bytes, line, tag] = split(timed("change_seal", "change_seal", null));
+        // Its own file comes back as the next version: a whole merge.
+        timed("vault_update, a merge", "vault_update", [bytes, "\"2\"", line, v.signer]);
+        timed("change_make again", "change_make", ["edit", id, "Title", "y"]);
+        timed("change_seal again", "change_seal", null);
+        timed("change_done", "change_done", ["\"3\""]);
+        check(text(tag) === "\"1\"", "e20_s10 " + name + ": a save with one merge, " + tree.entries.length + " entries, a file of " + input[2].length + " bytes");
+        print("TIME " + name + " ms " + JSON.stringify(times));
+        print("MEMORY " + name + " MiB " + JSON.stringify(high));
+    }
+    editDeep();
+}
+// The entry at the bottom of browse-deep's 500 groups (E20-S8b), edited, sealed
+// and its file taken back as the next version, on the release build: each
+// call's time, and the stack it took, the bytes below the stack pointer's
+// start down to the lowest one it wrote (its work, or the wipe after it).
+function editDeep() {
+    demo = json("browse.json");
+    steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+    const { v, input } = openInput("browse-deep"), top = stackTop(readFile(wasmPath, "binary"));
+    const times = {}, stack = {};
+    const timed = (op, list) => {
+        memory().fill(PAINT, 0, top);
+        const t0 = preciseTime(), r = call(op, list);
+        times[op] = Math.round((preciseTime() - t0) * 1000);
+        const m = memory();
+        let low = 0;
+        while (low < top && m[low] === PAINT) low++;
+        stack[op] = top - low;
+        if (r.status !== 0) throw new Error("browse-deep " + op + " gives status " + r.status);
+        return r.reply;
+    };
+    timed("vault_open", input);
+    const tree = JSON.parse(text(timed("vault_tree", null)));
+    const groups = new Map(tree.groups.map((g) => [g.id, g]));
+    const bottom = tree.entries.find((e) => e.title === "At the bottom");
+    let depth = 0;
+    for (let g = groups.get(bottom.group); g.parent !== null; g = groups.get(g.parent)) depth++;
+    timed("entry_draft", [bottom.id]);
+    const made = JSON.parse(text(timed("change_make", ["edit", bottom.id, "Title", "Edited at the bottom"])));
+    const [bytes, line, tag] = split(timed("change_seal", null));
+    const back = JSON.parse(text(timed("vault_update", [bytes, "\"2\"", line, v.signer])));
+    const after = JSON.parse(text(call("vault_tree", null).reply));
+    const edited = after.entries.find((e) => e.id === bottom.id);
+    check(depth === 500 && made.result === "made" && text(tag) === "\"1\"" && !back.lost && edited.title === "Edited at the bottom" && edited.group === bottom.group, "e20_s10 browse-deep: the entry " + depth + " groups below the root edited, sealed, and its file taken back as version 2 (" + top + " bytes of stack)");
+    print("TIME browse-deep ms " + JSON.stringify(times));
+    print("STACK browse-deep, the entry " + depth + " groups down, bytes " + JSON.stringify(stack));
+}
+// The stack pointer's start: global 0's i32.const in the global section (the
+// linker puts the stack first in memory, below the data, and makes global 0
+// its pointer).
+function stackTop(bytes) {
+    const b = new Uint8Array(bytes);
+    let at = 8;
+    const leb = () => {
+        let v = 0, shift = 0, x;
+        do { x = b[at++]; v += (x & 0x7f) * 2 ** shift; shift += 7; } while (x & 0x80);
+        return v;
+    };
+    while (at < b.length) {
+        const id = b[at++], size = leb(), end = at + size;
+        if (id === 6) {
+            leb();
+            const [type, mutable, op] = [b[at], b[at + 1], b[at + 2]];
+            at += 3;
+            if (type !== 0x7f || mutable !== 1 || op !== 0x41) break;
+            return leb();
+        }
+        at = end;
+    }
+    throw new Error("no stack pointer in the module");
+}
+// WEB-01 T25 for these eight, on the jsc build: K nowhere after any call of the
+// visit, and the depth of the deepest call of each. Gives the one that signs,
+// for T27d; the others' work lies under larsal-crypto's 32 KiB wipe.
+function editT25(wipe) {
+    editSignIn();
+    check(call("vault_open", openInput("edit").input).status === 0, "e20_s10 T25 the vault opens");
+    const K = acvp().sk.slice(32, 64), depths = {};
+    let left = 0, seen = 0;
+    editRun((op, input) => {
+        let r;
+        const p = painted(() => { r = call(op, input); return r.status; });
+        if (!depths[op] || depths[op].depth < p.depth) depths[op] = p;
+        const n = count(whole(), K);
+        if (op === "change_seal" && r.status === 0) seen += n;
+        left += n;
+        return r;
+    }, () => {});
+    if (wipe) check(left === 0, "e20_s10 T27c after each call of the visit: K 0 times");
+    else check(seen > 0, "e20_s10 without the wipe: K found after change_seal");
+    for (const [op, d] of Object.entries(depths)) if (op !== "change_seal") print("DEPTH " + op + " " + d.depth);
+    return { change_seal: depths.change_seal };
+}
+// WEB-04.9's status 10 (T12), on the build with a 192 MiB memory maximum: with
+// less and less memory left, each of the three steps that need room ends with 0
+// or 10, never with a trap, and after a 10 the open vault is as it was and the
+// same call works once there is room. For a vault of 10,000 entries, and for one
+// whose save takes the most memory for its size.
+function editCap() {
+    demo = json("browse.json");
+    for (const name of ["browse-big", "browse-heavy"]) editRoom(name);
+}
+function editRoom(name) {
+    const BLOCK = 1 << 20;
+    let least = null, refused = {}, trapped = [], changed = [];
+    const { v, input } = openInput(name);
+    for (let left = 0; left <= 176; left += 8) {
+        steps(["kit_read", "account_unlock"], { compare: { section: "16.2" } });
+        if (call("vault_open", input).status !== 0) throw new Error(name + " does not open");
+        const before = hex(call("vault_tree", null).reply).length;
+        const entries = JSON.parse(text(call("vault_tree", null).reply)).entries, id = entries[entries.length >> 1].id;
+        if (call("entry_draft", [id]).status !== 0) throw new Error("entry_draft");
+        const blocks = [];
+        for (let p; (p = inst.exports.alloc(BLOCK) >>> 0) !== 0;) blocks.push(p);
+        const give = (n) => { while (n-- > 0 && blocks.length) inst.exports.free(blocks.pop(), BLOCK); };
+        give(left);
+        let file = null, ended = "";
+        for (const [op, list] of [["change_make", () => ["edit", id, "Title", "x"]], ["change_seal", () => null], ["vault_update", () => [file[0], "\"2\"", file[1], v.signer]]]) {
+            let r;
+            try { r = call(op, list()); } catch (e) { trapped.push(op + " with " + left + " MiB: " + e); ended = "trap"; break; }
+            if (r.status !== 0 && (r.status !== 10 || r.reply !== null)) { changed.push(op + " with " + left + " MiB: status " + r.status); ended = op; break; }
+            if (r.status === 10) {
+                refused[op] = left;
+                give(1 << 10);
+                let again;
+                try {
+                    if (hex(call("vault_tree", null).reply).length !== before) changed.push(op + " with " + left + " MiB: another tree");
+                    again = call(op, list());
+                } catch (e) { trapped.push(op + " again after " + left + " MiB: " + e); ended = "trap"; break; }
+                if (again.status !== 0) { changed.push(op + " again after " + left + " MiB: status " + again.status); ended = op; break; }
+                r = again;
+                ended = ended || op;
+            }
+            if (op === "change_seal") file = split(r.reply);
+        }
+        print("ROOM " + name + ", " + left + " MiB left beside the open vault: " + (ended ? (ended === "trap" ? ended : "status 10 from " + ended) : "every step ends well"));
+        if (!ended && least === null) least = left;
+    }
+    check(trapped.length === 0, "web04_t12 " + name + ": no step ends in a trap" + (trapped.length ? ": " + trapped.join("; ") : ""));
+    check(changed.length === 0 && Object.keys(refused).length > 0, "web04_t12 " + name + ": status 10, no reply, the open vault as before, and the same call works with room: the most memory each refused " + JSON.stringify(refused) + (changed.length ? ": NOT " + changed.join("; ") : ""));
+    print("ROOM " + name + ": a save with a merge ends well from " + least + " MiB");
+}
+
 try {
     if (mode === "abi") abi();
     else if (mode === "signin") signin();
     else if (mode === "browse") browse();
+    else if (mode === "edit") edit();
     else if (mode === "selftest") {
         kats();
         listing("personal");
         listing("rich");
         statuses();
         failingRandom();
-        t25(true, { ...signinT25(true), ...browseT25() });
+        t25(true, { ...signinT25(true), ...browseT25(), ...editT25(true) });
     } else if (mode === "kat") kats();
     else if (mode === "listing") { listing("personal"); listing("rich"); }
     else if (mode === "random") failingRandom();
-    else if (mode === "t25") t25(true, { ...signinT25(true), ...browseT25() });
-    else if (mode === "nowipe") t25(false, { ...signinT25(false), ...browseT25() });
-    else if (mode === "t10cap") { t10cap(); unlockCap(); }
+    else if (mode === "t25") t25(true, { ...signinT25(true), ...browseT25(), ...editT25(true) });
+    else if (mode === "nowipe") t25(false, { ...signinT25(false), ...browseT25(), ...editT25(false) });
+    else if (mode === "t10cap") { t10cap(); unlockCap(); editCap(); }
     else if (mode === "sweep") sweep();
     else if (mode === "time") timing();
     else throw new Error("unknown mode " + mode);

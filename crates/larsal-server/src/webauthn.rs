@@ -89,14 +89,14 @@ fn sha256(parts: &[&[u8]]) -> Result<[u8; 32], Error> {
 /// SYN-04.13 and SYN-06.11 step 5: whether the session of `caller` serves
 /// `route`, judged by its device as it is at this request; every other route
 /// answers it 403 and does nothing. A browser reads: its account's keys,
-/// vaults and key-file parts; and it claims a code with the device it has
+/// vaults and key-file parts; it replaces a vault it has read (WEB-04.11;
+/// `vaults.rs` refuses a new one); and it claims a code with the device it has
 /// (SYN-06.17), which no Mac does. A pending device, a Mac or a browser, reads
 /// the keys and confirms its own request (`approvals.rs` checks that it is its
-/// own); a pending Mac's answers on the two approval routes are theirs. A
-/// later story adds its route of SYN-04.13's list here.
+/// own); a pending Mac's answers on the two approval routes are theirs.
 pub(crate) fn serves(caller: &Caller, route: Route) -> bool {
     use Route::{
-        ApprovalDelete, ApprovalGet, KeyPartGet, KeysGet, SignOut, VaultGet, Vaults,
+        ApprovalDelete, ApprovalGet, KeyPartGet, KeysGet, SignOut, VaultGet, VaultPut, Vaults,
         WebClaimExisting,
     };
     match (caller.browser, caller.pending) {
@@ -110,6 +110,7 @@ pub(crate) fn serves(caller: &Caller, route: Route) -> bool {
                 | SignOut
                 | Vaults
                 | VaultGet(_)
+                | VaultPut(_)
                 | KeyPartGet(_)
                 | WebClaimExisting
         ),
@@ -478,7 +479,7 @@ mod tests {
             (Route::Devices, [false; 3]),
             (Route::DeviceDelete(id), [false; 3]),
             (Route::SignOutEverywhere, [false; 3]),
-            (Route::VaultPut(id), [false; 3]),
+            (Route::VaultPut(id), [true, false, false]),
             (Route::KeysPut, [false; 3]),
             (Route::KeyPartPut(id), [false; 3]),
             (Route::Approvals, [false; 3]),

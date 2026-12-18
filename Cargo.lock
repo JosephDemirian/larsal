@@ -1200,11 +1200,13 @@ version = "0.1.0"
 dependencies = [
  "larsal-core",
  "larsal-crypto",
+ "larsal-format",
  "larsal-model",
  "larsal-platform",
  "larsal-proto",
  "larsal-server",
  "larsal-sync",
+ "larsal-web",
  "rcgen",
  "rustls",
  "tokio",

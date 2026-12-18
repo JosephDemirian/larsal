@@ -191,7 +191,8 @@ pub extern "C" fn reply_free() {
 /// at `ptr` (or none, for `ptr` and `len` 0), runs `op`, keeps its reply,
 /// and wipes the stack `op` used and frees the input, wiped, before it
 /// returns. A pointer `alloc` did not give out, or a length that is not its
-/// buffer's, is status 1.
+/// buffer's, is status 1. A status but 0 has no reply, except 4: the key
+/// derivation's Argon2 memory in MiB, for the page's message.
 fn run(ptr: usize, len: usize, op: fn(&mut Session, &[u8]) -> Reply) -> i32 {
     STATE.with_borrow_mut(|st| {
         st.reply = None;
@@ -207,7 +208,13 @@ fn run(ptr: usize, len: usize, op: fn(&mut Session, &[u8]) -> Reply) -> i32 {
                         st.reply = reply;
                         0
                     }
-                    Err(status) => status as i32,
+                    Err(status) => {
+                        let mib = st.session.refused_mib.take();
+                        st.reply = mib
+                            .filter(|_| status == Status::TooCostly)
+                            .map(|mib| SecretBytes::new(mib.to_string().into_bytes()));
+                        status as i32
+                    }
                 }
             }
             _ => Status::Unreadable as i32,
@@ -243,6 +250,14 @@ export_ops! {
     entry_detail => |s, input| ops::browse::entry_detail(s, input, host::clock()),
     entry_value => |s, input| ops::browse::entry_value(s, input, host::clock(), &host::WebZone),
     otp_code => |s, input| ops::browse::otp_code(s, input, host::clock()),
+    entry_draft => ops::change::entry_draft,
+    new_draft => ops::change::new_draft,
+    delete_ask => ops::change::delete_ask,
+    change_make => |s, input| ops::change::change_make(s, input, host::clock()),
+    change_seal => ops::change::change_seal,
+    change_done => ops::change::change_done,
+    change_drop => ops::change::change_drop,
+    vault_update => |s, input| ops::change::vault_update(s, input, host::clock()),
     lock => ops::lock,
 }
 

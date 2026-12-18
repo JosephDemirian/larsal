@@ -370,7 +370,7 @@ async fn run(
         (Route::SignOutEverywhere, Some(c)) => accounts::sign_out_everywhere(c, blobs, auth).await,
         (Route::Vaults, Some(c)) => vaults::list(blobs, c.account).await,
         (Route::VaultGet(id), Some(c)) => vaults::get(headers, id, c.account, blobs).await,
-        (Route::VaultPut(id), Some(c)) => vaults::put(headers, body, id, c.account, blobs).await,
+        (Route::VaultPut(id), Some(c)) => vaults::put(headers, body, id, c, blobs).await,
         (Route::KeysPut, Some(c)) => keys::put(headers, body, c.account, blobs).await,
         (Route::KeysGet, Some(c)) => keys::get(c.account, blobs).await,
         (Route::KeyPartPut(id), Some(c)) => keys::put_part(body, id, c.account, blobs).await,

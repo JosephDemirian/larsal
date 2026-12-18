@@ -9,7 +9,9 @@
 //! tests/demo's, and the check of the signatures they made under `jsc`.
 //! E20-S8b adds the fixture of its browse operations: calls on demo vaults,
 //! FEA-01's S1 and S2 with the card's own queries among them, with the
-//! replies the same operations give here. Demo data only.
+//! replies the same operations give here. E20-S10 adds the fixture of one
+//! visit that changes a vault (WEB-04), call by call, and the check of the
+//! files vault.wasm made in it. Demo data only.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -38,7 +40,7 @@ use larsal_proto::account::{AccountKeys as AccountKeysRecord, keypart_info, uplo
 use larsal_proto::approval;
 use larsal_proto::messages::{AccountId, Id, VaultId};
 use larsal_proto::signin::web_recovery_verify;
-use larsal_web::ops::{self, Account, Session, Status, browse};
+use larsal_web::ops::{self, Account, Session, Status, browse, change};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -126,6 +128,7 @@ impl DemoAccount {
                 id: self.id,
                 identity_public: self.identity_public.clone(),
                 kem_seed: SecretBytes::new(self.kem_seed.expose().to_vec()),
+                identity: SecretBytes::new(self.identity.expose().to_vec()),
             }),
             ..Session::default()
         }
@@ -477,7 +480,7 @@ fn e20_s3_r2_1_read_path_draw_files_open_natively() {
             Ok(""),
             "{name}: {site}"
         );
-        let v = &s.vault.as_ref().unwrap().vault;
+        let v = &s.vault.as_ref().unwrap().opened.vault;
         let zero = larsal_model::Uuid([0; 16]);
         match name {
             "draw-icon" => {
@@ -510,8 +513,16 @@ fn e20_s3_r2_1_read_path_draw_files_open_natively() {
     }
 }
 
+/// `vault_open`'s status, and the vault's name from its reply, whose hash is
+/// the SHA-256 of the file in `input` (E19-S2's `Version-Hash`).
 fn open_status(s: &mut Session, input: &[u8]) -> Result<String, Status> {
-    ops::vault_open(s, input).map(|r| String::from_utf8(r.unwrap().expose().to_vec()).unwrap())
+    let reply = ops::vault_open(s, input)?.unwrap();
+    let reply = larsal_model::json::from_slice(reply.expose()).unwrap();
+    let [_, _, file, ..] = ops::fields::<7>(input).unwrap();
+    let sha = hash::sha256(&[file]);
+    let want: String = sha.expose().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(reply["hash"].as_str(), Some(&want[..]));
+    Ok(reply["name"].as_str().unwrap().to_owned())
 }
 
 #[test]
@@ -706,10 +717,53 @@ fn e20_s3_web01_10_ceiling_refuses_before_key_work() {
         open_status(&mut s, &aes.input()).as_deref(),
         Ok("Small demo")
     );
+    // 4 means the memory alone (R9), and names it only then: a wrong password
+    // under the ceiling is 2, and an iteration count over larsal-crypto's limit
+    // a file the module does not read (WEB-01.4's row of status 1).
+    s.ceiling = 2 << 20;
+    let fits = upload(
+        &account,
+        &mut small_vault(),
+        "demo-web-pass-1",
+        argon2(1_024, 1, 1),
+    );
+    let wrong = Upload {
+        password: "x".into(),
+        ..clone_upload(&fits)
+    };
+    let bytes = iterations(&fits.bytes);
+    let many = Upload {
+        signature: signature_line(&account.identity, &fits.vault_id, 1, &bytes),
+        bytes,
+        ..clone_upload(&fits)
+    };
+    for (u, status) in [(&wrong, Status::WrongSecret), (&many, Status::Unreadable)] {
+        assert_eq!(open_status(&mut s, &u.input()), Err(status));
+        assert_eq!(s.refused_mib, None, "{status:?}");
+    }
     // A lock drops the account and the vault, and the ceiling goes back.
     assert!(ops::lock(&mut s, &[]).unwrap().is_none());
     assert!(s.account.is_none() && s.vault.is_none());
     assert_eq!(s.ceiling, ops::WEB_ARGON2_MAX_MEMORY);
+}
+
+/// `file`, an Argon2 vault file, with an iteration count one over larsal-crypto's
+/// limit and the header hash that goes with it (its HMAC needs the key).
+fn iterations(file: &[u8]) -> Vec<u8> {
+    let len = larsal_format::header::read_header(file, &Limits::DEFAULT)
+        .unwrap()
+        .len;
+    let mut out = file.to_vec();
+    let entry = [5, 1, 0, 0, 0, b'I', 8, 0, 0, 0];
+    let at = out[..len]
+        .windows(entry.len())
+        .position(|w| w == entry)
+        .unwrap()
+        + entry.len();
+    out[at..at + 8].copy_from_slice(&1_000_000_001_u64.to_le_bytes());
+    let sha = hash::sha256(&[&out[..len]]);
+    out[len..len + 32].copy_from_slice(sha.expose());
+    out
 }
 
 /// The listing of `vault` at `now`, walked here (recursively, not by
@@ -891,6 +945,7 @@ fn e20_s3_jsc_fixtures() {
     m.insert("id".into(), account.id.to_string().into());
     m.insert("identity_public".into(), json_hex(&account.identity_public));
     m.insert("kem_seed".into(), json_hex(account.kem_seed.expose()));
+    m.insert("identity".into(), json_hex(account.identity.expose()));
     m.insert("now_ms".into(), Value::from(NOW_MS as i64));
     write(
         dir.as_path(),
@@ -921,15 +976,20 @@ fn e20_s3_jsc_fixtures() {
     }
     // R2-1: the read path's draws (the harness's table of drawing exports
     // names each call site); no listing, since a drawn id differs per open.
+    // draw-update: draw-entry's document as version 2 of draw-none's vault
+    // (E20-S10's vault_update reads a file too).
+    let part = random::bytes(32).unwrap();
+    let mut first: Option<VaultId> = None;
     for (name, _, xml) in draw_docs() {
-        let part = random::bytes(32).unwrap();
-        let u = signed(
-            &account,
-            raw_file(&xml, "demo-web-pass-1", &part),
-            &part,
-            "demo-web-pass-1",
-        );
+        let bytes = raw_file(&xml, "demo-web-pass-1", &part);
+        let mut u = signed(&account, bytes, &part, "demo-web-pass-1");
         fixture(&dir, name, &u, Value::Null, Vec::new());
+        let first = *first.get_or_insert(u.vault_id);
+        if name == "draw-entry" {
+            u.signature = signature_line(&account.identity, &first, 2, &u.bytes);
+            u.etag = "\"2\"".into();
+            fixture(&dir, "draw-update", &u, Value::Null, Vec::new());
+        }
     }
     if std::env::var_os("LARSAL_WEB_SWEEP").is_some() {
         for (name, kib) in [("sweep-1g", 1_048_576u64), ("sweep-4g", 4_194_304)] {
@@ -975,6 +1035,25 @@ fn holder(account: &signin::Demo) -> DemoAccount {
     }
 }
 
+fn drawn(n: usize) -> Vec<u8> {
+    random::bytes(n).unwrap().expose().to_vec()
+}
+
+/// A demo account whose ML-DSA half has the seed of ACVP's keyGen tc=26: the
+/// harness knows its K (CRY-05 T27c).
+fn known_account() -> signin::Demo {
+    let acvp = include_str!("../../larsal-crypto/tests/data/pq/mldsa65-acvp.txt");
+    let line = acvp.lines().find(|l| l.starts_with("keygen tc=26 "));
+    let ml_dsa = line.unwrap().split("seed=").nth(1).unwrap();
+    let ml_dsa = signin::unhex(ml_dsa.split(' ').next().unwrap());
+    signin::Demo::of(
+        signin::new_id(),
+        &drawn(32),
+        &[ml_dsa, drawn(32)].concat(),
+        &drawn(32),
+    )
+}
+
 /// E20-S7's fixture (mode `signin`), into `LARSAL_WEB_FIXTURES`: signin.json,
 /// what the server and the Mac give a page that adds a browser to the
 /// account of tests/demo, and signin-vault, one of its vaults. The draws of
@@ -984,19 +1063,7 @@ fn holder(account: &signin::Demo) -> DemoAccount {
 #[ignore = "writes the jsc fixtures; run by scripts/web-jsc.sh"]
 fn e20_s7_jsc_fixtures() {
     let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
-    let drawn = |n: usize| random::bytes(n).unwrap().expose().to_vec();
-    // The ML-DSA half's seed is ACVP's keyGen tc=26: the harness knows its K
-    // (CRY-05 T27c).
-    let acvp = include_str!("../../larsal-crypto/tests/data/pq/mldsa65-acvp.txt");
-    let line = acvp.lines().find(|l| l.starts_with("keygen tc=26 "));
-    let ml_dsa = line.unwrap().split("seed=").nth(1).unwrap();
-    let ml_dsa = signin::unhex(ml_dsa.split(' ').next().unwrap());
-    let account = signin::Demo::of(
-        signin::new_id(),
-        &drawn(32),
-        &[ml_dsa, drawn(32)].concat(),
-        &drawn(32),
-    );
+    let account = known_account();
     let keys = &account.keys;
 
     let holder = holder(&account);
@@ -1532,6 +1599,26 @@ fn e20_s8b_jsc_fixtures() {
     let listing = native_listing(&big, listed_at);
     fixture(&dir, "browse-big", &u, listing, Vec::new());
 
+    // What a save needs the most memory for (WEB-04.9's status 10): texts that
+    // are five times as long in the document, and an attachment that gzip does
+    // not make smaller.
+    let mut heavy = small_vault();
+    for n in 0..2 {
+        let mut e = core_tests::entry(0x10 + n, "Heavy");
+        e.set_field("Notes".into(), core_tests::field(&"&".repeat(1 << 20)));
+        heavy.root.entries.push(e);
+    }
+    let noise = (0..3_u32 << 15).flat_map(|n| hash::sha256(&[&n.to_le_bytes()]).expose().to_vec());
+    heavy.root.entries[0]
+        .attachments
+        .push(larsal_model::Attachment {
+            name: "noise.bin".into(),
+            data: SecretBytes::new(noise.collect()).into(),
+        });
+    let u = upload(&holder, &mut heavy, password, aes);
+    let listing = native_listing(&heavy, listed_at);
+    fixture(&dir, "browse-heavy", &u, listing, Vec::new());
+
     let record = String::from_utf8(account.record().to_json()).unwrap();
     let file = larsal_model::json!({
         "kit": account.kit().expose(),
@@ -1546,4 +1633,527 @@ fn e20_s8b_jsc_fixtures() {
         "browse.json",
         larsal_model::json::to_string(&file).as_bytes(),
     );
+}
+
+/// A field of an `edit` step: text, a file of the fixtures, that many times
+/// one letter, or a field of the last sealed file's reply.
+#[derive(Clone)]
+enum Part {
+    Text(String),
+    File(&'static str),
+    Fill(usize),
+    Sealed(usize),
+}
+
+impl From<&str> for Part {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl Part {
+    fn json(&self) -> Value {
+        match self {
+            Self::Text(text) => text.clone().into(),
+            Self::File(name) => larsal_model::json!({ "file": *name }),
+            Self::Fill(n) => larsal_model::json!({ "fill": i64::try_from(*n).unwrap() }),
+            Self::Sealed(n) => larsal_model::json!({ "sealed": i64::try_from(*n).unwrap() }),
+        }
+    }
+
+    fn bytes(&self, dir: &Path, sealed: &[Vec<u8>]) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.clone().into_bytes(),
+            Self::File(name) => std::fs::read(dir.join(name)).unwrap(),
+            Self::Fill(n) => vec![b'x'; *n],
+            Self::Sealed(n) => sealed[*n].clone(),
+        }
+    }
+}
+
+/// One call of an operation of the `edit` run, here.
+fn edit_call(s: &mut Session, op: &str, input: &[u8], now: Duration) -> ops::Reply {
+    match op {
+        "vault_tree" => ops::vault_tree(s, input, now),
+        "lock" => ops::lock(s, input),
+        "entry_draft" => change::entry_draft(s, input),
+        "new_draft" => change::new_draft(s, input),
+        "delete_ask" => change::delete_ask(s, input),
+        "change_make" => change::change_make(s, input, now),
+        "change_seal" => change::change_seal(s, input),
+        "vault_update" => change::vault_update(s, input, now),
+        "change_done" => change::change_done(s, input),
+        "change_drop" => change::change_drop(s, input),
+        _ => panic!("{op}"),
+    }
+}
+
+/// The fields of one reply (WEB-01.4).
+fn parts(mut reply: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some((len, rest)) = reply.split_first_chunk::<4>() {
+        let (field, rest) = rest.split_at(u32::from_be_bytes(*len) as usize);
+        out.push(field.to_vec());
+        reply = rest;
+    }
+    out
+}
+
+const WEB_PASSWORD: &str = "demo-web-pass-1";
+/// What the `edit` run types into a password field.
+const TYPED: &str = "demo-web-typed-pass";
+/// What it types into the user name, which its vault protects: a CR LF and a
+/// LF, each one space as it is stored (MOD-01.5).
+const TYPED_USER: &str = "demo-web-typed-user-name-one\r\ntwo\nthree-of-the-typed-user";
+/// A part of the text that only a screening in two steps leaves in memory: the
+/// CR LF made one space, the LF not yet. Away from both ends of that text,
+/// where the allocator writes its own words into a block it frees.
+const TYPED_USER_HALF: &str = "-one two\nthree-";
+
+/// What the vault file `bytes` holds, entry by entry, without ids: its group,
+/// the six fields of WEB-04.1 and the number of its earlier versions.
+fn held_in(bytes: &[u8], part: &SecretBytes) -> Value {
+    let key_file = read_key_file(Cursor::new(part.expose()), &Limits::DEFAULT).unwrap();
+    let pw = SecretString::from(WEB_PASSWORD);
+    let credentials = Credentials {
+        password: Some(&pw),
+        key_file: Some(&key_file),
+        hardware_key: None,
+    };
+    let (mut host, limits) = (native_host(), Limits::DEFAULT);
+    let opened = larsal_format::open(bytes, &credentials, &mut host, &limits, None, clock);
+    let Ok(Opened::Vault(opened)) = opened else {
+        panic!("a sealed file opens")
+    };
+    let mut rows = Vec::new();
+    for g in opened.vault.root.subtree() {
+        for e in &g.entries {
+            let fields = ["Title", "UserName", "Password", "URL", "Notes"].map(|n| e.value(n));
+            let history = e.history.len().to_string();
+            let mut row = vec![g.name.clone(), e.tags().join(";"), history];
+            row.extend(fields.map(String::from));
+            rows.push(row);
+        }
+    }
+    rows.sort();
+    let gone = opened.vault.deleted_objects.len().to_string();
+    rows.push(vec!["deleted".into(), gone]);
+    Value::Array(rows.into_iter().map(Value::from).collect())
+}
+
+/// E20-S10's fixture (mode `edit`), into `LARSAL_WEB_FIXTURES`: visit.json, an
+/// account that signs in by its kit and one visit's calls on the demo vault of
+/// the browse pages, each with the status and the reply the operation gives
+/// here (WEB-04 T12), and what each file it sealed holds; `edit`, that vault;
+/// the server's newer copies, good and bad; and `edit-other`, another vault.
+#[test]
+#[ignore = "writes the jsc fixtures; run by scripts/web-jsc.sh"]
+fn e20_s10_jsc_fixtures() {
+    let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
+    let account = known_account();
+    let holder = holder(&account);
+    let listed_at = Time::from_unix((NOW_MS / 1000.0) as i64).unwrap();
+    let aes = Kdf::AesKdf { rounds: 1_000 };
+    let start = u64::try_from(browse_demo::NOW).unwrap();
+    let id = |n: u8| ops::hex(browse_demo::uuid(n));
+
+    let part = random::bytes(32).unwrap();
+    let file = |v: &Vault, password: &str| {
+        let key_file = read_key_file(Cursor::new(part.expose()), &Limits::DEFAULT).unwrap();
+        let pw = SecretString::from(password);
+        let credentials = Credentials {
+            password: Some(&pw),
+            key_file: Some(&key_file),
+            hardware_key: None,
+        };
+        let (mut host, limits) = (native_host(), larsal_web::host::limits());
+        let limits = Limits {
+            kdf: limits.kdf,
+            ..Limits::DEFAULT
+        };
+        let saved = larsal_format::save(v, &credentials, None, &mut host, &limits, None, clock);
+        match saved {
+            Ok(Saved::File(saved)) => saved.bytes,
+            _ => panic!("demo save failed"),
+        }
+    };
+    let mut vault = browse_demo::vault();
+    vault.encryption.kdf = aes;
+    vault.meta.default_user_name = "demo-default".into();
+    vault.meta.memory_protection.user_name = true;
+    let mine = signed(&holder, file(&vault, WEB_PASSWORD), &part, WEB_PASSWORD);
+    let listing = native_listing(&vault, listed_at);
+    fixture(&dir, "edit", &mine, listing, Vec::new());
+    let mut other = small_vault();
+    let u = upload(&holder, &mut other, "demo-web-pass-2", aes);
+    fixture(
+        &dir,
+        "edit-other",
+        &u,
+        native_listing(&other, listed_at),
+        Vec::new(),
+    );
+
+    // The server's copies: the Mac's, with a later change of another entry and
+    // a move, and one that each check refuses.
+    let mut mac = vault.duplicate();
+    let at = |n: u64| Time::from_unix(i64::try_from(start + n).unwrap()).unwrap();
+    larsal_core::edit::edit_entry(
+        &mut mac,
+        browse_demo::uuid(browse_demo::OTP),
+        at(500),
+        |e| {
+            e.set_field("Notes".into(), core_tests::field("from the Mac"));
+        },
+    )
+    .unwrap();
+    let mut costly = vault.duplicate();
+    costly.encryption.kdf = argon2(524_288, 1, 1);
+    let mut newer = file(&vault, WEB_PASSWORD);
+    newer[10] = 5;
+    let mut elsewhere = vault.duplicate();
+    elsewhere.root.uuid = larsal_model::Uuid([0x77; 16]);
+    let signer = holder.id.to_string();
+    let copies = [
+        ("edit-mac", file(&mac, WEB_PASSWORD), 3),
+        ("edit-again", file(&vault, WEB_PASSWORD), 2),
+        ("edit-key", file(&vault, "demo-web-pass-3"), 2),
+        ("edit-costly", file(&costly, WEB_PASSWORD), 2),
+        ("edit-newer", newer, 2),
+        ("edit-elsewhere", file(&elsewhere, WEB_PASSWORD), 2),
+    ];
+    let copies = copies.map(|(name, bytes, version)| {
+        let line = signature_line(&holder.identity, &mine.vault_id, version, &bytes);
+        write(&dir, &format!("{name}.vault"), &bytes);
+        (name, format!("\"{version}\""), line)
+    });
+    let copy = |of: &str| -> Vec<Part> {
+        let (name, etag, line) = copies.iter().find(|(name, ..)| *name == of).unwrap();
+        let file = match *name {
+            "edit-mac" => "edit-mac.vault",
+            "edit-again" => "edit-again.vault",
+            "edit-key" => "edit-key.vault",
+            "edit-costly" => "edit-costly.vault",
+            "edit-newer" => "edit-newer.vault",
+            _ => "edit-elsewhere.vault",
+        };
+        vec![
+            Part::File(file),
+            (&etag[..]).into(),
+            (&line[..]).into(),
+            (&signer[..]).into(),
+        ]
+    };
+
+    use browse_demo::{BINNED, NAMES, OTP, P1, SSH};
+    let text = |list: &[&str]| -> Vec<Part> { list.iter().map(|t| (*t).into()).collect() };
+    let (ssh, names, binned, p1) = (id(SSH), id(NAMES), id(BINNED), id(P1));
+    let (work, otp) = (id(2), id(OTP));
+    let typed = [
+        "edit", &ssh, "Title", "Typed", "UserName", TYPED_USER, "Password", TYPED, "Tags", "b; a",
+    ];
+    let mut first = copy("edit-again");
+    first[0] = Part::File("edit.vault");
+    first[1] = "\"1\"".into();
+    first[2] = (&mine.signature[..]).into();
+    let mut forged = copy("edit-mac");
+    forged[2] = (&mine.signature[..]).into();
+    let passkey = "KPEX_PASSKEY_PRIVATE_KEY_PEM";
+    let over = vec![
+        "edit".into(),
+        (&ssh[..]).into(),
+        "Notes".into(),
+        Part::Fill((48 << 20) + 1),
+    ];
+    let own = |tag: &str| -> Vec<Part> {
+        let signer = (&signer[..]).into();
+        vec![Part::Sealed(0), tag.into(), Part::Sealed(1), signer]
+    };
+    let steps: Vec<(&str, Vec<Part>)> = vec![
+        ("vault_tree", vec![]),
+        ("change_make", text(&["edit", &ssh, "Title", "x"])),
+        ("change_make", text(&["delete", &ssh])),
+        ("change_seal", vec![]),
+        ("change_done", text(&["\"2\""])),
+        ("entry_draft", vec![]),
+        ("entry_draft", text(&["11"])),
+        ("entry_draft", text(&[&binned])),
+        ("delete_ask", vec![]),
+        ("new_draft", text(&["x"])),
+        ("change_drop", text(&["x"])),
+        ("entry_draft", text(&[&ssh])),
+        ("change_make", vec![]),
+        ("change_make", text(&["edit", &ssh, "Host", "x"])),
+        // A typed user name, and then a name that no change takes (T13).
+        (
+            "change_make",
+            text(&["edit", &ssh, "UserName", TYPED_USER, "Host", "x"]),
+        ),
+        ("change_make", text(&["edit", &ssh, passkey, "x"])),
+        ("change_make", text(&["edit", &ssh, "otp", "x"])),
+        ("change_make", text(&["edit", &otp, "Title", "x"])),
+        ("change_make", text(&["delete", &ssh])),
+        ("change_make", text(&["new", &work, "Title", "x"])),
+        ("change_make", over),
+        ("change_make", text(&["edit", &ssh])),
+        // The edit; every copy that is refused; its own file comes back.
+        ("entry_draft", text(&[&ssh])),
+        ("change_make", text(&typed)),
+        ("change_done", text(&["\"2\""])),
+        ("change_seal", text(&["x"])),
+        ("change_seal", vec![]),
+        ("change_seal", vec![]),
+        ("change_done", vec![]),
+        ("change_done", text(&["\"3\""])),
+        ("vault_update", vec![]),
+        ("vault_update", forged),
+        ("vault_update", first.clone()),
+        ("vault_update", copy("edit-key")),
+        ("vault_update", copy("edit-costly")),
+        ("vault_update", copy("edit-newer")),
+        ("vault_update", copy("edit-elsewhere")),
+        ("vault_tree", vec![]),
+        ("vault_update", own("\"2\"")),
+        ("vault_update", first),
+        ("vault_update", copy("edit-again")),
+        ("vault_update", own("\"2\"")),
+        ("vault_tree", vec![]),
+        ("change_make", text(&typed)),
+        // The Mac's copy, and the same entry once more on top of it.
+        ("entry_draft", text(&[&ssh])),
+        ("vault_update", copy("edit-mac")),
+        ("change_make", text(&["edit", &ssh, "Notes", "again"])),
+        ("change_seal", vec![]),
+        ("change_done", text(&["\"4\""])),
+        ("vault_tree", vec![]),
+        // Into the bin and out of it, and a new entry.
+        ("delete_ask", text(&[&names])),
+        ("change_make", text(&["delete", &names, "Title", "x"])),
+        ("change_make", text(&["delete", &names])),
+        ("change_drop", vec![]),
+        ("change_make", text(&["delete", &names])),
+        ("delete_ask", text(&[&names])),
+        ("change_make", text(&["delete", &names])),
+        ("change_seal", vec![]),
+        ("change_done", text(&["\"5\""])),
+        ("delete_ask", text(&[&binned])),
+        ("change_make", text(&["delete", &binned])),
+        ("change_seal", vec![]),
+        ("change_done", text(&["\"6\""])),
+        ("delete_ask", text(&[&ssh])),
+        ("new_draft", vec![]),
+        (
+            "change_make",
+            text(&["new", &work, "Title", "New", "Password", TYPED]),
+        ),
+        ("change_seal", vec![]),
+        ("change_done", text(&["\"7\""])),
+        // After a lock nothing of them runs.
+        ("entry_draft", text(&[&p1])),
+        ("change_make", text(&["edit", &p1, "Title", "x"])),
+        ("lock", vec![]),
+        ("entry_draft", text(&[&p1])),
+        ("new_draft", vec![]),
+        ("delete_ask", text(&[&p1])),
+        ("change_make", text(&["edit", &p1, "Title", "x"])),
+        ("change_seal", vec![]),
+        ("vault_update", copy("edit-mac")),
+        ("change_done", text(&["\"8\""])),
+        ("change_drop", vec![]),
+    ];
+
+    let mut s = holder.session();
+    s.ceiling = ops::WEB_ARGON2_MAX_MEMORY;
+    ops::vault_open(&mut s, &mine.input()).unwrap();
+    // C1-R3-8 (WEB-01.5, C7): no reply of the four operations that give the
+    // vault's texts holds a value it hides, by withheld()'s rule, as the browse
+    // fixtures check theirs. Mode `edit` checks that vault.wasm gives these
+    // replies byte for byte, but a hash and a new entry's id.
+    let hidden = withheld(&vault);
+    let scan = ["entry_draft", "new_draft", "change_make", "vault_update"];
+    let mut scanned = std::collections::BTreeMap::new();
+    let (mut cases, mut files, mut sealed) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, (op, fields)) in steps.iter().enumerate() {
+        let at = start + 60 * u64::try_from(n).unwrap();
+        let bytes: Vec<Vec<u8>> = fields.iter().map(|f| f.bytes(&dir, &sealed)).collect();
+        let refs: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
+        let done = edit_call(&mut s, op, &encode(&refs), Duration::from_secs(at));
+        if let (Ok(Some(reply)), true) = (&done, scan.contains(op)) {
+            let found = found_in(reply.expose(), &hidden);
+            assert!(found.is_empty(), "step {n}: {op} gives {found:?}");
+            *scanned.entry(*op).or_insert(0) += 1;
+        }
+        let mib = s.refused_mib.take().map(|mib| mib.to_string());
+        let (status, reply) = match done {
+            Ok(None) => (0, Value::Null),
+            Ok(Some(reply)) if *op == "change_seal" => {
+                sealed = parts(reply.expose());
+                files.push(held_in(&sealed[0], &part));
+                (0, String::from_utf8(sealed[2].clone()).unwrap().into())
+            }
+            Ok(Some(reply)) => {
+                let reply = String::from_utf8(reply.expose().to_vec()).unwrap();
+                (0, reply.into())
+            }
+            Err(status) => (status as i32, mib.map_or(Value::Null, Value::from)),
+        };
+        let fields: Vec<Value> = fields.iter().map(Part::json).collect();
+        let at = i64::try_from(at).unwrap();
+        let step: [Value; 5] = [(*op).into(), fields.into(), at.into(), status.into(), reply];
+        cases.push(Value::from(step));
+    }
+    let statuses: Vec<i64> = cases
+        .iter()
+        .map(|c| c.as_array().unwrap()[3].as_i64().unwrap())
+        .collect();
+    for status in [0, 1, 2, 3, 4, 5, 7, 8, 9] {
+        assert!(statuses.contains(&status), "a step with status {status}");
+    }
+    assert_eq!(files.len(), 5);
+    assert!(
+        !hidden.is_empty() && scanned.len() == scan.len(),
+        "{scanned:?}"
+    );
+    println!(
+        "e20_s10 C1-R3-8: none of {} hidden values (raw, hex, base64) in the replies {scanned:?}",
+        hidden.len()
+    );
+
+    // WEB-04 T13: where the memory and the replies may hold what.
+    let identity = holder.identity.expose();
+    let stored = larsal_core::edit::screen_line(TYPED_USER);
+    assert!(TYPED_USER.replace("\r\n", " ").contains(TYPED_USER_HALF));
+    assert!(!stored.contains(TYPED_USER_HALF) && !TYPED_USER.contains(TYPED_USER_HALF));
+    let needles: [(&str, &[u8]); 8] = [
+        ("identity key, ML-DSA seed", &identity[..32]),
+        ("identity key, Ed25519 seed", &identity[32..]),
+        ("the vault's master password", WEB_PASSWORD.as_bytes()),
+        ("the other vault's master password", b"demo-web-pass-2"),
+        ("the vault's key-file part", part.expose()),
+        ("the typed password", TYPED.as_bytes()),
+        ("the typed user name", stored.as_bytes()),
+        (
+            "the typed user name, screened in two steps",
+            TYPED_USER_HALF.as_bytes(),
+        ),
+    ];
+    let memory: Vec<Value> = needles
+        .iter()
+        .map(|(name, value)| {
+            let forms = signin::forms(value).into_iter();
+            let forms = forms.map(|(form, text)| Value::from([Value::from(form), json_hex(&text)]));
+            Value::from([Value::from(*name), Value::Array(forms.collect())])
+        })
+        .collect();
+    let record = String::from_utf8(account.record().to_json()).unwrap();
+    let file = larsal_model::json!({
+        "kit": account.kit().expose(),
+        "password": signin::PASSWORD,
+        "records": [["the account's".to_owned(), record]],
+        "id": holder.id.to_string(),
+        "registration": signin::new_id().to_string(),
+        "identity_public": json_hex(&holder.identity_public),
+        "vault_id": mine.vault_id.to_string(),
+        "name": vault.meta.name.as_str(),
+        "part": json_hex(part.expose()),
+        "steps": cases,
+        "files": files,
+        "memory": memory
+    });
+    let file = larsal_model::json::to_string(&file);
+    write(&dir, "visit.json", file.as_bytes());
+}
+
+/// The native side of mode `edit` (WEB-04 C6, T13): each file vault.wasm sealed
+/// opens here and holds what the same calls gave natively, its signature is the
+/// account's over SYN-01.7's message of the version after the one it replaces,
+/// and no two files share a random value; each hash a reply gave is the
+/// SHA-256 of the file it names (E19-S2's `Version-Hash`).
+#[test]
+#[ignore = "checks the jsc run's files; run by scripts/web-jsc.sh"]
+fn e20_s10_jsc_files() {
+    let dir = PathBuf::from(std::env::var("LARSAL_WEB_FIXTURES").unwrap());
+    let read = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        larsal_model::json::from_slice(&bytes).unwrap()
+    };
+    let (fixture, run) = (read("visit.json"), read("sealed.json"));
+    let text = |name: &str| fixture[name].as_str().unwrap();
+    let part = SecretBytes::new(signin::unhex(text("part")));
+    let vault = VaultId::parse(text("vault_id")).unwrap();
+    let public = signin::unhex(text("identity_public"));
+    let (sealed, files) = (
+        run["files"].as_array().unwrap(),
+        fixture["files"].as_array().unwrap(),
+    );
+    assert_eq!(sealed.len(), files.len());
+    let first = std::fs::read(dir.join("edit.vault")).unwrap();
+    // Not the minor version: a save picks it from what the vault holds (FMT-16.19).
+    let settings = |bytes: &[u8]| {
+        let mut h = larsal_format::header::read_header(bytes, &Limits::DEFAULT).unwrap();
+        let random = [h.master_seed.to_vec(), h.iv.to_vec(), salt(&mut h.kdf)];
+        (
+            format!("{:?}", (h.major, h.cipher, h.compression, h.kdf)),
+            random,
+        )
+    };
+    let (own, random) = settings(&first);
+    let mut seen = random.to_vec();
+    for (sealed, held) in sealed.iter().zip(files) {
+        let sealed = sealed.as_array().unwrap();
+        let [file, line, tag] = [0, 1, 2].map(|n| sealed[n].as_str().unwrap());
+        assert_eq!(sealed.len(), 4, "{tag}");
+        let file = signin::unhex(file);
+        assert!(held_in(&file, &part) == *held, "{tag}");
+        let replaces = larsal_proto::routes::etag_version(tag).unwrap();
+        let sha: [u8; 32] = hash::sha256(&[&file]).expose().try_into().unwrap();
+        let message = upload_message(&vault, replaces + 1, &sha).unwrap();
+        let signature = base64::decode(Form::Url, line).unwrap();
+        pq::composite_verify(&public, &message, &signature).unwrap();
+        let (settings, random) = settings(&file);
+        assert_eq!(settings, own);
+        for value in random {
+            assert!(
+                value.iter().any(|b| *b != 0) && !seen.contains(&value),
+                "{tag}"
+            );
+            seen.push(value);
+        }
+    }
+
+    // vault_open's reply, and each of vault_update and change_seal that ended
+    // well: a hash, and the file of the fixtures or the sealed file it names.
+    let replied = fixture["steps"].as_array().unwrap().iter().filter(|step| {
+        let step = step.as_array().unwrap();
+        let op = step[0].as_str().unwrap();
+        matches!(op, "vault_update" | "change_seal") && step[3].as_i64() == Some(0)
+    });
+    let hashes = run["hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 1 + replied.count());
+    for pair in hashes {
+        let [hash, of] = [0, 1].map(|n| &pair.as_array().unwrap()[n]);
+        let bytes = match of.as_str() {
+            Some(name) => std::fs::read(dir.join(name)).unwrap(),
+            None => {
+                let n = usize::try_from(of.as_i64().unwrap()).unwrap();
+                signin::unhex(sealed[n].as_array().unwrap()[0].as_str().unwrap())
+            }
+        };
+        let sha = hexs(hash::sha256(&[&bytes]).expose());
+        assert_eq!(hash.as_str(), Some(&sha[..]), "the hash of {of:?}");
+    }
+    println!(
+        "e20_s10 {} files of vault.wasm open and verify natively; {} hashes name their files",
+        files.len(),
+        hashes.len()
+    );
+}
+
+/// Takes the salt out of `kdf`; what is left is its cost.
+fn salt(kdf: &mut KdfParams) -> Vec<u8> {
+    match kdf {
+        KdfParams::AesKdf { seed: salt, .. } | KdfParams::Argon2 { salt, .. } => {
+            std::mem::take(salt)
+        }
+    }
 }

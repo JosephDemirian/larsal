@@ -17,6 +17,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 #[path = "../../../../larsal-server/tests/common/web.rs"]
 mod demo;
+mod edit;
 #[allow(dead_code)]
 #[path = "../../../../larsal-server/tests/common/passkey.rs"]
 mod passkey;

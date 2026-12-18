@@ -40,12 +40,12 @@ fn other<E>(_: E) -> Status {
 }
 
 /// Fields: the account id (32 hex digits), the identity public key, the
-/// receiving seed.
+/// receiving seed, the identity private key.
 ///
 /// # Errors
 /// 1 for fields that do not read.
 pub fn account(s: &mut Session, input: &[u8]) -> Reply {
-    let [id, identity_public, seed] = fields::<3>(input)?;
+    let [id, identity_public, seed, identity] = fields::<4>(input)?;
     let id = std::str::from_utf8(id)
         .ok()
         .and_then(AccountId::parse)
@@ -54,6 +54,7 @@ pub fn account(s: &mut Session, input: &[u8]) -> Reply {
         id,
         identity_public: identity_public.to_vec(),
         kem_seed: SecretBytes::new(seed.to_vec()),
+        identity: SecretBytes::new(identity.to_vec()),
     });
     Ok(None)
 }

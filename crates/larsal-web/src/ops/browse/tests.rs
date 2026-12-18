@@ -7,7 +7,7 @@
 )]
 
 use super::*;
-use crate::ops::{vault_open, vault_tree};
+use crate::ops::{Open, vault_open, vault_tree};
 use demo::{NOW, OTP_SECRET, SSH_PASSWORD, uuid};
 use larsal_core::time::Utc;
 use larsal_crypto::secret::SecretString;
@@ -15,6 +15,7 @@ use larsal_format::limits::Limits;
 use larsal_format::{Opened, Saved};
 use larsal_model::settings::Kdf;
 use larsal_model::{Group, Uuid};
+use larsal_proto::messages::VaultId;
 
 #[path = "../../../tests/demo/browse.rs"]
 mod demo;
@@ -48,8 +49,16 @@ fn session(mut vault: Vault) -> Session {
     let Ok(Opened::Vault(opened)) = opened else {
         panic!("demo open failed");
     };
+    let part = larsal_format::keyfile::read_key_file(std::io::Cursor::new([1; 32]), &limits);
     Session {
-        vault: Some(opened),
+        vault: Some(Open {
+            opened,
+            id: VaultId::from_bytes([1; 16]),
+            version: 1,
+            password,
+            key_file: part.unwrap(),
+            lost: false,
+        }),
         ..Session::default()
     }
 }
@@ -208,7 +217,7 @@ fn e20_s8b_web01_12_search_is_the_macs_with_the_webs_settings() {
 fn e20_s8b_web01_12_expired_days_are_the_browsers() {
     let mut s = session(demo::vault());
     let id = uuid(demo::SSH);
-    let opened = &mut s.vault.as_mut().unwrap().vault;
+    let opened = &mut s.vault.as_mut().unwrap().opened.vault;
     let servers = &mut opened.root.groups[0].groups[0];
     let e = servers.entries.iter_mut().find(|e| e.uuid == id).unwrap();
     e.times.expires = true;
@@ -232,7 +241,7 @@ fn e20_s8b_web01_12_expired_days_are_the_browsers() {
             }
         }
     }
-    let e = &mut s.vault.as_mut().unwrap().vault.root.groups[0].groups[0].entries;
+    let e = &mut s.vault.as_mut().unwrap().opened.vault.root.groups[0].groups[0].entries;
     let e = e.iter_mut().find(|e| e.uuid == id).unwrap();
     e.times.expiry = demo::time(NOW + 2 * 86_400 + 1_800);
     let mut within = |zone: &dyn Zone, query: &str| {
@@ -526,7 +535,7 @@ fn e20_s8b_f272_a_password_the_vault_does_not_flag_stays_in_wasm() {
     let ssh = ssh.unwrap();
     ssh.set_field("Password".into(), demo::field(SSH_PASSWORD, false));
     let mut s = session(v);
-    let opened = &s.vault.as_ref().unwrap().vault;
+    let opened = &s.vault.as_ref().unwrap().opened.vault;
     let stored = opened
         .root
         .all_entries()
@@ -586,7 +595,7 @@ fn e20_s8b_web01_13_one_value_has_the_macs_work_bound() {
         value: SecretString::new(value),
         protected: true,
     };
-    let servers = &mut s.vault.as_mut().unwrap().vault.root.groups[0].groups[0];
+    let servers = &mut s.vault.as_mut().unwrap().opened.vault.root.groups[0].groups[0];
     let e = servers
         .entries
         .iter_mut()

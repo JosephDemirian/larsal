@@ -54,9 +54,9 @@ pub struct Signin {
     compared: Option<(Request, Vec<u8>)>,
     /// The account secret before the unlock: for [`account_unlock`].
     locked: Option<Locked>,
-    /// The identity private key, in the kit's add only, from the unlock to
-    /// [`device_sign`].
-    signer: Option<SecretBytes>,
+    /// The kit's add still has its one [`device_sign`] to come: set by the
+    /// unlock after a `recovery_sign` (WEB-04.10).
+    may_sign: bool,
     /// The account secret after the unlock, in the kit's add only, until
     /// [`signin_key`]: what E20-S9's PRF blob is made of.
     secret: Option<SecretBytes>,
@@ -316,10 +316,10 @@ pub fn seal_open(s: &mut Session, input: &[u8]) -> Reply {
 
 /// `account_unlock` (WEB-01.7). Fields: the account password (UTF-8, used as
 /// typed) and the reply body of `GET /v1/account/keys`. Kept: the session's
-/// account, in place of one before and of its open vault. In the kit's add
-/// (`recovery_sign` ran) also the identity private key, until `device_sign`,
-/// and the account secret, until `signin_key`; after any other unlock both
-/// are wiped before this returns.
+/// account with its identity private key, in place of one before and of its
+/// open vault, until the lock (WEB-04.10). In the kit's add (`recovery_sign`
+/// ran) also the account secret, until `signin_key`; after any other unlock it
+/// is wiped before this returns.
 ///
 /// # Errors
 /// 7 without an account secret; 1 for fields or a record that do not read; 5
@@ -341,12 +341,14 @@ pub fn account_unlock(s: &mut Session, input: &[u8]) -> Reply {
     };
     let add = matches!(locked.source, Source::Kit { signed: true, .. });
     s.vault = None;
+    s.change.close();
     s.account = Some(Account {
         id: locked.account,
         identity_public: keys.identity_public_key().to_vec(),
         kem_seed: copy(keys.kem_seed()),
+        identity: copy(keys.identity_private_key()),
     });
-    s.signin.signer = add.then(|| copy(keys.identity_private_key()));
+    s.signin.may_sign = add;
     s.signin.secret = add.then_some(locked.secret);
     Ok(None)
 }
@@ -385,22 +387,28 @@ fn unlocked(locked: &Locked, input: &[u8]) -> Result<AccountKeys, Status> {
 /// `device_sign` (WEB-03.11 step 5, SYN-06.19). Fields: the account id and
 /// the registration id. Reply: the identity key's 3,373-byte composite
 /// signature over larsal-proto's `device_message` with the passkey's public
-/// key. It runs once: the identity private key is wiped, on a refusal too.
+/// key. It runs once for each `recovery_sign` (WEB-04.10), a refusal counted.
 ///
 /// # Errors
-/// 7 outside the kit's add (no identity private key is kept) or without a
-/// passkey's key; 1 for fields that do not read or another account.
+/// 7 outside the kit's add, a second time in it, or without a passkey's key; 1
+/// for fields that do not read or another account.
 pub fn device_sign(s: &mut Session, input: &[u8]) -> Reply {
-    let account = s.account.as_ref().ok_or(Status::Other)?.id;
+    let Account {
+        id: account,
+        identity,
+        ..
+    } = s.account.as_ref().ok_or(Status::Other)?;
     let device = s.signin.passkey.as_ref().ok_or(Status::Other)?.public_key;
-    let signer = s.signin.signer.take().ok_or(Status::Other)?;
+    if !std::mem::take(&mut s.signin.may_sign) {
+        return Err(Status::Other);
+    }
     let [of, registration] = fields::<2>(input)?;
     let registration = id(registration)?;
-    if id(of)? != account {
+    if id(of)? != *account {
         return Err(Status::Unreadable);
     }
-    let message = wire::device_message(&account, &device, &registration).map_err(other)?;
-    let signature = pq::composite_sign(&signer, &message).map_err(other)?;
+    let message = wire::device_message(account, &device, &registration).map_err(other)?;
+    let signature = pq::composite_sign(identity, &message).map_err(other)?;
     Ok(Some(SecretBytes::new(signature)))
 }
 

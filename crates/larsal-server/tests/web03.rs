@@ -46,6 +46,8 @@ const T0: u64 = 1_800_000_000;
 const ORIGIN: &str = "https://site-a.test:8443";
 const OTHER_ORIGIN: &str = "https://site-b.test:8443";
 const X: VaultId = VaultId::from_bytes([0x58; 16]);
+/// A vault no account has.
+const Y: VaultId = VaultId::from_bytes([0x59; 16]);
 
 const CHALLENGE: &str = "/v1/web/signin/challenge";
 const SIGN_IN: &str = "/v1/web/signin";
@@ -1558,8 +1560,8 @@ fn syn04_12_t17_kinds_apart_and_only_the_cards_values() {
 
 /// SYN-04 T18 (the recovery token's part is E20-S7's) and SYN-04.13's list:
 /// used every 10 minutes a browser's session ends after 4 hours; a fresh one
-/// reads the account's keys, vaults and key-file parts and signs out, and
-/// every other session route answers 403 with no row changed.
+/// reads the account's keys, vaults and key-file parts, replaces a vault and
+/// signs out, and every other session route answers 403 with no row changed.
 #[test]
 fn syn04_13_t18_a_browsers_session_serves_its_list_only() {
     block_on(async {
@@ -1588,7 +1590,7 @@ fn syn04_13_t18_a_browsers_session_serves_its_list_only() {
         let other = site.ask().await;
         let before = values(&site.s, &[]);
         let create = ApprovalCreate { code_hash: [5; 32] };
-        let (none, one) = (String::new(), line("", 2));
+        let none = String::new();
         for (method, path, more, body) in [
             ("GET", "/v1/devices".to_owned(), &none, vec![]),
             (
@@ -1604,7 +1606,7 @@ fn syn04_13_t18_a_browsers_session_serves_its_list_only() {
                 vec![],
             ),
             ("POST", "/v1/approvals".to_owned(), &none, create.to_json()),
-            ("PUT", vault.clone(), &one, body.to_vec()),
+            ("PUT", vault.clone(), &line("", 1), body.to_vec()),
             ("PUT", format!("{vault}/keypart"), &none, b"{}".to_vec()),
             (
                 "PUT",
@@ -1644,6 +1646,8 @@ fn syn04_13_t18_a_browsers_session_serves_its_list_only() {
 
         let r = site.call("GET", &vault, &auth, b"").await;
         assert_eq!((r.status, &r.body[..]), (200, &body[..]));
+        let r = site.call("PUT", &vault, &line(&auth, 2), body).await;
+        assert_eq!(r.status, 200, "{r:?}");
         let r = site.call("GET", "/v1/account/keys", &auth, b"").await;
         assert_eq!(r.status, 200, "{r:?}");
         let r = site
@@ -1653,6 +1657,56 @@ fn syn04_13_t18_a_browsers_session_serves_its_list_only() {
         let r = site.call("POST", "/v1/signout", &auth, b"").await;
         assert_eq!(r.status, 204, "{r:?}");
         vaults(&auth).await.assert_unauthorized();
+    });
+}
+
+/// WEB-04.11, T14: a browser's session replaces a vault of its account and
+/// makes none; a pending browser's does neither. The signature's rules are a
+/// Mac's: 400 without one, 403 with one that does not verify. What is refused
+/// stores nothing, and the Mac goes on as before.
+#[test]
+fn web04_11_t14_a_browser_replaces_a_vault_and_makes_none() {
+    block_on(async {
+        let site = Site::new().await;
+        let (_, web) = site.browser().await;
+        let (_, p) = site.pending().await;
+        let waiting = bearer(&site.signed_in(&p).await.session);
+        let (body, new, first) = (b"demo vault bytes", "If-None-Match: *", "If-Match: \"1\"");
+        let put = |auth: &str, vault: &VaultId, pre: &str, signed: &str| {
+            let line = format!("{auth}{pre}\r\n{signed}");
+            request("PUT", &format!("/v1/vaults/{vault}"), &line, body)
+        };
+        let sign = |vault, version| upload_header(&site.keys, vault, version, body);
+        let r = exchange(&site.s, &put(&site.s.auth, &X, new, &sign(&X, 1))).await;
+        assert_eq!(r.status, 201, "{r:?}");
+        let before = values(&site.s, &[]);
+        for (auth, vault, pre, signed, status, code) in [
+            (&web, &Y, new, sign(&Y, 1), 403, "forbidden"),
+            (&web, &X, new, sign(&X, 1), 403, "forbidden"),
+            // The same answer before its signature is looked at.
+            (&web, &Y, new, String::new(), 403, "forbidden"),
+            (&web, &X, first, String::new(), 400, "bad_request"),
+            // Version 1's signature over the same bytes.
+            (&web, &X, first, sign(&X, 1), 403, "forbidden"),
+            (&waiting, &X, first, sign(&X, 2), 403, "forbidden"),
+            (&waiting, &Y, new, sign(&Y, 1), 403, "forbidden"),
+        ] {
+            let r = exchange(&site.s, &put(auth, vault, pre, &signed)).await;
+            r.assert_error(status, code);
+            assert_eq!(values(&site.s, &[]), before, "{vault} {pre}");
+        }
+        // The new vault is refused with no byte of its body sent.
+        let whole = put(&web, &Y, new, &sign(&Y, 1));
+        let head = whole.strip_suffix(body).unwrap();
+        exchange(&site.s, head).await.assert_error(403, "forbidden");
+
+        let r = exchange(&site.s, &put(&web, &X, first, &sign(&X, 2))).await;
+        assert_eq!((r.status, r.header("etag")), (200, Some("\"2\"")), "{r:?}");
+        let second = "If-Match: \"2\"";
+        let r = exchange(&site.s, &put(&site.s.auth, &X, second, &sign(&X, 3))).await;
+        assert_eq!((r.status, r.header("etag")), (200, Some("\"3\"")), "{r:?}");
+        let r = exchange(&site.s, &put(&site.s.auth, &Y, new, &sign(&Y, 1))).await;
+        assert_eq!(r.status, 201, "a Mac makes a vault: {r:?}");
     });
 }
 

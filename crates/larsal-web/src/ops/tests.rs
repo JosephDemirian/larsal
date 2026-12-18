@@ -8,6 +8,7 @@
 
 use super::*;
 use larsal_crypto::kdf::Argon2Type;
+use larsal_format::limits::Limit;
 use larsal_model::{Entry, Field, Times};
 
 fn encode(fields: &[&[u8]]) -> Vec<u8> {
@@ -84,9 +85,11 @@ fn e20_s3_web01_4_format_errors_map_to_statuses() {
     assert_eq!(format_status(E::NoCredentials), Status::WrongSecret);
     assert_eq!(format_status(E::OldFormat), Status::NeedsUpdate);
     assert_eq!(format_status(E::Unsupported), Status::NeedsUpdate);
+    // An iteration count over larsal-crypto's limit: a file the module does
+    // not read (WEB-01.4's row of status 1); 4 is the memory alone (R9).
     assert_eq!(
         format_status(E::TooLarge(Limit::KdfCost)),
-        Status::TooCostly
+        Status::Unreadable
     );
     assert_eq!(
         format_status(E::TooLarge(Limit::TotalFile)),
@@ -106,9 +109,12 @@ fn e20_s3_web01_4_format_errors_map_to_statuses() {
         Status::NeedsUpdate,
         Status::SearchTooLong,
         Status::Other,
+        Status::Older,
+        Status::TooLarge,
+        Status::NoRoom,
     ]
     .map(|s| s as i32);
-    assert_eq!(codes, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(codes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 #[test]
@@ -186,7 +192,7 @@ fn e20_s3_web01_11_tree_lists_list_text_in_tree_order() {
     assert_eq!(
         json,
         concat!(
-            r#"{"entries":["#,
+            r#"{"bin":null,"entries":["#,
             r#"{"code":false,"expired":true,"group":"01010101010101010101010101010101","icon":0,"id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","title":"One","username":"alice"},"#,
             r#"{"code":true,"expired":false,"group":"02020202020202020202020202020202","icon":0,"id":"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","title":"Two","username":null},"#,
             r#"{"code":false,"expired":false,"group":"03030303030303030303030303030303","icon":0,"id":"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","title":"Three","username":"carol"}],"#,

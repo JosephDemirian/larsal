@@ -50,7 +50,7 @@ pub fn vault_search(
     clock: &dyn Fn() -> Duration,
     zone: &dyn Zone,
 ) -> Reply {
-    let vault = &s.vault.as_ref().ok_or(Status::Other)?.vault;
+    let vault = &s.vault.as_ref().ok_or(Status::Other)?.opened.vault;
     let [query] = fields::<1>(input)?;
     let query = text(query).ok_or(Status::Unreadable)?;
     let now = clock();
@@ -105,7 +105,7 @@ pub fn year(now: Duration) -> i32 {
 /// # Errors
 /// 7 with no open vault or no such entry; 1 for a field that does not read.
 pub fn entry_detail(s: &Session, input: &[u8], now: Duration) -> Reply {
-    let vault = &s.vault.as_ref().ok_or(Status::Other)?.vault;
+    let vault = &s.vault.as_ref().ok_or(Status::Other)?.opened.vault;
     let [id] = fields::<1>(input)?;
     let e = entry(vault, id)?;
     let listed: Vec<Value> = rows(vault, e)
@@ -147,7 +147,7 @@ pub fn entry_detail(s: &Session, input: &[u8], now: Duration) -> Reply {
 /// 7 with no open vault, no such entry, or a name [`entry_detail`] offers
 /// neither Show nor Copy for; 1 for fields that do not read.
 pub fn entry_value(s: &Session, input: &[u8], now: Duration, zone: &dyn Zone) -> Reply {
-    let vault = &s.vault.as_ref().ok_or(Status::Other)?.vault;
+    let vault = &s.vault.as_ref().ok_or(Status::Other)?.opened.vault;
     let [id, name] = fields::<2>(input)?;
     let e = entry(vault, id)?;
     let name = text(name).ok_or(Status::Unreadable)?;
@@ -173,7 +173,7 @@ pub fn entry_value(s: &Session, input: &[u8], now: Duration, zone: &dyn Zone) ->
 /// 7 with no open vault, no such entry or no one-time password settings; 1
 /// for a field that does not read.
 pub fn otp_code(s: &Session, input: &[u8], now: Duration) -> Reply {
-    let vault = &s.vault.as_ref().ok_or(Status::Other)?.vault;
+    let vault = &s.vault.as_ref().ok_or(Status::Other)?.opened.vault;
     let [id] = fields::<1>(input)?;
     let settings = totp::settings(entry(vault, id)?).ok_or(Status::Other)?;
     if let Some(problem) = settings.problem() {
@@ -249,7 +249,7 @@ fn unix(t: Time) -> i64 {
 }
 
 /// A reply of JSON text.
-fn reply(value: &Value) -> Reply {
+pub(super) fn reply(value: &Value) -> Reply {
     Ok(Some(SecretBytes::new(value.to_string().into_bytes())))
 }
 
