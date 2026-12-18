@@ -49,7 +49,7 @@ CREATE_PASSKEY = """navigator.credentials.create({ publicKey: {
 # A stand-in test browser: it answers the driver's DevTools pipe (fd 3 in, fd 4 out) and does nothing else, so
 # a rule can be seen to fail without a real browser running outside the sandbox.
 FAKE_BROWSER = """#!%s -IB
-import json, os
+import json, os, sys; [open(a[14:], "w").write("{}") for a in sys.argv if a.startswith("--log-net-log=")]  # F-843
 data = b""
 while True:
     chunk = os.read(3, 65536)
@@ -2343,7 +2343,7 @@ class WorkerReady(unittest.TestCase):
         with mock.patch.object(chrome, "send", lambda *a, **k: targets, create=True), \
                 mock.patch.object(chrome, "attach", lambda target: fake, create=True):
             self.assertIs(chrome.worker("a" * 32), fake)
-        self.assertEqual([c[0] for c in fake.calls], ["1", "1"])  # the first try got no answer; the second did
+        self.assertEqual([c[0] for c in fake.calls], [driver.WORKER_READY] * 2)  # the first try got no answer; the second did
         self.assertTrue(all(c[1] <= 5 for c in fake.calls))
 
     def test_a_worker_that_never_answers_fails_within_its_bound(self):
@@ -2353,6 +2353,344 @@ class WorkerReady(unittest.TestCase):
             driver.Chrome.answering(fake, ready=0.3, each=0.1)
         self.assertLess(time.monotonic() - start, 2)
         self.assertGreater(len(fake.calls), 1)
+
+
+class FirefoxMode(unittest.TestCase):
+    """E7-S7j: the driver's Firefox mode, without a browser (its rules), and the engine parameter."""
+
+    def engine(self, value):
+        env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp")}
+        if value is not None:
+            env[driver.ENGINE_VARIABLE] = value
+        code = ("import sys; sys.path.insert(0, %r); import driver; print(driver.ENGINE, driver.Chrome.__name__, "
+                "driver.TestSites.__name__, driver.install_echo_host.__name__, driver.NATIVE_HOSTS, "
+                "len(driver.OWNER_PATHS) - len(driver.OWNER_PATHS[:-6]), driver.FIREFOX_OWNER_PATHS[2] in "
+                "driver.OWNER_PATHS, 'firefox' in driver.CRASH_NAMES)" % driver.HERE)
+        return subprocess.run([sys.executable, "-B", "-I", "-c", code], capture_output=True, text=True, env=env)
+
+    def test_the_engine_parameter_is_chromium_or_firefox_and_firefox_rebinds_the_suites_browser(self):
+        chromium = "chromium Chrome TestSites install_echo_host %s 6 False False" % driver.NATIVE_HOSTS
+        for value in (None, "", "chromium"):
+            self.assertEqual(self.engine(value).stdout.strip(), chromium, value)
+        self.assertEqual(self.engine("firefox").stdout.strip(),
+                         "firefox Firefox FirefoxSites install_firefox_echo_host Library/Application Support/Mozilla/"
+                         "NativeMessagingHosts 6 True True")
+        run = self.engine("safari")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("LARSAL_TEST_ENGINE must be one of chromium, firefox, not 'safari'", run.stderr)
+
+    def test_engine_build_gives_the_firefox_package_and_add_on_id_only_under_firefox(self):
+        sys.path.insert(0, os.path.dirname(driver.HERE))
+        self.addCleanup(sys.path.remove, os.path.dirname(driver.HERE))
+        import build
+        self.assertIs(driver.engine_build(build), build)  # this process: chromium
+        with mock.patch.object(driver, "ENGINE", "firefox"):
+            fx = driver.engine_build(build)
+        self.assertEqual((fx.DEV_ID, fx.FILES), (build.FIREFOX_ID, build.FILES))
+        self.assertEqual(fx.manifest("chrome"), build.manifest("firefox"))
+        out = fx.build("chrome", os.path.join(temp_folder(self), "pkg"))
+        with open(os.path.join(out, "manifest.json")) as f:
+            self.assertEqual(json.load(f)["browser_specific_settings"]["gecko"]["id"], build.FIREFOX_ID)
+
+    def test_the_pinned_firefox_is_the_only_one_and_is_refused_when_any_file_differs(self):
+        self.assertTrue(driver.FIREFOX_BROWSERS.startswith(os.path.join(driver.REAL_HOME, "Documents") + "/"))
+        binary = fake_browser(self, files={"Firefox.app/Contents/Resources/omni.ja": "omni"},
+                              binary="Firefox.app/Contents/MacOS/firefox")
+        folder = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(binary))))
+        with mock.patch.object(driver, "FIREFOX_BROWSERS", folder):
+            with self.assertRaisesRegex(driver.DriverError, "is not the pinned manifest"):
+                driver.firefox_binary()  # the real pin: this manifest is not the one
+            with open(os.path.join(folder, driver.MANIFEST), "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            with mock.patch.object(driver, "FIREFOX_MANIFEST_SHA256", digest):
+                self.assertEqual(driver.firefox_binary(), os.path.realpath(binary))
+                with open(os.path.join(folder, "Firefox.app/Contents/Resources/omni.ja"), "w") as f:
+                    f.write("changed")
+                with self.assertRaisesRegex(driver.DriverError, "the test Firefox's app differs"):
+                    driver.firefox_binary()
+                with open(binary, "a") as f:
+                    f.write("#")
+                with self.assertRaisesRegex(driver.DriverError, "is not the binary"):
+                    driver.firefox_binary()
+        with mock.patch.object(driver, "FIREFOX_BROWSERS", temp_folder(self)), \
+                self.assertRaisesRegex(driver.DriverError, "no pinned Firefox"):
+            driver.firefox_binary()
+
+    def test_f844_firefox_mach_lookup_is_an_allow_list_and_the_chromium_deny_list_stays(self):
+        # F-844: deny by default, then the names a headless Firefox needs; Chromium's profile is unchanged.
+        folder = temp_folder(self)
+        sock = os.path.join(folder, "devtools.sock")
+        profile = driver.firefox_sandbox_profile((folder,), (), sock)
+        chromium = driver.sandbox_profile((folder,), ())
+        self.assertNotIn("(deny mach-lookup)\n", chromium)
+        self.assertIn("(deny mach-lookup)\n(allow mach-lookup %s)\n(deny mach-lookup %s)\n"
+                      % (driver.FIREFOX_SERVICES, driver.SERVICES), profile)
+        self.assertTrue(profile.startswith(chromium.split("(deny mach-lookup %s)" % driver.SERVICES)[0]))
+        self.assertIn('(deny network-outbound (remote unix-socket (literal "%s")))' % os.path.realpath(sock), profile)
+        for path in driver.FIREFOX_OWNER_PATHS:
+            self.assertIn(path, profile)
+        # The live check reads stand-ins of the owner's Firefox files, made here: sandbox_check calls a path that does
+        # not exist denied in any profile, and the owner's own are never touched.
+        stand_ins = (os.path.join(folder, "owner", "org.mozilla.firefox.plist"),) + tuple(
+            os.path.join(folder, "owner", n) for n in ("Firefox", "Mozilla", "cache-f", "cache-m", "clone"))
+        for path in stand_ins:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if path.endswith(".plist"):
+                open(path, "w").close()
+            else:
+                os.makedirs(path)
+                open(os.path.join(path, "x"), "w").close()
+        with mock.patch.object(driver, "FIREFOX_OWNER_PATHS", stand_ins):
+            live = driver.firefox_sandbox_profile((folder,), (), sock)
+        names = {"com.apple.linkd.application-service": (True, False), "com.apple.pasteboard.1": (True, None),
+                 "com.apple.SystemConfiguration.configd": (False, False), "org.mozilla.machname.42": (False, False),
+                 "com.apple.cfprefsd.agent": (True, True), "com.apple.logd": (False, False)}
+        for which, text in ((0, live), (1, chromium)):
+            process = subprocess.Popen(driver.sandboxed(["/bin/sleep", "30"], text))
+            driver.RUN_PIDS.add(process.pid)
+            try:
+                ok = lambda: driver.denies_lookup(process.pid, "com.apple.cfprefsd.agent")  # noqa: E731
+                deadline = time.monotonic() + 5
+                while not ok() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                for name, wanted in names.items():
+                    if wanted[which] is not None:
+                        self.assertEqual(driver.denies_lookup(process.pid, name), wanted[which], (which, name))
+                # Ruling (1): a read of the owner's Firefox files is denied in Firefox's profile (the kernel is only
+                # asked, sandbox_check with the path filter 1; nothing is opened).
+                for path in (stand_ins[0],) + tuple(os.path.join(p, "x") for p in stand_ins[1:]):
+                    denied = driver._SANDBOX_CHECK(process.pid, b"file-read-data", 1 | driver.NO_REPORT, path.encode())
+                    self.assertEqual(denied, 1 if which == 0 else 0, (which, path))
+            finally:
+                process.kill()  # our own sleep, by its PID
+                process.wait()
+
+    def test_firefox_log_names_reads_each_lookup_socket_and_address_of_every_process(self):
+        folder = temp_folder(self)
+        with open(os.path.join(folder, "moz.log.moz_log"), "w") as f:
+            f.write("2026-12-15 20:58:04.864762 UTC - [Parent 1: Socket Thread]: D/nsHostResolver Resolving host "
+                    "[localhost]<^partitionKey=%28https%2Csite-a.test%29> type 0. [this=1]\n"
+                    "2026-12-15 20:58:04.864833 UTC - [Parent 1: Socket Thread]: E/nsSocketTransport nsSocketTransport::"
+                    "Init [this=16219b100 host=site-a.test:55953 origin=site-a.test:55953 proxy=:0]\n"
+                    "2026-12-15 20:58:05.037722 UTC - [Parent 1: Socket Thread]: D/nsHostResolver Resolving host "
+                    "[aus5.example.org]<> type 0. [this=1]\n")
+        with open(os.path.join(folder, "moz.log.child-1.moz_log"), "w") as f:
+            f.write("x - [Child 2: Socket Thread]: D/nsSocketTransport   trying address: 192.0.2.1\n"
+                    "x - [Child 2: Socket Thread]: D/nsSocketTransport   trying address: 127.0.0.1\n")
+        with open(os.path.join(folder, "other.log"), "w") as f:
+            f.write("Resolving host [not-read.example]\n")
+        found = driver.firefox_log_names(folder)
+        self.assertEqual(found, {("lookup", "localhost"), ("socket", "site-a.test"), ("lookup", "aus5.example.org"),
+                                 ("address", "192.0.2.1"), ("address", "127.0.0.1")})
+        self.assertEqual(driver.outside_names(found), [("address", "192.0.2.1"), ("lookup", "aus5.example.org")])
+
+    def test_sandbox_denials_are_the_rows_of_the_runs_pids_only(self):
+        path = os.path.join(temp_folder(self), "rows.txt")
+        with open(path, "w") as f:
+            f.write("2026-12-15 21:58:03.725 E  kernel[0:1] (Sandbox) Sandbox: firefox(4242) deny(1) file-read-data "
+                    "/Users/someone/Library/Preferences/org.mozilla.firefox.plist\n"
+                    "2026-12-15 21:58:02.211 E  kernel[0:2] (Sandbox) Sandbox: Chromium Helper (Aperitif Render(4243) "
+                    "deny(1) file-write-data /dev/dtracehelper\n"
+                    "2026-12-15 21:58:04.000 E  kernel[0:3] (Sandbox) Sandbox: other(99) deny(1) network-outbound "
+                    "/private/var/run/mDNSResponder\n")
+        self.assertEqual(driver.sandbox_denials(path, {4242, 4243}), [
+            ("firefox", 4242, "file-read-data", "/Users/someone/Library/Preferences/org.mozilla.firefox.plist"),
+            ("Chromium Helper (Aperitif Render", 4243, "file-write-data", "/dev/dtracehelper")])
+        self.assertEqual(driver.sandbox_denials(path + ".missing", {4242}), [])
+
+    def test_firefox_close_fails_on_a_name_beyond_loopback_a_refused_connect_an_owner_read_or_no_network_log(self):
+        class Stream:  # the run's log stream, already read
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def closed(log, rows=""):
+            ff = driver.Firefox.__new__(driver.Firefox)
+            ff.folder = temp_folder(self)
+            if log is not None:
+                with open(os.path.join(ff.folder, "moz.log.moz_log"), "w") as f:
+                    f.write(log)
+            ff.rows = os.path.join(ff.folder, "sandbox-rows.txt")
+            with open(ff.rows, "w") as f:
+                f.write(rows)
+            ff.stream, ff.parent, ff.seen, ff.hits, ff.sent = Stream(), "console", {4242}, [], set()
+            ff.pid = ff.rdp = ff.guard = ff.watcher = ff.before = ff.front_after = ff.status = None
+            ff.socket = os.path.join(ff.folder, "devtools.sock")
+            try:
+                ff.close()
+            except driver.DriverError as e:
+                kept = re.search(r"Firefox's logs of the run: (\S+)\)", str(e))
+                if kept:
+                    self.addCleanup(shutil.rmtree, kept.group(1), True)
+                return str(e)
+            return None
+
+        local = "x Resolving host [localhost]<> type 0.\nx nsSocketTransport::Init [this=1 host=site-a.test:443 origin=a]\n"
+        self.assertIsNone(closed(local))
+        self.assertIn("Firefox looked up or connected beyond the test names on loopback: lookup aus5.example.org",
+                      closed(local + "x Resolving host [aus5.example.org]<> type 0.\n"))
+        self.assertIn("Firefox's network log of the run is missing or empty", closed(None))
+        self.assertIn("Firefox's network log of the run is missing or empty", closed(""))
+        self.assertIn("the sandbox refused a network connect of the run",
+                      closed(local, "t Sandbox: firefox(4242) deny(1) network-outbound 192.0.2.1:443\n"))
+        owner = os.path.join(driver.FIREFOX_OWNER_PATHS[1], "Profiles")  # a path only: nothing reads it
+        self.assertIn("tried to read the owner's Firefox files",
+                      closed(local, "t Sandbox: firefox(4242) deny(1) file-read-data %s\n" % owner))
+        self.assertIsNone(closed(local, "t Sandbox: other(9) deny(1) file-read-data %s\n" % owner))  # not the run's
+
+    def test_the_firefox_echo_host_allows_the_add_on_by_its_id_only(self):
+        home = driver.check_test_home(os.path.join(temp_folder(self), "home"))
+        os.makedirs(home)
+        path = driver.install_firefox_echo_host(home, "demo@larsal.invalid")
+        self.assertEqual(path, os.path.join(home, driver.FIREFOX_NATIVE_HOSTS, "app.larsal.test.echo.json"))
+        with open(path) as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["allowed_extensions"], ["demo@larsal.invalid"])
+        self.assertNotIn("allowed_origins", manifest)
+        self.assertEqual(manifest["path"], os.path.join(home, "echo.py"))
+
+    def test_the_remote_debugging_client_matches_replies_to_requests_and_keeps_events(self):
+        folder = temp_folder(self)
+        path = os.path.join(folder, "rdp.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(1)
+        self.addCleanup(server.close)
+        got = []
+
+        def serve():
+            conn, _ = server.accept()
+            send = lambda m: conn.sendall(b"%d:%s" % (len(json.dumps(m)), json.dumps(m).encode()))  # noqa: E731
+            send({"from": "root", "applicationType": "browser"})
+            buffer = b""
+            for _ in range(3):
+                while b":" not in buffer or len(buffer) < buffer.index(b":") + 1 + int(buffer[:buffer.index(b":")]):
+                    buffer += conn.recv(4096)
+                n = buffer.index(b":")
+                size = int(buffer[:n])
+                packet, buffer = json.loads(buffer[n + 1:n + 1 + size]), buffer[n + 1 + size:]
+                got.append(packet)
+                if packet["type"] == "evaluateJSAsync":  # the result id at once, the result as an event
+                    send({"from": packet["to"], "resultID": "r1"})
+                    send({"from": packet["to"], "type": "evaluationResult", "resultID": "r1", "result": 7})
+                elif packet["type"] == "fail":
+                    send({"from": packet["to"], "error": "unknownMethod", "message": "no such method"})
+                else:
+                    send({"from": packet["to"], "tabs": []})
+            conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        rdp = driver.RemoteDebugging(path, timeout=5)
+        self.addCleanup(rdp.close)
+        self.assertEqual(rdp.hello["applicationType"], "browser")
+        self.assertEqual(rdp.request("root", "listTabs"), {"from": "root", "tabs": []})
+        self.assertEqual(rdp.request("console1", "evaluateJSAsync", text="7")["resultID"], "r1")
+        self.assertEqual(rdp.wait_event(lambda e: e.get("type") == "evaluationResult", 0, 5)["result"], 7)
+        with self.assertRaisesRegex(driver.DriverError, "root fail: unknownMethod: no such method"):
+            rdp.request("root", "fail")
+        self.assertEqual([p["type"] for p in got], ["listTabs", "evaluateJSAsync", "fail"])
+        with self.assertRaisesRegex(driver.DriverError, "no answer from Firefox|socket is closed"):
+            rdp.request("root", "listTabs", timeout=2)
+
+    def test_each_start_checks_the_pinned_firefox_before_anything_starts(self):
+        # C1-2: driver.Firefox() refuses a changed file of the pinned app (firefox_binary, program_files) before
+        # it starts the guard, the log stream or Firefox, as the Chromium mode does (test_a_changed_framework...).
+        binary = fake_browser(self, files={"Firefox.app/Contents/Resources/omni.ja": "omni"},
+                              binary="Firefox.app/Contents/MacOS/firefox")
+        folder = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(binary))))
+        with open(os.path.join(folder, driver.MANIFEST), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with open(os.path.join(folder, "Firefox.app/Contents/Resources/omni.ja"), "w") as f:
+            f.write("changed")
+        before, spawned, guards = set(driver.RUN_PIDS), [], []
+        with mock.patch.object(driver, "FIREFOX_BROWSERS", folder), \
+                mock.patch.object(driver, "FIREFOX_MANIFEST_SHA256", digest), \
+                mock.patch.object(driver.os, "posix_spawn", lambda *a, **k: spawned.append(a)), \
+                mock.patch.object(driver, "guard_binary", lambda: guards.append(1) or "/usr/bin/false"):
+            with self.assertRaisesRegex(driver.DriverError, "the test Firefox's app differs .*omni.ja"):
+                driver.Firefox()
+        self.assertEqual((spawned, guards, driver.RUN_PIDS - before), ([], [], set()))  # nothing started
+
+    def test_a_failed_start_raises_closes_own_error_naming_the_starts(self):
+        # C1-1: as the Chromium mode's start, close()'s own error wins (here OwnerFilesChanged for a stand-in of an
+        # owner file the failed start recorded), with the start's error in its words and as its cause.
+        stand_in = os.path.join(temp_folder(self), "owner-file-stand-in")
+
+        def start(ff, sites, home, owner=True):
+            if owner:
+                ff.before = {stand_in: 123}  # close() sees it changed: it is missing now
+            raise driver.DriverError("the start failed for another reason")
+
+        with mock.patch.object(driver.Firefox, "_start", start):
+            with self.assertRaisesRegex(driver.OwnerFilesChanged, "owner files changed during the run .*%s "
+                                        r"\(the start: the start failed for another reason\)$" % re.escape(stand_in)) as e:
+                driver.Firefox()
+        self.assertEqual(str(e.exception.__cause__), "the start failed for another reason")
+        with mock.patch.object(driver.Firefox, "_start", lambda ff, sites, home: start(ff, sites, home, False)):
+            with self.assertRaisesRegex(driver.DriverError, "^the start failed for another reason$"):
+                driver.Firefox()  # a close() that finds nothing: the start's own error
+
+    def test_the_start_refuses_a_devtools_server_with_another_connection_or_listener(self):
+        # C1-5, ruling (2): the start goes on only with one listener, the run's socket, holding the driver's connection.
+        ff = driver.Firefox.__new__(driver.Firefox)
+        ff.socket = os.path.join(temp_folder(self), "devtools.sock")
+        ff.check_devtools_server({"listeners": [ff.socket], "connections": 1})
+        for server in ({"listeners": [ff.socket], "connections": 2}, {"listeners": [ff.socket, "6080"], "connections": 1},
+                       {"listeners": [ff.socket + ".other"], "connections": 1}, {"listeners": [ff.socket], "connections": 0}):
+            with self.assertRaisesRegex(driver.DriverError, "DevTools server is not the driver's alone", msg=str(server)):
+                ff.check_devtools_server(server)
+
+
+class FindingsE7S7j(unittest.TestCase):
+    """F-541 and F-843 in the Chromium mode (story E7-S7j)."""
+
+    class Api:
+        """A worker whose extension API is there only from its third evaluate on."""
+
+        def __init__(self):
+            self.calls = []
+
+        def eval(self, expression, timeout=30):
+            self.calls.append(expression)
+            if "chrome" not in expression:
+                return 1  # a trivial evaluate answers at once
+            return 1 if len(self.calls) >= 3 else 0
+
+    def test_f541_a_worker_is_returned_only_once_its_extension_api_is_there(self):
+        api = self.Api()
+        self.assertIs(driver.Chrome.answering(api, ready=5, each=1), api)
+        self.assertEqual(len(api.calls), 3)
+
+    def test_f843_a_test_flag_takes_only_the_exact_double_dash_form(self):
+        driver.check_test_flags(["--log-net-log=/tmp/x/n.json", "--net-log-capture-mode=Everything"])
+        for flag in ("---log-net-log=/tmp/x/n.json", "-log-net-log=/tmp/x/n.json", "----net-log-capture-mode=x"):
+            with self.assertRaisesRegex(driver.DriverError, "takes only the exact --name form", msg=flag):
+                driver.check_test_flags([flag])
+
+    def test_f843_close_fails_when_a_starts_netlog_is_missing_or_empty(self):
+        def closed(netlog, started=True, text=None):
+            chrome = driver.Chrome.__new__(driver.Chrome)
+            chrome.folder, chrome.netlog = temp_folder(self), netlog
+            if text is not None:
+                with open(netlog, "w") as f:
+                    f.write(text)
+            chrome.pid = chrome._write = chrome._read = chrome.guard = chrome.watcher = None
+            chrome.profile = chrome.dumps = chrome.front_after = chrome.status = chrome.before = None
+            chrome.kept, chrome.hits, chrome.sent, chrome.seen = [], [], set(), set()
+            if started:
+                chrome.started = True
+            try:
+                chrome.close()
+            except driver.DriverError as e:
+                return str(e)
+            return None
+        folder = temp_folder(self)
+        self.assertIn("the start's NetLog is missing or empty", closed(os.path.join(folder, "none.json")))
+        self.assertIn("the start's NetLog is missing or empty", closed(os.path.join(folder, "empty.json"), text=""))
+        self.assertIsNone(closed(os.path.join(folder, "n.json"), text='{"constants": {}}'))
+        self.assertIsNone(closed(os.path.join(folder, "never.json"), started=False))  # no start came up
 
 
 if __name__ == "__main__":

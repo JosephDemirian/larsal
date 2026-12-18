@@ -13,6 +13,7 @@ development `key`, so an unpacked build keeps one id for the `allowed_origins`
 of Larsal's debug setup files (INT-11.2, INT-11.4); a store package has none, and
 neither has a Safari package, which ships inside Larsal.app (its app extension's
 Resources, macos/Larsal.xcodeproj). E7-S7j and E7-S7l add the Firefox and Edge builds.
+The Firefox build (E7-S7j: python3 -I extension/build.py firefox OUT) has no `key`; its add-on id is FIREFOX_ID.
 """
 
 import argparse
@@ -46,8 +47,15 @@ WORDS_SHA256 = "6d557f0693958fb5e650b68b5bee585eb82cf4da32965505c789e924743bc522
 # Safari reads `background.scripts` (MDN, manifest.json background) and the
 # minimum in browser_specific_settings.safari (INT-11.2); the background and the
 # popup tell the builds apart by these members (target.js).
+# Larsal's Firefox add-on id (INT-01.9, INT-11.2): the one id Larsal's Firefox file allows (ADDON_ID in
+# crates/larsal-browser/src/setup.rs), the same in a development and a store build.
+FIREFOX_ID = "browser@larsal.invalid"
 BROWSERS = {
     "chrome": {"minimum_chrome_version": "133"},
+    # Firefox runs background.scripts as an event page (INT-11.2); strict_min_version is INT-11's minimum, and
+    # data_collection_permissions says Larsal collects nothing (INT-11.2's table).
+    "firefox": {"browser_specific_settings": {"gecko": {"id": FIREFOX_ID, "strict_min_version": "140.0",
+                                                        "data_collection_permissions": {"required": ["none"]}}}},
     "safari": {"browser_specific_settings": {"safari": {"strict_min_version": "18.4"}}},
 }
 # R3-1 (INT-11.6): the packages whose identification key is stored wrapped, a constant build.py sets in

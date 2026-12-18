@@ -120,6 +120,10 @@
   },
   "MI11_61": { "message": "Larsal did not allow this connection." },
   "MI11_63": { "message": "Larsal closed its menu on this page because something covered it. Fill from here instead." },
+  "MI11_62": {
+    "message": "Larsal fills this page only from here. To see Larsal's menu in the page, allow the Larsal extension on all sites in $BROWSER$'s extension settings.",
+    "placeholders": { "browser": { "content": "$1" } }
+  },
   "MI11_64": { "message": "No vault is open in Larsal." },
   "MI11_65": { "message": "Stopped in Larsal. Nothing was filled." },
   "MI11_66": { "message": "Larsal has no entry for this page." },

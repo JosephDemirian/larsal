@@ -35,10 +35,27 @@ sys.path[:0] = [HERE, os.path.dirname(HERE)]
 import build  # noqa: E402
 import driver  # noqa: E402
 import test_extension as ext  # noqa: E402
+build = driver.engine_build(build)  # E7-S7j (ruling (8)): the engine's build, as test_extension's
+# E7-S7j: the engine's build names itself and its minimum in its messages (target.js); the checks name Chrome's.
+ENGINE_WORDS = {"Chrome": driver.ENGINE_NAME, "133": build.manifest("chrome").get("browser_specific_settings", {}).get(
+    "gecko", {}).get("strict_min_version", "133")}
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 MOCKUP = os.path.join(ROOT, "design", "option-a")
 POPUP = "popup/popup.html"
+# E7-S7j: the reference frames are Chrome's; the build names the browser it runs in (target.js). In each engine's run,
+# a line of the frame that is a message naming the browser is drawn with the engine's name before it is measured.
+with open(os.path.join(ROOT, "extension", "_locales", "en", "messages.json")) as words:
+    BROWSER_LINES = [m["message"].replace("$BROWSER$", "Chrome") for m in json.load(words).values()
+                     if list(m.get("placeholders", {})) == ["browser"]]
+ENGINE_FRAME = """(() => {
+  const lines = new Set(%s), walk = document.createTreeWalker(document.querySelector('#parity-frame'), NodeFilter.SHOW_TEXT);
+  const found = [];
+  for (let t = walk.nextNode(); t; t = walk.nextNode())
+    if (lines.has(t.data.trim()) || lines.has(t.parentElement.textContent.trim())) found.push(t);
+  for (const t of found) t.data = t.data.replace('Chrome', %s);
+  return found.length;
+})()""" % (json.dumps(BROWSER_LINES), json.dumps(driver.ENGINE_NAME))
 # The test package's popup takes its state from window.fed when set, and window.redraw() reads it again.
 ext.SEAMS["fed-state"] = ("popup/popup.js", "async function read() {\n",
                           "globalThis.redraw = () => refresh(); // %s\nasync function read() {\n"
@@ -362,25 +379,14 @@ def trusted_click(page, selector):
     of `selector`'s element, through DevTools."""
     x, y = page.eval(CENTER % json.dumps(selector))
     for kind in ("mousePressed", "mouseReleased"):
-        page.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        page.mouse(kind, x, y)
 
 
 def heap_text(worker):
     """The service worker's heap after a full garbage collection, as DevTools' snapshot text (every live string)."""
-    chrome = worker.chrome
-    since = len(chrome.events)
-    worker.send("HeapProfiler.enable")
-    try:
-        worker.send("HeapProfiler.collectGarbage", timeout=60)
-        worker.send("HeapProfiler.takeHeapSnapshot", {"reportProgress": False}, timeout=180)
-        with chrome.cv:
-            chunks = [e["params"]["chunk"] for e in chrome.events[since:]
-                      if e["method"] == "HeapProfiler.addHeapSnapshotChunk" and e.get("sessionId") == worker.session]
-    finally:
-        worker.send("HeapProfiler.disable")
-    text = "".join(chunks)
+    text = worker.chrome.heap_text(worker)
     if '"strings"' not in text:
-        raise AssertionError("no heap snapshot came back (%d chunks)" % len(chunks))
+        raise AssertionError("no heap snapshot came back")
     return text
 
 
@@ -547,8 +553,7 @@ def open_popup(chrome, extension_id, shown=None, timeout=10):
     got = worker.eval("chrome.action.openPopup().then(() => 'opened', (e) => String(e))")
     if got != "opened":
         raise AssertionError("action.openPopup: %s" % got)
-    target = ext.wait_for(lambda: next((i["targetId"] for i in chrome.send("Target.getTargets")["targetInfos"]
-                                        if i["url"] == url), None), timeout)
+    target = ext.wait_for(lambda: chrome.target_url(url), timeout)
     if not target:
         raise AssertionError("no popup target")
     popup = chrome.attach(target)
@@ -566,10 +571,11 @@ def wait_shown(popup, frame, timeout=10):
 
 def popup_gone(chrome, extension_id):
     url = "chrome-extension://%s/%s" % (extension_id, POPUP)
-    return all(i["url"] != url for i in chrome.send("Target.getTargets")["targetInfos"])
+    return chrome.target_url(url) is None
 
 
 def message(page, name, *subs):
+    subs = [ENGINE_WORDS.get(s, s) for s in subs]  # E7-S7j: in Firefox, Firefox and 140.0
     return page.eval("chrome.i18n.getMessage(%s, %s)" % (json.dumps(name), json.dumps(list(subs))))
 
 
@@ -1150,14 +1156,18 @@ class PopupParity(unittest.TestCase):
                     "pixels are counted as equal); each row's title is a button that opens the entry frame "
                     "(INT-11.27), so it is a control the mockup does not have (item 7: its name is its data).\n\n"
                     % T0 + "\n".join(rows) + "\n")
+            f.write("\nThis run's engine: headless %s (%s=%s).\n" % (driver.ENGINE_NAME, driver.ENGINE_VARIABLE, driver.ENGINE))
+        with open(os.path.join(cls.out, "PARITY.md")) as f:  # E7-S7j (C1-8): its words name the run's browser for Chrome
+            text = f.read()
+        with open(os.path.join(cls.out, "PARITY.md"), "w") as f:
+            f.write(text.replace("Chrome", driver.ENGINE_NAME))
 
     def tearDown(self):
         self.assertEqual(ext.outside_loopback(self.chrome.pids()), [])
 
     def popup(self, state, dark):
         popup = open_popup(self.chrome, self.id)
-        popup.send("Emulation.setEmulatedMedia", {"features": [
-            {"name": "prefers-color-scheme", "value": "dark" if dark else "light"}]})
+        popup.color_scheme("dark" if dark else "light")
         popup.eval("document.fonts.ready.then(() => 1)")
         popup.eval("window.fed = %s; window.redraw()" % json.dumps(state))
         return popup
@@ -1169,8 +1179,7 @@ class PopupParity(unittest.TestCase):
                            " return [r.x + scrollX, r.y + scrollY, r.width, r.height]; })()" % json.dumps(selector))
         if height:  # only the part the mockup's browser window shows
             box[3] = min(box[3], height)
-        data = session.send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": {
-            "x": box[0], "y": box[1], "width": box[2], "height": box[3], "scale": 1}})["data"]
+        data = session.capture(box[0], box[1], box[2], box[3])  # PNG in base64
         with open(path, "wb") as f:
             f.write(base64.b64decode(data))
         return "data:image/png;base64," + data
@@ -1198,13 +1207,14 @@ class PopupParity(unittest.TestCase):
             mine = popup.eval(SPEC % "document.querySelector('[data-frame]:not([hidden])'), document.body, "
                                      "document.querySelector('.xp')")
             controls = popup.eval(CONTROLS)
-            ax = popup.send("Accessibility.getFullAXTree")["nodes"]
+            ax = popup.ax_tree()
             levels = popup.eval(HEADINGS)
             label, line = message(popup, "MI11_101_a"), message(popup, "MI11_20", "Work, Family")  # FED's other vaults
         finally:
             popup.eval("window.close(); 1")
             ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
         where = self.mockup(title, dark)  # the screenshot's resize redraws the board: read the parts first
+        self.tab.eval(ENGINE_FRAME)  # E7-S7j: the build's own browser name
         theirs = self.tab.eval(SPEC % ", ".join(["document.querySelector('#parity-frame .xp')"] * 3))
         buttons = self.tab.eval("[...document.querySelectorAll('#parity-frame .xp button')].map((b) => b.textContent.trim())")
         b = self.shot(self.tab, where, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
@@ -1399,7 +1409,7 @@ class PopupParity(unittest.TestCase):
         b = self.shot(self.tab, where, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
         popup = open_popup(self.chrome, self.id)
         try:
-            popup.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+            popup.color_scheme(theme)
             popup.eval("document.fonts.ready.then(() => 1)")
             popup.eval("Date.now = () => %d; 1" % T0)  # the mockup's ?t=: the same code and seconds left
             popup.eval("window.fed = %s; window.redraw()" % json.dumps(self.ready_state(data)))
@@ -1412,7 +1422,7 @@ class PopupParity(unittest.TestCase):
             mine = popup.eval(SPEC_READY % (root + ", document.body, document.querySelector('.xp')"))
             controls = popup.eval(CONTROLS_IN % root)
             logos = popup.eval(LOGOS % "document.querySelector('.xp')")
-            ax = popup.send("Accessibility.getFullAXTree")["nodes"]
+            ax = popup.ax_tree()
             wrong = popup.eval(FROM_MESSAGES)
             subs = {"lock": message(popup, "MI11_22", ISO("Personal"))}  # MI11-22 names the vault (R4-3: isolated)
             rings = self.rings(popup, root)
@@ -1497,6 +1507,7 @@ class PopupParity(unittest.TestCase):
         # E7-S7f, INT-11.40: the options page from a fed state reply against the mockup's options frame.
         frame, theme = "extension-extension-options", "dark" if dark else "light"
         self.mockup("Extension options", dark)
+        self.tab.eval(ENGINE_FRAME)  # E7-S7j: the build's own browser name
         x = "document.querySelector('#parity-frame .xopts')"
         theirs = self.tab.eval(SPEC % ("%s, %s.closest('.bpage'), %s" % (x, x, x)))
         their_controls = self.tab.eval(CONTROLS_IN % x)
@@ -1509,7 +1520,7 @@ class PopupParity(unittest.TestCase):
                       seen)
         page = self.chrome.open("chrome-extension://%s/%s" % (self.id, OPTIONS), 1600, 1000)
         try:
-            page.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+            page.color_scheme(theme)
             page.eval("document.fonts.ready.then(() => 1)")
             page.eval("window.fed = %s; window.redraw()" % json.dumps(OPTIONS_FED))
             # R2-1: MI11-86 names Larsal's version (the hello's app), not the extension's (OPTIONS_FED's version).
@@ -1521,7 +1532,7 @@ class PopupParity(unittest.TestCase):
             root = "document.querySelector('.xopts')"
             mine = page.eval(SPEC % ("%s, document.body, %s" % (root, root)))
             controls = page.eval(CONTROLS_IN % root)
-            ax = page.send("Accessibility.getFullAXTree")["nodes"]
+            ax = page.ax_tree()
             wrong = page.eval(FROM_MESSAGES.replace("MI11_101_a", "MI11_100_a"))
             rings = self.rings(page, root)
             levels = page.eval(HEADINGS)
@@ -2143,8 +2154,7 @@ class PopupParity(unittest.TestCase):
                 wait_shown(popup, "locked")
                 before = popup.eval(look)
                 # The mouse over it, then over Unlock in Larsal (a control: the mouse does reach the popup).
-                over = lambda el: popup.send("Input.dispatchMouseEvent", dict(zip(("x", "y"), popup.eval(  # noqa: E731
-                    CENTER % json.dumps(el))), type="mouseMoved"))
+                over = lambda el: popup.hover(*popup.eval(CENTER % json.dumps(el)))  # noqa: E731
                 hovered = "[...document.querySelectorAll(':hover')].map((e) => e.id).filter(Boolean)"
                 over("#others")
                 time.sleep(0.3)

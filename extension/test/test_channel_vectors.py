@@ -131,6 +131,7 @@ RUN = {}
 
 
 def setUpModule():
+    if driver.ENGINE == "firefox": raise unittest.SkipTest("Firefox's temporary add-on install refuses background.service_worker; E7-S7c's test_07 proves the vectors in Firefox")  # noqa: E701 (E7-S7j)
     RUN["start"] = time.time()
 
 

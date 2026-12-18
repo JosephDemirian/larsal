@@ -560,6 +560,20 @@ function words(root = document) {
 }
 
 words();
+// INT-11.3, INT-11.23 (E7-S7j): MI11-62 above the matches frame while the user has taken the host permissions back
+// (Firefox allows it at any time); only a `false` from permissions.contains shows it, so no other frame changes.
+const HOSTS = { origins: browser.runtime.getManifest().host_permissions ?? [] }; // INT-11.3's two
+async function hosts() {
+  let all;
+  try {
+    all = await browser.permissions?.contains?.(HOSTS);
+  } catch {
+    all = undefined;
+  }
+  $('hosts').textContent = say('MI11_62', BROWSER);
+  $('hosts').hidden = all !== false;
+}
+hosts();
 $('try').addEventListener('click', () => refresh()); // MI11-09: a new hello now
 $('again').addEventListener('click', () => connect());
 $('cancel').addEventListener('click', () => {

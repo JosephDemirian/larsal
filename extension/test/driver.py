@@ -133,6 +133,11 @@ Owner safety, checked on every run:
   changed with it; a ByHost change with no such line is the owner's own and is
   only noted. The driver watches only these paths, services and lines: a
   write it does not watch is not ruled out by a passing run.
+
+Firefox mode (story E7-S7j): with LARSAL_TEST_ENGINE=firefox the same suites run
+the pinned Firefox 162.0 (FIREFOX_BROWSERS, FIREFOX_MANIFEST_SHA256), headless,
+in the same sandbox and window guard, over Firefox's DevTools protocol on a Unix
+socket of the run; its own checks are named at the Firefox class below.
 """
 
 import atexit
@@ -149,12 +154,14 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST_CHROME = "LARSAL_TEST_CHROME"  # the absolute path of the pinned test browser's binary; no fallback
@@ -348,6 +355,9 @@ def check_test_flags(args):
     if other:
         raise DriverError("refused before the start: %s: not on the driver's list of test flags (TEST_FLAGS: %s)"
                           % (", ".join(other), ", ".join(sorted(TEST_FLAGS))))
+    inexact = sorted(a for a in args if not re.match(r"--[^-]", a))  # F-843: '---name' or '-name' is not '--name'
+    if inexact:
+        raise DriverError("refused before the start: %s: a test flag takes only the exact --name form" % ", ".join(inexact))
 
 
 def connects(path):
@@ -916,6 +926,11 @@ class Session:
         self.chrome.send("Target.closeTarget", {"targetId": self.target})
 
 
+# F-541: a worker's trivial evaluate, true only once its extension API is there (a worker that answered `1` once said
+# "chrome is not defined" on its next evaluate).
+WORKER_READY = "typeof chrome === 'object' ? 1 : 0"
+
+
 class Chrome:
     """The test browser, headless, in the driver's sandbox, with a throwaway profile under a test HOME."""
 
@@ -1065,6 +1080,7 @@ class Chrome:
             raise DriverError("--use-mock-keychain is not on Chrome's command line: stop and report")
         if not denies_lookup(self.pid, "com.apple.cfprefsd.agent"):  # the live process, LD-285
             raise DriverError("the browser is not inside the driver's sandbox: stop and report")
+        self.started = True  # F-843: from here on, close() wants this start's NetLog
 
     def __enter__(self):
         return self
@@ -1208,11 +1224,12 @@ class Chrome:
 
     @staticmethod
     def answering(session, ready=30, each=5):
-        """`session` once `1` evaluates to 1 in it; DriverError when no try answers within `ready` s."""
+        """`session` once it answers that its extension API is there (F-541: `typeof chrome` is "object"); DriverError
+        when no try answers within `ready` s."""
         deadline, last = time.monotonic() + ready, None
         while time.monotonic() < deadline:
             try:
-                if session.eval("1", timeout=min(each, max(0.1, deadline - time.monotonic()))) == 1:
+                if session.eval(WORKER_READY, timeout=min(each, max(0.1, deadline - time.monotonic()))) == 1:
                     return session
             except DriverError as e:
                 last = e
@@ -1316,6 +1333,9 @@ class Chrome:
                             % (keep_dumps(self.home, dumps), ", ".join(os.path.basename(d) for d in dumps)))
         for why, path in self.kept:  # the browser has stopped: its NetLog is whole now
             self._write_connects(why, path)
+        # F-843: a start that came up and left no NetLog, or an empty one, proves nothing about its connections.
+        if getattr(self, "started", False) and not (os.path.isfile(self.netlog) and os.path.getsize(self.netlog)):
+            problems.append("STOP (rule 7): the start's NetLog is missing or empty: %s" % self.netlog)
         shutil.rmtree(self.folder, ignore_errors=True)
         self.folder = None
         if outside:
@@ -1390,3 +1410,1138 @@ def install_echo_host(home, extension_id):
         json.dump(manifest, f, indent=2)
         f.write("\n")
     return path
+
+
+# ---- Firefox mode (story E7-S7j, rulings (1) to (3) and (8)) ----------------------------------------------------
+# The pinned Firefox 162.0 (official release for Mac, LD-428), headless, in the same sandbox and window guard as the
+# Chromium mode, with a throwaway profile and the test HOME under the run root. It is driven over Firefox's own
+# DevTools remote debugging protocol (RDP: "<length>:<JSON>" packets) on a Unix socket in a 0700 folder of the run
+# (--start-debugger-server <path>; WebDriver BiDi and Marionette listen only on TCP, which the sandbox refuses).
+# The socket admits only the driver: it is in the run folder (0700), the sandbox denies every process of the run a
+# connect to its path, and the driver removes the path once it is connected, so no process connects after it. The run's demo
+# sites carry a leaf signed by a CA made for the run, trusted only in this profile's own certificate store
+# (nsIX509CertDB, never a keychain, no certificate-error bypass). Every start keeps Firefox's own network log
+# (MOZ_LOG nsSocketTransport:5 and nsHostResolver:5) in the run folder, and the kernel's sandbox rows of the run
+# (log stream), and close() fails on a lookup or connect beyond the three test names on loopback.
+ENGINE_VARIABLE = "LARSAL_TEST_ENGINE"  # the suites' one engine parameter: chromium (default) or firefox
+ENGINES = ("chromium", "firefox")
+ENGINE = os.environ.get(ENGINE_VARIABLE) or "chromium"
+ENGINE_NAME = {"chromium": "Chrome", "firefox": "Firefox"}.get(ENGINE)  # its build's name (target.js)
+if ENGINE not in ENGINES:
+    raise DriverError("%s must be one of %s, not %r" % (ENGINE_VARIABLE, ", ".join(ENGINES), ENGINE))
+# The only Firefox the driver starts (LD-428): the official 162.0 for Mac, unpacked once; its MANIFEST.json lists
+# every file of Firefox.app with its SHA-256 (110 files, 0 links), pinned here as Chromium's is.
+FIREFOX_BROWSERS = os.path.join(REAL_HOME, "Documents", "Code", "larsal-checkpoints", "tools", "firefox", "162.0")
+FIREFOX_MANIFEST_SHA256 = "38c3ee7d8d7ddec669af5ebfd5c56f70833fd153e908c165dd9f8ece7cb761f9"
+FIREFOX_NATIVE_HOSTS = "Library/Application Support/Mozilla/NativeMessagingHosts"  # INT-01.8, under the test HOME
+FIREFOX_PROFILE = "Library/Application Support/Firefox/Profiles/test"  # the throwaway profile, under the test HOME
+# Firefox's own folder, in which Larsal makes only NativeMessagingHosts (INT-01.10; MI01-07 when it is missing).
+# Firefox 162.0 does not make it itself, with every add-on scope on as well (E7-S7j's probe, a finding for the lead),
+# so the driver makes it for each run.
+FIREFOX_OWN = "Library/Application Support/Mozilla"
+FIREFOX_WINDOW = (2400, 1500)  # the browser window, inside the headless screen (MOZ_HEADLESS_WIDTH and HEIGHT)
+# Ruling (1): Firefox starts silently (SILENT_START, Firefox's own start with no window, which stays in a
+# LastWindowClosingSurvivalArea until a window opens: BrowserContentHandler.sys.mjs dch_handle), so BrowserGlue's start
+# idle tasks (run once the first browser window is restored) wait for this. One of them, the background update task's
+# targeting snapshot (BrowserGlue.sys.mjs "BackgroundUpdate", BackgroundUpdate.sys.mjs
+# scheduleFirefoxMessagingSystemTargetingSnapshotting), reads ASRouterTargeting's needsUpdate, an update check to
+# Mozilla's server; app.update.disabledForTesting stops it only under automation (UpdateServiceStub.sys.mjs). The
+# check's own test answer (CheckBrowserNeedsUpdate.setUp, "Avoid update check network call", ASRouterTargeting.sys.mjs)
+# is set first, then the first window opens. Only ChromeUtils and Components: the console with no window yet is
+# DevTools' fallback document.
+FIRST_WINDOW = """(async () => {
+  const { QueryCache } = ChromeUtils.importESModule('resource:///modules/asrouter/ASRouterTargeting.sys.mjs');
+  QueryCache.queries.CheckBrowserNeedsUpdate.setUp(false);
+  const { BrowserWindowTracker } = ChromeUtils.importESModule('resource:///modules/BrowserWindowTracker.sys.mjs');
+  const args = Components.classes['@mozilla.org/supports-string;1'].createInstance(Components.interfaces.nsISupportsString);
+  args.data = 'about:blank';
+  const w = await BrowserWindowTracker.promiseOpenWindow({ args });
+  w.resizeTo(%d, %d);
+  return 1;
+})()"""
+# Ruling (1): the owner's Firefox files, watched as the Chrome ones are (stat only) and denied to every read of the
+# run, and the crash report names of Firefox's processes. They join OWNER_PATHS and CRASH_NAMES in Firefox mode.
+FIREFOX_OWNER_PATHS = tuple(
+    os.path.join(REAL_HOME, "Library", p)
+    for p in ("Preferences/org.mozilla.firefox.plist", "Application Support/Firefox", "Application Support/Mozilla",
+              "Caches/Firefox", "Caches/Mozilla")
+) + (os.path.join(USER_FOLDERS, "X", "org.mozilla.firefox.code_sign_clone"),)
+FIREFOX_CRASH_NAMES = ("firefox", "plugin-container", "crashreporter")
+# F-844: Firefox's mach-lookup is an allow-list (deny by default, as browsers' own seatbelt profiles are): only the
+# names a headless Firefox needs to start, draw, load the demo sites, run the add-on and its native host. Built
+# from the kernel's deny rows of probes with everything denied (proof/probe): without diagnosticd, logd,
+# opendirectoryd, notifyd, the LaunchServices check-in and dirhelper Firefox stopped at once; without configd it
+# found no network; org.mozilla.machname.* are its own processes' IPC ports. SERVICES stay denied after it.
+FIREFOX_SERVICES = ('(global-name "com.apple.diagnosticd") (global-name "com.apple.logd") '
+                    '(global-name "com.apple.system.opendirectoryd.libinfo") '
+                    '(global-name "com.apple.system.opendirectoryd.membership") '
+                    '(global-name "com.apple.system.notification_center") '
+                    '(global-name "com.apple.coreservices.launchservicesd") '
+                    '(global-name "com.apple.CoreServices.coreservicesd") (global-name "com.apple.bsd.dirhelper") '
+                    '(global-name "com.apple.SystemConfiguration.configd") (global-name-prefix "org.mozilla.machname.")')
+# Ruling (1): the profile turns off every connection Firefox makes on its own. Most are the remote agent's own
+# recommended prefs (Firefox 162.0, omni.ja chrome/remote/content/shared/RecommendedPreferences.sys.mjs); the
+# others name the Firefox 162.0 file that needs them. app.update.disabledForTesting works only under automation
+# (UpdateServiceStub.sys.mjs: Cu.isInAutomation, Marionette or the remote agent running), so the update checks are
+# stopped where they start: Nimbus's targeting snapshot asked for one at every start (needsUpdate in
+# ASRouterTargeting.sys.mjs, through RemoteSettingsExperimentLoader.sys.mjs's recordTargetingContext), the background
+# update task's snapshot asks for one once the first window is restored (FIRST_WINDOW), and no update timer is due
+# during a run (app.update.lastUpdateTime.<timer>, UpdateTimerManager.sys.mjs).
+FIREFOX_PREFS = {
+    "devtools.debugger.remote-enabled": True, "devtools.debugger.prompt-connection": False,
+    "devtools.chrome.enabled": True,
+    "app.update.disabledForTesting": True, "app.update.auto": False, "app.update.checkInstallTime": False,
+    "nimbus.telemetry.targetingContextEnabled": False,
+    "termsofuse.bypassNotification": True, "datareporting.policy.dataSubmissionPolicyBypassNotification": True,
+    "datareporting.policy.dataSubmissionEnabled": False, "datareporting.policy.dataSubmissionPolicyAccepted": False,
+    "datareporting.healthreport.uploadEnabled": False, "datareporting.healthreport.service.enabled": False,
+    "datareporting.usage.uploadEnabled": False, "toolkit.telemetry.server": "data:,",
+    "toolkit.telemetry.archive.enabled": False, "telemetry.fog.test.localhost_port": -1,
+    "app.normandy.enabled": False, "app.normandy.api_url": "", "app.shield.optoutstudies.enabled": False,
+    "services.settings.server": "data:,#remote-settings-dummy/v1",
+    "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False,
+    "browser.safebrowsing.downloads.enabled": False, "browser.safebrowsing.blockedURIs.enabled": False,
+    "browser.safebrowsing.provider.google4.updateURL": "", "browser.safebrowsing.provider.mozilla.updateURL": "",
+    "network.captive-portal-service.enabled": False, "network.connectivity-service.enabled": False,
+    "dom.push.connection.enabled": False, "network.trr.mode": 5,
+    "network.dns.native_https_query": False, "network.dns.use_https_rr_as_altsvc": False,
+    "network.dns.echconfig.enabled": False, "network.http.http3.enable": False,
+    "network.dns.disablePrefetch": True, "network.prefetch-next": False, "network.http.speculative-parallel-limit": 0,
+    "network.manage-offline-status": False, "network.sntp.pools": "", "network.proxy.type": 0,
+    "network.dns.localDomains": ",".join(HOSTS),
+    "media.gmp-manager.updateEnabled": False, "media.gmp-manager.url": "", "media.gmp-provider.enabled": False,
+    "extensions.update.enabled": False, "extensions.update.notifyUser": False, "extensions.getAddons.cache.enabled": False,
+    "extensions.blocklist.enabled": False, "extensions.systemAddon.update.enabled": False,
+    "extensions.getAddons.discovery.api_url": "data:, ", "extensions.installDistroAddons": False,
+    "extensions.autoDisableScopes": 0, "extensions.enabledScopes": 5,
+    "geo.enabled": False, "geo.provider.network.url": "", "browser.region.network.url": "",
+    "browser.region.update.enabled": False,
+    "browser.newtabpage.enabled": False, "browser.newtabpage.activity-stream.testing.shouldInitializeFeeds": False,
+    "browser.newtabpage.activity-stream.showSponsoredTopSites": False, "browser.topsites.contile.enabled": False,
+    "browser.newtabpage.activity-stream.unifiedAds.endpoint": "", "browser.search.update": False,
+    "browser.urlbar.merino.endpointURL": "", "browser.urlbar.merino.ohttpConfigURL": "",
+    "browser.urlbar.merino.ohttpRelayURL": "", "browser.urlbar.suggest.searches": False,
+    "browser.urlbar.speculativeConnect.enabled": False, "browser.places.speculativeConnect.enabled": False,
+    "browser.ml.enable": False, "browser.translations.enable": False, "browser.backup.enabled": False,
+    "browser.discovery.enabled": False, "general.useragent.updates.enabled": False,
+    "places.semanticHistory.featureGate": False, "browser.pagethumbnails.capturing_disabled": True,
+    "identity.fxaccounts.enabled": False, "extensions.pocket.enabled": False,
+    "browser.startup.page": 0, "browser.startup.homepage": "about:blank", "startup.homepage_welcome_url": "about:blank",
+    "startup.homepage_welcome_url.additional": "", "browser.startup.homepage_override.mstone": "ignore",
+    "browser.aboutwelcome.enabled": False, "browser.preonboarding.enabled": False,
+    "browser.shell.checkDefaultBrowser": False, "browser.sessionstore.resume_from_crash": False,
+    "browser.tabs.warnOnClose": False, "browser.warnOnQuit": False, "toolkit.startup.max_resumed_crashes": -1,
+    "security.enterprise_roots.enabled": False, "security.osclientcerts.autoload": False, "security.OCSP.enabled": 0,
+    "security.remote_settings.intermediates.enabled": False, "security.remote_settings.crlite_filters.enabled": False,
+    "security.certerrors.mitm.priming.enabled": False,
+}
+# The update timers Firefox 162.0 registers (UpdateTimerManager.sys.mjs fires a timer whose last time is 0 about
+# 30 s after a start): each is written as done at the profile's making, so none is due within a run.
+FIREFOX_TIMERS = ("background-update-timer", "addon-background-update-timer", "xpi-signature-verification",
+                  "browser-cleanup-thumbnails", "rs-experiment-loader-timer", "legacy-heartbeat",
+                  "glean-addons-daily", "services-settings-poll-changes", "search-engine-update-timer",
+                  "region-update-timer", "suggest-ingest", "content-relevancy-timer")
+SILENT_START = "MOZ_APP_SILENT_START"  # Firefox's own silent-start variable (BrowserContentHandler.sys.mjs)
+# Ruling (1): Firefox's own environment for a run. MOZ_REMOTE_SETTINGS_DISABLED turns remote settings off
+# (services-settings/Utils.sys.mjs); MOZ_DISABLE_NONLOCAL_CONNECTIONS is Mozilla's own test harnesses' guard
+# (Firefox refuses a connect to an address that is not local and names it on stderr); macOS refuses a second
+# sandbox inside the driver's, so Firefox's own process sandboxes are off and every process runs in the driver's.
+FIREFOX_ENV = {
+    "MOZ_CRASHREPORTER_DISABLE": "1", "MOZ_CRASHREPORTER_NO_REPORT": "1", "MOZ_HEADLESS": "1",
+    "MOZ_REMOTE_SETTINGS_DISABLED": "1", "MOZ_DISABLE_NONLOCAL_CONNECTIONS": "1",
+    "MOZ_DISABLE_CONTENT_SANDBOX": "1", "MOZ_DISABLE_GMP_SANDBOX": "1", "MOZ_DISABLE_RDD_SANDBOX": "1",
+    "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX": "1", "MOZ_DISABLE_GPU_SANDBOX": "1", "MOZ_DISABLE_UTILITY_SANDBOX": "1",
+    "MOZ_HEADLESS_WIDTH": "2560", "MOZ_HEADLESS_HEIGHT": "1600",  # the headless screen, room for FIREFOX_WINDOW
+    SILENT_START: "1",  # no window until FIRST_WINDOW
+}
+FIREFOX_LOG = "timestamp,sync,nsSocketTransport:5,nsHostResolver:5"
+LOCAL_NAMES = set(HOSTS) | {"localhost", "127.0.0.1", "::1"}  # the only names a run may look up or connect to
+SANDBOX_ROWS = 'sender == "Sandbox"'  # the kernel's sandbox rows, read with log stream while a run lives
+
+
+def firefox_binary():
+    """The Firefox to start, and the only one: the binary that the pinned MANIFEST.json in FIREFOX_BROWSERS
+    (FIREFOX_MANIFEST_SHA256) names with its SHA-256, when every other file and link of its app matches too
+    (program_files, before each start). Anything else is refused: no fallback, never /Applications."""
+    folder = os.path.realpath(FIREFOX_BROWSERS)  # the real path: the folder above may be a link
+    path = os.path.join(folder, MANIFEST)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != FIREFOX_MANIFEST_SHA256:
+            raise DriverError("refused: %s is not the pinned manifest (SHA-256 %s)" % (path, FIREFOX_MANIFEST_SHA256))
+        manifest = json.loads(data)
+        binary = os.path.join(folder, manifest["binary"]["path"])
+        known = os.path.realpath(binary) == binary and file_sha256(binary) == manifest["binary"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise DriverError("refused: no pinned Firefox in %s (%s)" % (folder, e))
+    if not known:
+        raise DriverError("refused: %s is not the binary %s records" % (binary, path))
+    differ = program_files(folder, manifest, binary)
+    if differ:
+        raise DriverError("refused: the test Firefox's app differs from %s: %s%s" % (
+            path, ", ".join(differ[:10]), " and %d more" % (len(differ) - 10) if len(differ) > 10 else ""))
+    return binary
+
+
+def firefox_sandbox_profile(writable, ports, socket_path):
+    """The driver's sandbox (sandbox_profile) for Firefox: mach-lookup an allow-list (F-844), every read of the
+    owner's Firefox files denied (ruling (1)), and no process of the run may connect to the DevTools socket."""
+    profile = sandbox_profile(writable, ports)
+    lookups = "(deny mach-lookup %s)" % SERVICES
+    if profile.count(lookups) != 1:
+        raise DriverError("the sandbox profile has no single SERVICES line to turn into Firefox's allow-list")
+    profile = profile.replace(lookups, "(deny mach-lookup)\n(allow mach-lookup %s)\n%s" % (FIREFOX_SERVICES, lookups))
+    owner = " ".join(('(literal "%s")' if p.endswith(".plist") else '(subpath "%s")') % os.path.realpath(p)
+                     for p in FIREFOX_OWNER_PATHS)  # real paths: the sandbox sees /private/var, never /var
+    real = os.path.realpath(os.path.dirname(socket_path))
+    if '"' in socket_path or "\\" in socket_path:
+        raise DriverError("a sandbox path cannot hold a quote or a backslash: %r" % socket_path)
+    return profile + "(deny file-read* %s)\n(deny network-outbound (remote unix-socket (literal \"%s\")))\n" % (
+        owner, os.path.join(real, os.path.basename(socket_path)))
+
+
+def firefox_log_names(folder):
+    """Ruling (1): every name Firefox looked up or opened a socket to, and every address it tried, from the MOZ_LOG
+    files of a run (the parent's and each child's), as (kind, value) pairs."""
+    found = set()
+    for name in sorted(os.listdir(folder)):
+        if not name.startswith("moz.log"):
+            continue
+        with open(os.path.join(folder, name), errors="replace") as f:
+            for line in f:
+                for kind, pattern in (("lookup", r"Resolving host \[([^\]]*)\]"),
+                                      ("socket", r"nsSocketTransport::Init \[[^\]]*? host=(\S+?):\d+ "),
+                                      ("address", r"trying address: (\S+)")):
+                    m = re.search(pattern, line)
+                    if m:
+                        found.add((kind, m.group(1)))
+    return found
+
+
+def outside_names(found):
+    """The pairs of firefox_log_names that leave the three test names on loopback."""
+    return sorted((k, v) for k, v in found if v.strip("[]") not in LOCAL_NAMES)
+
+
+def sandbox_denials(path, pids):
+    """The kernel's sandbox deny rows of `pids` in a log stream file: (process, PID, operation, argument)."""
+    rows = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                m = re.search(r"Sandbox: (.+?)\((\d+)\) deny\(\d+\) (\S+) ?(.*)$", line)
+                if m and int(m.group(2)) in pids:
+                    rows.append((m.group(1), int(m.group(2)), m.group(3), m.group(4).strip()))
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def listening_ip(pids):
+    """Ruling (2): the internet sockets of `pids` that listen, on any address, loopback included (lsof, read only)."""
+    rows = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-i", "-sTCP:LISTEN", "-p", ",".join(map(str, pids)),
+                           "-F", "n"], capture_output=True, text=True).stdout.splitlines()
+    return [r[1:] for r in rows if r.startswith("n")]
+
+
+class RemoteDebugging:
+    """A client of Firefox's DevTools remote debugging protocol over a Unix socket: each packet is the length of
+    its JSON in decimal, a colon and the JSON. A request names an actor and a type; its reply comes from that actor,
+    replies of one actor in order; events carry a type of their own (EVENTS) and go to `events`."""
+
+    EVENTS = {"evaluationResult", "tabListChanged", "addonListChanged", "target-available-form",
+              "target-destroyed-form", "resources-available-array", "resources-updated-array",
+              "resources-destroyed-array", "descriptor-destroyed", "workerListChanged", "processListChanged",
+              "frameUpdate", "tabNavigated", "newSource", "consoleAPICall", "pageError", "forwardingCancelled",
+              "tabDetached", "logMessage", "lastPrivateContextExited", "willNavigate", "navigate",
+              "documentEvent", "networkEvent", "networkEventUpdate"}
+
+    def __init__(self, path, timeout=30):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self.sock.settimeout(None)
+        self.cv = threading.Condition()
+        self.events, self.pending, self.closed, self.lock = [], {}, False, threading.Lock()
+        threading.Thread(target=self._reader, daemon=True).start()
+        with self.cv:
+            self.cv.wait_for(lambda: any(e.get("from") == "root" for e in self.events) or self.closed, timeout)
+        self.hello = next((e for e in self.events if e.get("from") == "root"), None)
+        if not self.hello:
+            raise DriverError("Firefox's DevTools server sent no hello")
+
+    def _reader(self):
+        buffer = b""
+        try:
+            while True:
+                chunk = self.sock.recv(1 << 16)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    colon = buffer.find(b":")
+                    if colon < 0 or not buffer[:colon].isdigit():
+                        if colon >= 0:
+                            raise DriverError("not a JSON packet: %r" % buffer[:40])
+                        break
+                    size = int(buffer[:colon])
+                    if len(buffer) < colon + 1 + size:
+                        break
+                    packet = json.loads(buffer[colon + 1:colon + 1 + size])
+                    buffer = buffer[colon + 1 + size:]
+                    with self.cv:
+                        slots = self.pending.get(packet.get("from"))
+                        if packet.get("type") in self.EVENTS or not slots:
+                            self.events.append(packet)
+                        else:
+                            slots.pop(0).append(packet)
+                        self.cv.notify_all()
+        except (OSError, ValueError, DriverError):
+            pass
+        finally:
+            with self.cv:
+                self.closed = True
+                self.cv.notify_all()
+
+    def request(self, to, kind, timeout=30, **fields):
+        data = json.dumps(dict(fields, to=to, type=kind)).encode()
+        slot = []
+        with self.lock:  # one request on the wire at a time, so each actor's replies keep its requests' order
+            with self.cv:
+                self.pending.setdefault(to, []).append(slot)
+            try:
+                self.sock.sendall(str(len(data)).encode() + b":" + data)
+            except OSError as e:
+                raise DriverError("%s %s: Firefox's DevTools socket is closed (%s)" % (to, kind, e))
+        with self.cv:
+            self.cv.wait_for(lambda: slot or self.closed, timeout)
+            if not slot and slot in self.pending.get(to, []):
+                self.pending[to].remove(slot)
+        if not slot:
+            raise DriverError("%s %s: no answer from Firefox" % (to, kind))
+        if "error" in slot[0]:
+            raise DriverError("%s %s: %s: %s" % (to, kind, slot[0]["error"], slot[0].get("message")))
+        return slot[0]
+
+    def wait_event(self, test, since=0, timeout=30):
+        with self.cv:
+            self.cv.wait_for(lambda: any(test(e) for e in self.events[since:]) or self.closed, timeout)
+            return next((e for e in self.events[since:] if test(e)), None)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class FirefoxSites(TestSites):
+    """TestSites for Firefox (ruling (3)): the same three test names on the same https demo server, whose leaf is
+    signed by a CA made for the run; the CA is trusted only in the run's profile (Firefox.trust). The Chromium
+    mode keeps TestSites' own leaf and its SPKI flag."""
+
+    def __init__(self, folder, root=os.path.join(HERE, "sites")):
+        ca_key, ca = os.path.join(folder, "run-ca-key.pem"), os.path.join(folder, "run-ca.pem")
+        key, request, cert = (os.path.join(folder, n) for n in ("site-key.pem", "site.csr", "site-cert.pem"))
+        ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve",
+              "-nodes", "-sha256"]
+        # A P-256 CA for one day that can sign only leaves (pathlen 0), and a P-256 leaf it signs (CA:FALSE); both
+        # live only in this folder.
+        subprocess.run(["/usr/bin/openssl", "req", "-x509"] + ec + [
+            "-keyout", ca_key, "-out", ca, "-days", "1", "-subj", "/CN=Larsal test run CA",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign"], check=True, capture_output=True)
+        subprocess.run(["/usr/bin/openssl", "req", "-new"] + ec + [
+            "-keyout", key, "-out", request, "-subj", "/CN=site-a.test"], check=True, capture_output=True)
+        extensions = os.path.join(folder, "site.ext")
+        with open(extensions, "w") as f:
+            f.write("subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
+                    "keyUsage=critical,digitalSignature\n" % ",".join("DNS:" + h for h in HOSTS))
+        subprocess.run(["/usr/bin/openssl", "x509", "-req", "-in", request, "-CA", ca, "-CAkey", ca_key,
+                        "-CAcreateserial", "-days", "1", "-sha256", "-extfile", extensions, "-out", cert],
+                       check=True, capture_output=True)
+        for path in (ca_key, key):
+            os.chmod(path, 0o600)
+        self.cert, self.ca = cert, ca
+        self.ca_der = subprocess.run(["/usr/bin/openssl", "x509", "-in", ca, "-outform", "DER"], check=True,
+                                     capture_output=True).stdout
+        self.spki = None  # no SPKI flag: Firefox trusts the run CA in its profile instead
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def send_head(self):
+                host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+                if host not in HOSTS:
+                    self.send_error(404)
+                    return None
+                self.directory = os.path.join(root, host)
+                return super().send_head()
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def finish_request(self, request, address):
+                tls = context.wrap_socket(request, server_side=True)
+                try:
+                    super().finish_request(tls, address)
+                finally:
+                    tls.close()
+
+            def handle_error(self, request, address):
+                pass
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+# Ruling (8): the browser protocol steps the suites need, each a method with a Chromium body (Session) and a
+# Firefox body (FirefoxSession). The content-process code runs with the system principal in the process that holds
+# the document (DevTools' process target), on the document's own window: trusted input as a user's
+# (Window.synthesizeMouseEvent, windowUtils, nsITextInputProcessor, the calls Mozilla's own test harness makes), and
+# user activation (WebDriver BiDi's notifyUserGestureActivation, omni.ja chrome/remote/content/shared/Realm.sys.mjs).
+# A content process's DevTools console is a system sandbox with ChromeUtils and Components only (Firefox 162.0,
+# browser/omni.ja chrome/devtools/modules/devtools/server/actors/targets/content-process.js): the document's window
+# is found among the process's own windows (its window watcher) by its browsing context's id.
+_IN_DOCUMENT = """(() => {
+  const Cc = Components.classes, Ci = Components.interfaces;
+  let w = null;
+  for (const top of Cc['@mozilla.org/embedcomp/window-watcher;1'].getService(Ci.nsIWindowWatcher).getWindowEnumerator()) {
+    w = top.browsingContext?.getAllBrowsingContextsInSubtree().find((c) => c.id === %(id)d)?.window ?? null;
+    if (w) break;
+  }
+  if (!w) throw new Error('no document of browsing context %(id)d in this process');
+  %(body)s
+})()"""
+AX_TREE = """const svc = Cc['@mozilla.org/accessibilityService;1'].getService(Ci.nsIAccessibilityService);
+const roles = { pushbutton: 'button', 'toggle button': 'button' };
+const read = () => {
+  const out = [];
+  const walk = (a) => {
+    const role = svc.getStringRole(a.role);
+    out.push({ role: { value: roles[role] ?? role }, name: { value: a.name ?? '' } });
+    for (let c = a.firstChild; c; c = c.nextSibling) walk(c);
+  };
+  const doc = svc.getAccessibleFor(w.document);
+  if (doc) walk(doc);
+  return out;
+};
+return (async () => {
+  let last = '';
+  for (let i = 0; i < 50; i++) {
+    const now = JSON.stringify(read());
+    if (now === last && now !== '[]') return JSON.parse(now);
+    last = now;
+    await new Promise((r) => w.setTimeout(r, 100));
+  }
+  throw new Error('no settled accessibility tree');
+})();"""
+
+
+def _session_mouse(self, kind, x, y):
+    """A mouse event the browser takes as the user's (isTrusted, with user activation), at (x, y) in the page."""
+    self.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+
+
+def _session_hover(self, x, y):
+    self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+
+
+def _session_color_scheme(self, theme):
+    self.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+
+
+def _session_capture(self, x, y, width, height):
+    """The page's area (x, y, width, height) at scale 1, beyond the viewport too: a PNG, in base64."""
+    return self.send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": {
+        "x": x, "y": y, "width": width, "height": height, "scale": 1}})["data"]
+
+
+def _session_ax_tree(self):
+    """The accessibility tree's nodes, as DevTools gives them (Accessibility.getFullAXTree)."""
+    return self.send("Accessibility.getFullAXTree")["nodes"]
+
+
+def _chrome_target_url(self, url):
+    """The id of an open target whose URL is `url`, or None."""
+    return next((i["targetId"] for i in self.send("Target.getTargets")["targetInfos"] if i["url"] == url), None)
+
+
+def _chrome_heap_text(self, worker):
+    """The service worker's heap after a full garbage collection, as DevTools' snapshot text (every live string)."""
+    since = len(self.events)
+    worker.send("HeapProfiler.enable")
+    try:
+        worker.send("HeapProfiler.collectGarbage", timeout=60)
+        worker.send("HeapProfiler.takeHeapSnapshot", {"reportProgress": False}, timeout=180)
+        with self.cv:
+            chunks = [e["params"]["chunk"] for e in self.events[since:]
+                      if e["method"] == "HeapProfiler.addHeapSnapshotChunk" and e.get("sessionId") == worker.session]
+    finally:
+        worker.send("HeapProfiler.disable")
+    return "".join(chunks)
+
+
+Session.mouse, Session.hover, Session.color_scheme = _session_mouse, _session_hover, _session_color_scheme
+Session.capture, Session.ax_tree = _session_capture, _session_ax_tree
+Chrome.target_url, Chrome.heap_text = _chrome_target_url, _chrome_heap_text
+
+
+class FirefoxSession:
+    """One Firefox document the driver evaluates in, through its DevTools console: a tab, the popup or the
+    background page. Same methods as Session."""
+
+    def __init__(self, firefox, form, descriptor=None, browser=None):
+        self.chrome, self.form, self.descriptor = firefox, form, descriptor  # the suites call the browser "chrome"
+        self.browser = browser  # a tab's <browser> id (browserId), which stays when a load changes its process
+        self.target = form["actor"]
+        self.session = form["actor"]
+
+    def in_tab(self, body):
+        """`body` in the parent with `b`, this tab's <browser>, and `g`, its window's gBrowser."""
+        return self.chrome.chrome_eval(
+            "(() => { for (const w of Services.wm.getEnumerator('navigator:browser')) { const b = w.gBrowser.browsers"
+            ".find((x) => x.browserId === %d); if (b) { const g = w.gBrowser; %s } } throw new Error('no tab'); })()"
+            % (self.browser, body))
+
+    @property
+    def context(self):
+        return self.form["browsingContextID"]
+
+    def send(self, method, params=None, timeout=30):
+        """The few Chrome protocol steps the suites send themselves, in Firefox terms; any other is refused."""
+        params = params or {}
+        if method == "Page.enable":
+            return {}
+        if method == "Input.insertText":
+            self.chrome.in_document(self, "w.windowUtils.sendContentCommandEvent('insertText', null, %s); return 1;"
+                                    % json.dumps(params["text"]))
+            return {}
+        if method == "Input.dispatchKeyEvent":
+            step = {"keyDown": "keydown", "rawKeyDown": "keydown", "keyUp": "keyup"}[params["type"]]
+            self.chrome.in_document(self, "const t = Cc['@mozilla.org/text-input-processor;1'].createInstance("
+                                    "Ci.nsITextInputProcessor); t.beginInputTransactionForTests(w); t.%s(new "
+                                    "w.KeyboardEvent('', { key: %s, code: %s })); return 1;"
+                                    % (step, json.dumps(params.get("key")), json.dumps(params.get("code"))))
+            return {}
+        raise DriverError("%s: no Chrome protocol in Firefox mode (ruling (8): a driver method per need)" % method)
+
+    def eval(self, expression, timeout=30, gesture=False):
+        """Runs a script and returns its JSON value; a promise is awaited. gesture=True gives the document a user
+        activation first (WebDriver BiDi's way), so the script runs as after a user action."""
+        if gesture:
+            self.chrome.in_document(self, "w.document.notifyUserGestureActivation(); return 1;")
+        return self.chrome.evaluate(self.form["consoleActor"], expression, timeout)
+
+    def load(self, url):
+        """Starts loading `url` (Firefox's form, url()) in this tab, as the address bar would; returns that form."""
+        url = self.chrome.url(url)
+        self.in_tab("b.loadURI(Services.io.newURI(%s), { triggeringPrincipal: "
+                    "Services.scriptSecurityManager.getSystemPrincipal() }); return 1;" % json.dumps(url))
+        return url
+
+    def navigate(self, url, timeout=30):
+        """Loads `url` in this tab and waits for its load event; the tab's new document is this session's."""
+        self.form = self.chrome.tab_form(self.descriptor, self.load(url), timeout)
+        return {}
+
+    def screenshot(self, path):
+        with open(path, "wb") as f:
+            f.write(self.chrome.capture(self))
+        return path
+
+    def mouse(self, kind, x, y):
+        """A trusted mouse event in the document's process, as WebDriver BiDi sends one (omni.ja
+        chrome/remote/content/external/EventUtils.js synthesizeMouseAtPoint: Window.synthesizeMouseEvent), so a
+        press gives user activation."""
+        step = {"mousePressed": "mousedown", "mouseReleased": "mouseup", "mouseMoved": "mousemove"}[kind]
+        self.chrome.in_document(self, "w.synthesizeMouseEvent(%s, %s, %s, { button: 0, clickCount: 1, inputSource: "
+                                "w.MouseEvent.MOZ_SOURCE_MOUSE }, { isDOMEventSynthesized: true, "
+                                "isWidgetEventSynthesized: false, isAsyncEnabled: false }); return 1;"
+                                % (json.dumps(step), json.dumps(x), json.dumps(y)))
+
+    def hover(self, x, y):
+        self.mouse("mouseMoved", x, y)
+
+    def color_scheme(self, theme):
+        self.chrome.chrome_eval("(() => { BrowsingContext.get(%d).top.prefersColorSchemeOverride = %s; return 1; })()"
+                                % (self.context, json.dumps(theme or "none")))
+
+    def capture(self, x, y, width, height):
+        return base64.b64encode(self.chrome.capture(self, (x, y, width, height))).decode()
+
+    def ax_tree(self):
+        """The document's accessibility tree in Chrome's node form ({role: {value}, name: {value}}), from Firefox's
+        own accessibility service in the document's process (the tree its DevTools' accessibility panel reads),
+        once two reads 100 ms apart agree; Firefox's "pushbutton" is Chrome's "button"."""
+        return self.chrome.in_document(self, AX_TREE, 30)
+
+    def close(self):
+        if not self.descriptor:  # the popup closes itself, as a click outside it would
+            try:
+                self.chrome.evaluate(self.form["consoleActor"], "window.close(), 1", 5)
+            except DriverError:
+                pass
+            return
+        self.in_tab("g.removeTab(g.getTabForBrowser(b)); return 1;")
+
+
+class Firefox:
+    """The pinned Firefox, headless, in the driver's sandbox, with a throwaway profile under a test HOME: the
+    Chrome class's interface (the suites name it "chrome"), driven over DevTools on the run's Unix socket."""
+
+    def __init__(self, sites=None, home=None, args=()):
+        self.folder = run_root("larsal-firefox-")
+        self.pid = self.home = self.profile = self.binary = self.rdp = self.guard = self.watcher = None
+        self.closed, self.status, self.sent = False, None, set()
+        self.port = self.sandbox = self.socket = self.stream = self.parent = self.rows = None
+        self.network, self.denials = set(), []
+        self.front_before = self.front_after = self.before = None
+        self.hits, self.seen, self.events = [], set(), []
+        self.addons, self.descriptors, self.process_consoles = {}, {}, {}
+        self.cv = threading.Condition()
+        self.sites = sites
+        try:
+            if args:
+                raise DriverError("refused before the start: Firefox mode takes no test flags: %s" % ", ".join(args))
+            self._start(sites, home)
+        except BaseException as e:
+            try:
+                self.close()
+            except DriverError as c:  # C1-1: close()'s own error (an owner file, a STOP row) names the start's too
+                c.args = ("%s (the start: %s)" % (c, e),)
+                raise c from e
+            raise
+
+    def _start(self, sites, home):
+        self.binary = firefox_binary()  # refused before anything starts
+        BUNDLES.update({bundle_id(self.binary)} - {None})
+        self.home = check_test_home(home or os.path.join(self.folder, "home"))
+        root = os.path.dirname(self.home)
+        if not root.startswith("/private/tmp/"):
+            raise DriverError("the test HOME must be in a folder of its run under /tmp, not in %s" % root)
+        self.writable = (os.path.realpath(self.folder), check_run_root(root))
+        user = inside(self.home, FIREFOX_PROFILE + "/user.js")  # so no link on the profile's path either
+        self.profile = os.path.dirname(user)
+        os.makedirs(self.profile, exist_ok=True)
+        os.makedirs(inside(self.home, FIREFOX_OWN), exist_ok=True)  # Firefox's own folder (INT-01.10), see FIREFOX_OWN
+        now = int(time.time())
+        prefs = dict(FIREFOX_PREFS, **{"app.update.lastUpdateTime." + t: now for t in FIREFOX_TIMERS})
+        with open(user, "w") as f:
+            for name, value in sorted(prefs.items()):
+                f.write("user_pref(%s, %s);\n" % (json.dumps(name), json.dumps(value)))
+        os.makedirs(os.path.join(self.folder, "tmp"))
+        # Ruling (2): the socket in the run folder, which run_root made with mkdtemp: 0700, this user's only.
+        self.socket = os.path.join(os.path.realpath(self.folder), "devtools.sock")
+        self.before = owner_times(OWNER_PATHS)
+        new_crash_reports()
+        _BASELINE.setdefault("byhost", byhost_times())
+        self.guard = subprocess.Popen([guard_binary(), str(os.getpid())], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True,
+                                      env=dict(os.environ, LARSAL_TEST_INSTANCE_DIR=self.folder))
+        ready = self.guard.stdout.readline().split()
+        if ready[:1] != ["ready"]:
+            raise DriverError("window guard did not start: %r" % ready)
+        self.front_before = int(ready[1])
+        RUN_PIDS.add(self.guard.pid)
+        # Ruling (1): the kernel's sandbox rows while the run lives (log stream; log show may miss them).
+        self.rows = os.path.join(self.folder, "sandbox-rows.txt")
+        with open(self.rows, "w") as out:
+            self.stream = subprocess.Popen(["/usr/bin/log", "stream", "--style", "compact", "--predicate",
+                                            SANDBOX_ROWS], stdout=out, stderr=subprocess.STDOUT)
+        RUN_PIDS.add(self.stream.pid)
+        env = dict(FIREFOX_ENV, **{
+            "HOME": self.home, "CFFIXED_USER_HOME": self.home, "TMPDIR": os.path.join(self.folder, "tmp"),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+            "RUSTUP_HOME": os.path.join(REAL_HOME, ".rustup"), "RUSTUP_AUTO_INSTALL": "0",
+            "LARSAL_TEST_INSTANCE_DIR": os.path.realpath(self.folder),
+            "MOZ_LOG": FIREFOX_LOG, "MOZ_LOG_FILE": os.path.join(self.folder, "moz.log"),
+        })
+        self.port = sites.port if sites else None
+        self.sandbox = firefox_sandbox_profile(self.writable, (self.port,) if sites else (), self.socket)
+        argv = sandboxed([self.binary, "--headless", "--no-remote", "--profile", self.profile,
+                          "--start-debugger-server", self.socket], self.sandbox)  # no window: FIRST_WINDOW
+        actions = [(os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+                   (os.POSIX_SPAWN_OPEN, 1, os.path.join(self.folder, "firefox.log"),
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                   (os.POSIX_SPAWN_DUP2, 1, 2)]
+        self.pid = os.posix_spawn(argv[0], argv, env, file_actions=actions)
+        RUN_PIDS.add(self.pid)
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+        self.watcher.start()
+        threading.Thread(target=self._watch_owner, daemon=True).start()
+        deadline = time.monotonic() + 60
+        while not os.path.exists(self.socket):
+            if time.monotonic() > deadline or self._exited(0):
+                raise DriverError("Firefox opened no DevTools socket in the run folder%s" % self._hit_note())
+            time.sleep(0.1)
+        self.rdp = RemoteDebugging(self.socket)
+        os.unlink(self.socket)  # ruling (2): the driver's connection is the only one; no process connects after it
+        if not denies_lookup(self.pid, "com.apple.cfprefsd.agent"):  # the live process, LD-285
+            raise DriverError("Firefox is not inside the driver's sandbox: stop and report")
+        self.root = self.rdp.request("root", "getRoot")
+        process = self.rdp.request("root", "getProcess", id=0)["processDescriptor"]
+        self.parent = self.rdp.request(process["actor"], "getTarget")["process"]["consoleActor"]
+        self.check_devtools_server(self.devtools_server())
+        self.chrome_eval(FIRST_WINDOW % FIREFOX_WINDOW, 60)
+        # The parent's console again, now on the browser window (each getTarget makes a new target).
+        self.parent = self.rdp.request(process["actor"], "getTarget")["process"]["consoleActor"]
+        if sites:
+            self.trust(sites.ca_der)
+
+    def devtools_server(self):
+        """Ruling (2): Firefox's own DevTools server (DevToolsStartup.sys.mjs starts it in the distinct system
+        principal loader): the paths it listens on and how many connections it holds."""
+        return self.chrome_eval("""(() => {
+  const { useDistinctSystemPrincipalLoader, releaseDistinctSystemPrincipalLoader } = ChromeUtils.importESModule(
+    'resource://devtools/shared/loader/DistinctSystemPrincipalLoader.sys.mjs', { global: 'shared' });
+  const me = {};
+  const { DevToolsServer } = useDistinctSystemPrincipalLoader(me).require('resource://devtools/server/devtools-server.js');
+  const found = { listeners: DevToolsServer._listeners.map((l) => String(l.portOrPath)),
+                  connections: Object.keys(DevToolsServer._connections).length };
+  releaseDistinctSystemPrincipalLoader(me);
+  return found;
+})()""")
+
+    def check_devtools_server(self, server):
+        """Ruling (2), each start: devtools_server's answer must be one listener, the run's socket path, holding
+        one connection, the driver's; anything else stops the start."""
+        if server != {"listeners": [self.socket], "connections": 1}:  # ruling (2): the driver's is the only one
+            raise DriverError("Firefox's DevTools server is not the driver's alone: %s" % server)
+
+    def trust(self, der):
+        """Ruling (3): the run's CA, trusted for TLS servers in this profile's own certificate store only."""
+        return self.chrome_eval("Cc['@mozilla.org/security/x509certdb;1'].getService(Ci.nsIX509CertDB)"
+                                ".addCertFromBase64(%s, 'C,,').commonName" % json.dumps(base64.b64encode(der).decode()))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    _watch = Chrome._watch
+    answering = staticmethod(Chrome.answering)
+    _exited = Chrome._exited
+    _kill = Chrome._kill
+    _hit_note = Chrome._hit_note
+
+    def _watch_owner(self):
+        while self.pid and not self.closed:
+            if owner_times(tuple(self.before)) != self.before:
+                self._kill()
+                return
+            if abs(time.time() - time.monotonic() - CLOCK) > 5:
+                CLOCK_STEPS.append(time.time())
+            try:
+                self.pids()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            time.sleep(0.5)
+
+    # ---- evaluation
+    def evaluate(self, console, expression, timeout=30, **fields):
+        """The JSON value of `expression` in a console actor's document (a promise is awaited), as Chrome's
+        Runtime.evaluate with returnByValue gives it; DriverError("script failed: ...") when it throws or rejects."""
+        since = len(self.rdp.events)
+        rid = self.rdp.request(console, "evaluateJSAsync", timeout, text=expression, mapped={"await": True},
+                               **fields)["resultID"]
+        reply = self.rdp.wait_event(lambda e: e.get("type") == "evaluationResult" and e.get("resultID") == rid,
+                                    since, timeout)
+        if reply is None:
+            raise DriverError("no answer from Firefox to an evaluate in %s%s" % (console, self._hit_note()))
+        if reply.get("exceptionMessage") or reply.get("topLevelAwaitRejected") or reply.get("exception") is not None:
+            text = reply.get("exceptionMessage")
+            if not text:
+                text = self._text(console, reply.get("exception") or reply.get("result"))
+            raise DriverError("script failed: %s" % text)
+        return self._value(console, reply.get("result"))
+
+    def _long(self, grip):
+        return self.rdp.request(grip["actor"], "substring", start=0, end=grip["length"])["substring"]
+
+    def _value(self, console, grip):
+        if not isinstance(grip, dict):
+            return grip
+        kind = grip.get("type")
+        if kind == "longString":
+            return self._long(grip)
+        if "actor" not in grip:
+            return None  # undefined, null, NaN, Infinity, -0 and BigInt: Chrome's returnByValue gives no value
+        text = self.evaluate(console, "JSON.stringify(_self)", 30, selectedObjectActor=grip["actor"])
+        return json.loads(text) if isinstance(text, str) else None
+
+    def _text(self, console, grip):
+        if not isinstance(grip, dict):
+            return str(grip)
+        if grip.get("type") == "longString":
+            return self._long(grip)
+        if "actor" in grip:
+            try:
+                return self.evaluate(console, "String(_self)", 30, selectedObjectActor=grip["actor"])
+            except DriverError as e:
+                return str(e)
+        return grip.get("type")
+
+    def chrome_eval(self, expression, timeout=30):
+        """`expression` in Firefox's parent process, with the system principal (the Browser Toolbox's console)."""
+        return self.evaluate(self.parent, expression, timeout)
+
+    def in_document(self, session, body, timeout=30):
+        """`body` (a function body over `w`, the document's window) in the process that holds `session`'s
+        document, with the system principal, on that very window."""
+        pid = self.chrome_eval("BrowsingContext.get(%d).currentWindowGlobal.osPid" % session.context)
+        console = self.process_consoles.get(pid)
+        if console is None:
+            for process in self.rdp.request("root", "listProcesses")["processes"]:
+                target = self.rdp.request(process["actor"], "getTarget").get("process") or {}
+                self.process_consoles[target.get("processID")] = target.get("consoleActor")
+            console = self.process_consoles.get(pid)
+        if console is None:
+            raise DriverError("no DevTools target for Firefox's process %s" % pid)
+        return self.evaluate(console, _IN_DOCUMENT % {"id": session.context, "body": body}, timeout)
+
+    # ---- extensions
+    def load_extension(self, path):
+        """Installs `path` as a temporary add-on (ruling (2): the addons actor's installTemporaryAddon, the way
+        about:debugging and web-ext load one) and returns its id."""
+        added = self.rdp.request(self.root["addonsActor"], "installTemporaryAddon", 60,
+                                 addonPath=os.path.realpath(path), openDevTools=False)["addon"]["id"]
+        host = self.chrome_eval("WebExtensionPolicy.getByID(%s).mozExtensionHostname" % json.dumps(added))
+        self.addons[added] = host
+        return added
+
+    def url(self, url):
+        """A page of a loaded add-on as the suites name it (chrome-extension://<id>/...) in Firefox's form
+        (moz-extension://<this run's UUID for the id>/...); any other URL as it is."""
+        for added, host in self.addons.items():
+            if url.startswith("chrome-extension://%s/" % added):
+                return "moz-extension://%s/%s" % (host, url[len("chrome-extension://%s/" % added):])
+        return url
+
+    def remove_extension(self, extension_id):
+        self.rdp.request(self.root["addonsActor"], "uninstallAddon", 60, addonId=extension_id)
+        self.addons.pop(extension_id, None)
+
+    def descriptor(self, extension_id):
+        found = next((a for a in self.rdp.request("root", "listAddons")["addons"] if a.get("id") == extension_id),
+                     None)
+        if not found:
+            raise DriverError("no add-on %s" % extension_id)
+        return found["actor"]
+
+    def watcher_of(self, extension_id):
+        """The add-on's DevTools watcher, watching its documents (the background page, the popup, its tabs).
+        While it watches, Firefox keeps the event page from its idle stop (DebugUtils' "DevTools attached")."""
+        if extension_id not in self.descriptors:
+            actor = self.descriptor(extension_id)
+            watcher = self.rdp.request(actor, "getWatcher", isServerTargetSwitchingEnabled=True)["actor"]
+            self.rdp.request(watcher, "watchTargets", 60, targetType="frame")
+            self.descriptors[extension_id] = watcher
+        return self.descriptors[extension_id]
+
+    def extension_targets(self, extension_id):
+        """The forms of the add-on's live documents, by URL (the watcher's target-available-form events, less the
+        destroyed ones)."""
+        self.watcher_of(extension_id)
+        live = {}
+        for event in list(self.rdp.events):
+            if event.get("type") == "target-available-form":
+                form = event.get("target") or {}
+                live[form.get("actor")] = form
+            elif event.get("type") == "target-destroyed-form":
+                live.pop((event.get("target") or {}).get("actor"), None)
+        return [f for f in live.values() if f.get("url")]
+
+    def worker(self, extension_id, timeout=10, ready=30):
+        """The add-on's background page (Firefox runs background.scripts as an event page): its document, once
+        it answers a trivial evaluate. It wakes the page when it was stopped."""
+        host = self.addons.get(extension_id)
+        page = "moz-extension://%s/" % host
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.chrome_eval("(() => { const e = WebExtensionPolicy.getByID(%s).extension; if (e.backgroundState == "
+                             "'stopped') e.wakeupBackground(); return 1; })()" % json.dumps(extension_id))
+            for form in self.extension_targets(extension_id):
+                if form["url"].startswith(page) and form["url"].endswith("_generated_background_page.html"):
+                    return self.answering(FirefoxSession(self, form), ready)
+            time.sleep(0.2)
+        raise DriverError("no background page for " + extension_id)
+
+    def target_url(self, url):
+        """The actor of an open document of a loaded add-on whose URL is `url` (the popup), or None."""
+        url = self.url(url)
+        for extension_id in self.addons:
+            for form in self.extension_targets(extension_id):
+                if form["url"] == url:
+                    return form["actor"]
+        return None
+
+    def attach(self, target):
+        for extension_id in self.addons:
+            for form in self.extension_targets(extension_id):
+                if form["actor"] == target:
+                    return FirefoxSession(self, form)
+        raise DriverError("no Firefox document %s" % target)
+
+    def heap_text(self, worker):
+        raise unittest.SkipTest("not run in Firefox: its heap snapshot API (ChromeUtils.saveHeapSnapshot, HeapSnapshot's "
+                                "takeCensus, describeNode, computeDominatorTree, computeShortestPaths; Firefox 162.0 "
+                                "devtools/shared/heapsnapshot) gives counts, sizes, types and paths, never a string's "
+                                "text; the same background code is searched in Chromium")
+
+    # ---- tabs
+    def open(self, url="about:blank", width=800, height=600):
+        """Opens a new tab at `url` (Firefox's form, url()) and returns its Session. The tab's own <browser> is
+        `width` x `height`, as WebDriver BiDi's setViewport sizes a tab (Firefox 162.0, omni.ja chrome/remote/content/
+        webdriver-bidi/modules/root/browsingContext.sys.mjs), so the other tabs keep their sizes."""
+        browser_id = self.chrome_eval(
+            "(() => { const w = Services.wm.getMostRecentWindow('navigator:browser'); const t = w.gBrowser.addTab("
+            "'about:blank', { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); "
+            "w.gBrowser.selectedTab = t; const b = t.linkedBrowser; b.style.setProperty('width', '%dpx'); "
+            "b.style.setProperty('height', '%dpx'); w.document.synchronouslyUpdateRemoteBrowserDimensions(true); "
+            "return b.browserId; })()" % (width, height))
+        descriptor = self.tab_descriptor(browser_id)
+        page = FirefoxSession(self, self.tab_form(descriptor, "about:blank"), descriptor, browser_id)
+        deadline = time.monotonic() + 10
+        while page.eval("[innerWidth, innerHeight]") != [width, height]:
+            if time.monotonic() > deadline:
+                raise DriverError("the new tab's page is not %d x %d" % (width, height))
+            time.sleep(0.1)
+        if url != "about:blank":
+            page.navigate(url)
+        return page
+
+    def tab_descriptor(self, browser_id, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for tab in self.rdp.request("root", "listTabs")["tabs"]:
+                if tab.get("browserId") == browser_id:
+                    return tab["actor"]
+            time.sleep(0.1)
+        raise DriverError("no DevTools tab for browser %s" % browser_id)
+
+    def tab_form(self, descriptor, url, timeout=30):
+        """The tab's document once it shows `url` and has loaded (readyState complete)."""
+        deadline, last = time.monotonic() + timeout, None
+        while time.monotonic() < deadline:
+            try:
+                form = self.rdp.request(descriptor, "getTarget")["frame"]
+                if form.get("url") == url and self.evaluate(form["consoleActor"], "document.readyState", 5) == "complete":
+                    return form
+                last = form.get("url")
+            except DriverError as e:
+                last = str(e)
+            time.sleep(0.1)
+        raise DriverError("%s: the tab did not load it (it shows %s)%s" % (url, last, self._hit_note()))
+
+    def capture(self, session, clip=None):
+        """PNG bytes of a document: the viewport, or the area `clip` (x, y, width, height) of the whole page, at
+        scale 1, beyond the viewport too: the screenshot actor's capture (browser/omni.ja chrome/devtools/modules/
+        devtools/server/actors/utils/capture-screenshot.js: the parent draws the document, drawSnapshot, with the
+        scroll position reset for a rect of the page, as DevTools' full-page screenshot), with no camera flash."""
+        rect = dict(zip(("left", "top", "width", "height"), clip)) if clip else None
+        args = {"browsingContextID": session.context, "rect": rect, "fullpage": clip is not None,
+                "snapshotScale": 1, "disableFlash": True}
+        data = self.rdp.request(self.root["screenshotActor"], "capture", 60, args=args)["value"]
+        if not data.get("data"):
+            raise DriverError("Firefox took no screenshot: %s" % data.get("messages"))
+        return base64.b64decode(data["data"].split(",", 1)[1])
+
+    # ---- processes
+    def pids(self):
+        """Firefox's PID and every process under it (its content, extension, GPU and utility processes), and every
+        process whose command line names this run's profile."""
+        rows = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,command="], check=True, capture_output=True,
+                              text=True).stdout.splitlines()
+        children, named = {}, []
+        profile = (self.profile or "")[len("/private"):]
+        for row in rows:
+            pid, ppid, command = (row.split(None, 2) + [""])[:3]
+            children.setdefault(int(ppid), []).append(int(pid))
+            if profile and profile + " " in command + " ":
+                named.append(int(pid))
+        main = self.pid
+        found, todo = [], [main] if main else []
+        while todo:
+            pid = todo.pop()
+            found.append(pid)
+            todo += children.get(pid, [])
+        found += [p for p in named if p not in found]
+        RUN_PIDS.update(found)
+        self.seen.update(found)
+        return found
+
+    def close(self):
+        """Stops Firefox by its PID (a quit from its parent process, then SIGTERM), then fails as Chrome.close does,
+        and on: an IP socket that listens (ruling (2)), a DevTools socket path still there, a lookup, socket or
+        address in Firefox's network log beyond the three test names on loopback, a sandbox deny row of a process
+        of the run that names a network connect or a read of the owner's Firefox files (ruling (1)). The run's
+        other deny rows stay in self.denials. A second call does nothing."""
+        if self.folder is None:
+            return
+        helpers, outside, unix, listening = [], [], [], []
+        if self.pid:
+            pids = self.pids()
+            helpers, outside, listening = pids[1:], outside_loopback(pids), listening_ip(pids)
+            unix = unix_sockets_outside(pids, self.writable)
+            if self.rdp and self.parent:
+                try:
+                    self.rdp.request(self.parent, "evaluateJSAsync", 5, text="Services.startup.quit("
+                                     "Ci.nsIAppStartup.eForceQuit)")
+                except DriverError:
+                    pass
+            if not self._exited(15):
+                self.sent.add(signal.SIGTERM)
+                os.kill(self.pid, signal.SIGTERM)
+                if not self._exited(10):
+                    self.sent.add(signal.SIGKILL)
+                    os.kill(self.pid, signal.SIGKILL)
+                    self._exited(10)
+            self.pid = None
+            deadline = time.monotonic() + 10
+            while helpers and time.monotonic() < deadline:
+                helpers = [p for p in helpers if _alive(p)]
+                time.sleep(0.05)
+        if self.rdp:
+            self.rdp.close()
+        if self.guard:
+            self.guard.stdin.close()
+            self.guard.wait(10)
+            if self.watcher:
+                self.watcher.join(10)
+            self.guard.stdout.close()
+        if self.stream:
+            time.sleep(1)  # the kernel's last rows
+            self.stream.terminate()  # our own log stream, by its PID
+            self.stream.wait(10)
+        problems, error = [], DriverError
+        self.network = firefox_log_names(self.folder) if os.path.isdir(self.folder) else set()
+        logs = [n for n in os.listdir(self.folder) if n.startswith("moz.log")] if os.path.isdir(self.folder) else []
+        if self.parent and not any(os.path.getsize(os.path.join(self.folder, n)) for n in logs):  # as F-843
+            problems.append("STOP (rule 7): Firefox's network log of the run is missing or empty")
+        beyond = outside_names(self.network)
+        self.denials = sandbox_denials(self.rows, self.seen) if self.stream else []
+        owner = [d for d in self.denials if any(d[3].startswith(p) for p in FIREFOX_OWNER_PATHS[1:5])]
+        connects = [d for d in self.denials if d[2].startswith("network")]
+        if beyond or connects or owner:
+            kept = tempfile.mkdtemp(prefix="larsal-firefox-log-", dir="/tmp")
+            for name in os.listdir(self.folder):
+                if name.startswith("moz.log") or name in ("sandbox-rows.txt", "firefox.log"):
+                    shutil.copy2(os.path.join(self.folder, name), kept)
+            where = " (Firefox's logs of the run: %s)" % kept
+            if beyond:
+                problems.append("STOP (rule 7): Firefox looked up or connected beyond the test names on loopback: "
+                                "%s%s" % (", ".join("%s %s" % p for p in beyond[:10]), where))
+            if connects:
+                problems.append("STOP (rule 7): the sandbox refused a network connect of the run: %s%s"
+                                % ("; ".join(" ".join(map(str, d)) for d in connects[:5]), where))
+            if owner:
+                problems.append("STOP (rule 5): a process of the run tried to read the owner's Firefox files: %s%s"
+                                % ("; ".join(" ".join(map(str, d)) for d in owner[:5]), where))
+        if os.path.lexists(self.socket or ""):
+            problems.append("the DevTools socket path was still there at close")
+        shutil.rmtree(self.folder, ignore_errors=True)
+        self.folder = None
+        if outside:
+            problems.append("STOP (rule 7): a process of the run had a socket beyond loopback: " + ", ".join(outside))
+        if listening:
+            problems.append("STOP (rule 7): a process of the run listened on an IP address: " + ", ".join(listening))
+        if unix:
+            problems.append("STOP (rule 7): a process of the run had a named unix socket outside the run's folders: "
+                            + ", ".join(unix))
+        if helpers:
+            problems.append("Firefox helpers still running after close: %s" % helpers)
+        if self.hits:
+            problems.append("rule 10: window guard: %s" % ", ".join(self.hits))
+        if self.front_after is not None:
+            ours = sorted({self.front_before, self.front_after} & self.seen)
+            if ours:
+                problems.append("rule 10: a process of the run was the frontmost app: %s" % ours)
+            elif self.front_after != self.front_before:
+                FRONT_NOTES.append((self.front_before, self.front_after))
+        died = self.status is not None and os.WIFSIGNALED(self.status) and os.WTERMSIG(self.status)
+        if died in self.sent:
+            died = False
+        deadline = time.monotonic() + (REPORT_WAIT if died else 0)
+        while True:
+            reports = new_crash_reports()
+            if reports or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        if died:
+            DEATHS.append(("signal", died))
+            problems.append("Firefox died by signal %d, which the driver did not send" % died)
+        if reports:
+            problems.insert(0, "Firefox left crash reports in the owner's folder (stop and report): " + ", ".join(reports))
+            error = OwnerFilesChanged
+        if self.before is not None:
+            try:
+                check_owner_times(self.before)
+            except OwnerFilesChanged as e:
+                problems.insert(0, str(e))
+                error = OwnerFilesChanged
+        if problems:
+            raise error("; ".join(problems))
+
+
+def install_firefox_echo_host(home, extension_id):
+    """Writes the echo host into the test HOME: its program, and its manifest in the folder Larsal writes for
+    Firefox (INT-01.8), allowing the add-on `extension_id` (allowed_extensions, INT-01.9). Returns its path."""
+    home = check_test_home(home)
+    folder, program = inside(home, FIREFOX_NATIVE_HOSTS), inside(home, "echo.py")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(HERE, "echo-host", "echo.py")) as f:
+        body = f.read().split("\n", 1)[1]
+    with open(program, "w") as f:
+        f.write("#!%s -IB\n" % sys.executable + body)
+    os.chmod(program, 0o700)
+    with open(os.path.join(HERE, "echo-host", "manifest.json")) as f:
+        manifest = json.load(f)
+    manifest.pop("allowed_origins", None)
+    manifest.update(path=program, allowed_extensions=[extension_id])
+    path = inside(home, FIREFOX_NATIVE_HOSTS + "/" + manifest["name"] + ".json")
+    with open(path, "w") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    return path
+
+
+class FirefoxBuild:
+    """The extension's build module as the suites see it under the Firefox engine: the Chrome package they build
+    is the Firefox one, and the development id is the add-on id Larsal's Firefox file allows (INT-01.9)."""
+
+    def __init__(self, module):
+        self._module = module
+        self.DEV_ID = module.FIREFOX_ID
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def build(self, browser, out, dev=False):
+        return self._module.build("firefox" if browser == "chrome" else browser, out, dev)
+
+    def manifest(self, browser, dev=False):
+        return self._module.manifest("firefox" if browser == "chrome" else browser, dev)
+
+
+def engine_build(module):
+    """The suites' build module for the engine in use (ENGINE): the module itself for Chromium."""
+    return FirefoxBuild(module) if ENGINE == "firefox" else module
+
+
+# The engine parameter (ruling (8)): with LARSAL_TEST_ENGINE=firefox every suite's browser, test sites, echo host
+# and native host folder are Firefox's, and its run checks watch the owner's Firefox files and crash reports too;
+# the suites change nothing, so later stories' tests get Firefox by adding nothing.
+if ENGINE == "firefox":
+    OWNER_PATHS = OWNER_PATHS + FIREFOX_OWNER_PATHS
+    CRASH_NAMES = CRASH_NAMES + FIREFOX_CRASH_NAMES
+    NATIVE_HOSTS = FIREFOX_NATIVE_HOSTS
+    Chrome, TestSites, install_echo_host = Firefox, FirefoxSites, install_firefox_echo_host

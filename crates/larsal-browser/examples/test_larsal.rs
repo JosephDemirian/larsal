@@ -9,6 +9,7 @@
 //!
 //! Usage:
 //! - `test_larsal setup HOME PROGRAM ID`: writes Larsal's Chrome setup file
+//!   (Larsal's Firefox file when ID is the Firefox add-on id, E7-S7j)
 //!   under the test HOME with larsal-browser's [`Manifests`] (INT-01.8 to
 //!   INT-01.10), naming `PROGRAM` (S-BRW-24, a relay program) for the
 //!   development extension id `ID` (INT-01.9's debug id); prints its path.
@@ -240,6 +241,14 @@ impl SharedHandler for Logged {
 
 fn setup(home: &str, program: &str, id: &str) -> Result<()> {
     let manifests = Manifests::new(Path::new(home), Path::new(program), &[id], ADDON_ID);
+    if id == ADDON_ID {
+        // E7-S7j: the Firefox add-on id gets Larsal's Firefox file (INT-01.8, INT-01.9).
+        manifests
+            .turn_on(Browser::Firefox)
+            .map_err(|t| format!("{}: {}", t.id, t.text))?;
+        say(&manifests.file(Browser::Firefox).display().to_string());
+        return Ok(());
+    }
     manifests
         .turn_on(Browser::Chrome)
         .map_err(|t| format!("{}: {}", t.id, t.text))?;

@@ -188,6 +188,8 @@ async function hello(mine, once) {
   } catch (e) {
     // INT-11.7: an all-zero X25519 result; drop this session and say hello once more.
     if (once && e?.name === 'OperationError') return hello(mine, false);
+    // E7-S7j: Firefox refuses a small-order key A at importKey (DataError), before its X25519 result is all zero.
+    if (once && e?.name === 'DataError') return hello(mine, false);
     throw fail((reach = 'not-reachable'));
   }
   if (link !== mine) throw fail(reach);

@@ -39,6 +39,8 @@ sys.path[:0] = [HERE, EXTENSION]
 import build  # noqa: E402
 import driver  # noqa: E402
 import test_channel_vectors as vectors  # noqa: E402
+CHROME_BUILD, build = build, driver.engine_build(build)  # E7-S7j (ruling (8)): the browser checks' build is the engine's
+HELLO = "hello %s\n" % driver.ENGINE_NAME  # E7-S7j: the build's name in its hello (target.js)
 
 TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.path.dirname(EXTENSION), "target")
 BRIDGE = os.path.join(TARGET, "debug", "larsal-bridge")
@@ -425,6 +427,9 @@ class PackageChecks(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="larsal-ext-build-", dir="/tmp")
         self.addCleanup(shutil.rmtree, self.folder, True)
+        chrome = mock.patch.object(sys.modules[__name__], "build", CHROME_BUILD)  # E7-S7j: the Chrome build's checks
+        chrome.start()  # in both engines (test_firefox.py checks the Firefox package)
+        self.addCleanup(chrome.stop)
 
     def read(self, out):
         with open(os.path.join(out, "manifest.json")) as f:
@@ -574,7 +579,8 @@ class PackageChecks(unittest.TestCase):
         said = set(re.findall(r"say\('(\w+)'", code))
         self.assertEqual(sorted(said - set(messages)), [])
         # each place a text is set (round 4: leave() empties the entry frame's fields with one more, R4-1)
-        self.assertEqual(len(re.findall(r"\.textContent = ", code)), 39)
+        # E7-S7j: one more, hosts() writes MI11-62 (INT-11.3)
+        self.assertEqual(len(re.findall(r"\.textContent = ", code)), 40)
         # E7-S7f: the options page holds no text either, and sets each with textContent and the aria-label only.
         self.assertEqual(popup_text(os.path.join(EXTENSION, "options", "options.html")), [])
         with open(os.path.join(EXTENSION, "options", "options.html")) as f:
@@ -1033,11 +1039,11 @@ class ChromeWithLarsal(unittest.TestCase):
         def read():
             with open(log) as f:
                 return f.read()
-        self.assertTrue(wait_for(lambda: os.path.exists(log) and read() == "hello Chrome\n" * 2, 10), "the reconnect's hellos")
+        self.assertTrue(wait_for(lambda: os.path.exists(log) and read() == HELLO * 2, 10), "the reconnect's hellos")
         time.sleep(1.5)
-        self.assertEqual(read(), "hello Chrome\n" * 2)  # one more hello, then nothing until the next need
+        self.assertEqual(read(), HELLO * 2)  # one more hello, then nothing until the next need
         self.assertEqual(self.status(), {"reach": "not-reachable"})
-        self.assertEqual(read(), "hello Chrome\n" * 4)  # the need's hello and its one more; never a box
+        self.assertEqual(read(), HELLO * 4)  # the need's hello and its one more; never a box
         self.assertEqual(len(pid_log(self.zero_pids)), 1)  # the port stays open
         with open(log + ".keys") as f:
             keys = f.read().split()
@@ -1057,7 +1063,7 @@ class ChromeWithLarsal(unittest.TestCase):
         self.assertTrue(wait_for(lambda: os.path.exists(log) and read(), 10), "the reconnect's hello")
         time.sleep(1.5)
         self.assertEqual(self.status(), {"reach": "not-reachable"})
-        self.assertEqual(read(), "hello Chrome\n" * 2)  # the reconnect's hello and the need's; never a box
+        self.assertEqual(read(), HELLO * 2)  # the reconnect's hello and the need's; never a box
 
     # From test_13 on Chrome's host is PROXY: larsal-bridge behind a relay that can answer a box in
     # Larsal's place (plain errors), drop it, or send Larsal's reply back under another sid.
@@ -1317,7 +1323,7 @@ class ChromeWithLarsal(unittest.TestCase):
         self.assertLess(time.monotonic() - start, SHORT_WAIT + 5)
         self.assertEqual(self.page.eval(STATUS, timeout=SHORT_WAIT + 15), {"reach": "not-reachable"})
         with open(log) as f:
-            self.assertEqual(f.read(), "hello Chrome\n" * 2)
+            self.assertEqual(f.read(), HELLO * 2)
         self.assertEqual(len(pid_log(self.zero_pids)), before + 1)  # one host, one port
 
 

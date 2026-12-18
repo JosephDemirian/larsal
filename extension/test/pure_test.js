@@ -262,6 +262,13 @@ test('INT-11.2: the Safari build is the manifest with browser_specific_settings.
   eq(target(undefined).safari, false);
 });
 
+test('E7-S7j: the Firefox build is the manifest with browser_specific_settings.gecko, at its strict_min_version', () => {
+  const firefox = { browser_specific_settings: { gecko: { id: 'browser@larsal.invalid', strict_min_version: '140.0' } } };
+  eq(target(firefox), { name: 'Firefox', minimum: '140.0', safari: false });
+  eq(target({ ...firefox, minimum_chrome_version: '133' }).name, 'Firefox');
+  eq(target({ browser_specific_settings: { safari: { strict_min_version: '18.4' }, gecko: {} } }).name, 'Safari');
+});
+
 test("INT-11.24's marks: no host, 44 and 45", () => {
   eq(marks('not-reachable'), ['failed', 'unknown', 'unknown']);
   eq(marks(44), ['done', 'failed', 'unknown']);
