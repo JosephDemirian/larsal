@@ -1742,6 +1742,44 @@ fn fil05_t10_c1r2_01_a_volume_without_the_rename_that_never_replaces() {
     f.lock();
 }
 
+/// FIL-05.10 (C2R5-01, the lead's ruling L3 of E23-S6 round 5; Checker 2's test, its ignore
+/// taken out): Save Out's direct form (a volume without the rename that never replaces) stopped
+/// by a Cancel once its first chunk is in, where the chosen name cannot go (the chosen folder
+/// made read-only between the stop's two looks): the end is MSG-FOLDER-UNCERTAIN, the copy
+/// stays at the chosen name, emptied, and the job names no staged place, so the window tells
+/// of no hidden file. Red when the flag that names a staged place is set in the direct form.
+#[test]
+fn c2r5_f2_a_direct_copy_whose_name_cannot_go() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = serial();
+    let _seam = volume::On::new(&volume::NO_EXCLUSIVE);
+    let d = Demo::new("c2r5-f2");
+    let (f, it, out) = one_to_save(&d, 22);
+    at_copy(|job| job.revoked.store(true, Ordering::SeqCst));
+    let dir = out.clone();
+    *lock(&BETWEEN_LOOKS) = Some(Box::new(move |_: &Job| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }));
+    let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+    let end = finish(&job);
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let looked = lock(&BETWEEN_LOOKS).take().is_none();
+    let left = sizes_in(&out);
+    println!(
+        "F2: end {end:?}; the stop looked twice {looked}; left_staged {}; left {left:?}",
+        job.left_staged()
+    );
+    assert!(looked, "the stop looked twice");
+    assert_eq!(failed_id(end), "MSG-FOLDER-UNCERTAIN");
+    assert!(
+        !job.left_staged(),
+        "the copy is at the chosen name, not a staged one"
+    );
+    assert_eq!(left, [("copy.bin".to_owned(), 0)], "emptied, its name kept");
+    std::fs::remove_file(out.join("copy.bin")).unwrap();
+    f.lock();
+}
+
 /// FIL-05.10 (C2R2-01, C2R2-05): a stop empties the copy through its open handle first,
 /// wherever it is now, and removes a name only while the handle finds the copy there. A
 /// copy another program moved away midway is emptied where it went, and a file that
