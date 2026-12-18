@@ -193,7 +193,6 @@ struct EntryPage: View {
             }
             .buttonStyle(Btn())
             .disabled(!view.expires)
-            .opacity(view.expires ? 1 : 0.55)
             .popover(isPresented: $presets, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(Self.presets.enumerated()), id: \.offset) { index, title in

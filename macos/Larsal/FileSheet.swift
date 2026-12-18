@@ -46,8 +46,8 @@ struct FileDialog: View {
 // MARK: Parts (the frame's e22Field, e22Note, e22File, e22Destination, e22Button)
 
 /// `e22Button`: a `btn lg`, with the frame's focus ring on the one that
-/// has the focus first. A disabled one is drawn at 45% opacity with no ring,
-/// as the frame's disabled button, so it never looks ready.
+/// has the focus first. A disabled one has no ring, and Btn dims it
+/// (LD-943), so it never looks ready.
 struct FileButton: View {
     let title: String
     var primary = false
@@ -67,7 +67,6 @@ struct FileButton: View {
                         .accessibilityHidden(true)
                 }
             }
-            .opacity(enabled ? 1 : 0.45)
         switch role {
         case .cancel: button.keyboardShortcut(.cancelAction)
         case .main: button.keyboardShortcut(.defaultAction)

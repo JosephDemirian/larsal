@@ -148,9 +148,9 @@ extension FileSuites {
             if let screen = Self.screens[frame] { flow.screen = screen }
         }
 
-        /// FIL-02.8, CRY-05-T22 (C1-F2): a disabled Encrypt File is drawn as the
-        /// frame's disabled button, at 45% opacity with no focus ring; an
-        /// enabled one keeps its ring. Offscreen, never ordered in.
+        /// FIL-02.8, CRY-05-T22 (C1-F2): a disabled Encrypt File is drawn
+        /// dimmed, once, by Btn (LD-943), with no focus ring; an enabled one
+        /// keeps its ring. Offscreen, never ordered in.
         @Test("FIL-02.8 CRY-05-T22 a disabled Encrypt File never looks ready, light and dark")
         func disabledEncryptFileLooksDisabled() async throws {
             for look in [NSAppearance.Name.aqua, .darkAqua] {
@@ -163,12 +163,13 @@ extension FileSuites {
                 #expect(ring != plain, "an enabled button with the focus has its ring: \(look.rawValue)")
                 #expect(off == offPlain, "a disabled button has no ring: \(look.rawValue)")
                 #expect(off != plain, "a disabled button is dimmed: \(look.rawValue)")
-                // Control, C1-F2's cause: Btn alone draws a disabled button as an enabled one,
-                // so without FileButton's own dimming the check above would fail.
+                // Control, F-955: Btn itself dims a disabled button, and FileButton dims it
+                // no further, so it is dimmed once.
                 let bare = Button("Encrypt File") {}.buttonStyle(Btn(kind: .primary, size: .large))
                 let bareOff = try await Self.drawn(bare.disabled(true), look)
                 let bareOn = try await Self.drawn(bare, look)
-                #expect(bareOff == bareOn, "Btn alone ignores isEnabled: \(look.rawValue)")
+                #expect(bareOff != bareOn, "Btn dims a disabled button: \(look.rawValue)")
+                #expect(offPlain == bareOff, "FileButton is dimmed once, by Btn: \(look.rawValue)")
             }
         }
 

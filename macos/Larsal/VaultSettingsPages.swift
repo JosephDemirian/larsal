@@ -97,7 +97,7 @@ struct SettingsBrowser: View {
             }
             Group { pages(view) }
                 .disabled(!enabled)
-                .opacity(enabled ? 1 : 0.55)
+                .dimmed(!enabled)
         }
     }
 

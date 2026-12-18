@@ -86,11 +86,9 @@ private struct QrCard<Content: View>: View {
         } foot: {
             SheetButton(title: "Save Image…") { popup.ask(.save) }
                 .disabled(off)
-                .opacity(off ? 0.55 : 1)
                 .qrStop(.save, popup, $focused)
             SheetButton(title: "Share…") { popup.ask(.share) }
                 .disabled(off || !popup.shareAvailable)
-                .opacity(off || !popup.shareAvailable ? 0.55 : 1)
                 .accessibilityHint(Text(verbatim: popup.shareAvailable ? "" : QrText.shareUnavailable))
                 .qrStop(.share, popup, $focused)
             SheetButton(title: "Done", kind: .primary) { popup.revoke() }

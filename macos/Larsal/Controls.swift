@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The mockup's `.btn` and its kinds and sizes.
+/// The mockup's `.btn` and its kinds and sizes. A disabled one is drawn at
+/// 55 %, the mockup's `.inp.off`, in every kind and size (LD-943, F-955).
 struct Btn: ButtonStyle {
     enum Kind { case plain, primary, ghost, danger }
     enum Size { case small, medium, large, huge }
@@ -63,6 +64,36 @@ struct Btn: ButtonStyle {
             .overlay(shape.strokeBorder(line))
             .contentShape(shape)
             .onHover { hover = $0 }
+            .modifier(BtnDimming())
+    }
+}
+
+/// The one place Btn reads isEnabled: disabled, it draws at 55 %, as CSS's
+/// opacity (the button drawn whole, then faded), unless a group around it is
+/// dimmed as a whole already (`dimmed`). A ready button is drawn as before.
+private struct BtnDimming: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.inDimmedGroup) private var inDimmedGroup
+
+    func body(content: Content) -> some View {
+        if enabled || inDimmedGroup {
+            content
+        } else {
+            content.compositingGroup().opacity(0.55)
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// True inside a group drawn at 55 % as a whole (`dimmed`).
+    @Entry var inDimmedGroup = false
+}
+
+extension View {
+    /// Draws the group at 55 % while `off` (`.inp.off`), and its Btns are not
+    /// dimmed again, so nothing is dimmed twice.
+    func dimmed(_ off: Bool) -> some View {
+        opacity(off ? 0.55 : 1).transformEnvironment(\.inDimmedGroup) { $0 = $0 || off }
     }
 }
 
@@ -144,8 +175,8 @@ struct SwitchStyle: ToggleStyle {
     }
 }
 
-/// Later stories' controls are drawn exactly but do nothing yet: disabled,
-/// with a tooltip and an accessible hint that say when they come.
+/// Later stories' controls do nothing yet: disabled (a Btn dims), with a
+/// tooltip and an accessible hint that say when they come.
 extension View {
     func later(_ hint: String) -> some View {
         disabled(true)

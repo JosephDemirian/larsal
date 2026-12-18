@@ -26,8 +26,8 @@ struct Help: View {
     }
 }
 
-/// `.inp`: a 36-point box (`.inp.off` dims to 55 %); the accent ring shows
-/// while a field inside has focus.
+/// `.inp`: a 36-point box (`.inp.off` dims to 55 %, its buttons with it:
+/// `dimmed`); the accent ring shows while a field inside has focus.
 struct InputBox<Content: View>: View {
     var focused = false
     var off = false
@@ -43,11 +43,12 @@ struct InputBox<Content: View>: View {
             .background(Tok.field, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Tok.accent : Tok.control))
             .background(RoundedRectangle(cornerRadius: 11).fill(focused ? Tok.accentSoft : .clear).padding(-3))
-            .opacity(off ? 0.55 : 1)
+            .dimmed(off)
     }
 }
 
-/// A plain text field inside `.inp`: vault text, its placeholder muted.
+/// A plain text field inside `.inp`: vault text, its placeholder muted. The
+/// text starts 2 in, as the browser's own padding of `.inp input` (F-640).
 struct PlainField: View {
     let prompt: String
     @Binding var text: String
@@ -64,6 +65,7 @@ struct PlainField: View {
         .foregroundStyle(Tok.text)
         .autocorrectionDisabled()
         .accessibilityLabel(Text(verbatim: label ?? prompt))
+        .padding(.leading, 2)
         if let focus {
             field.focused(focus)
         } else {
@@ -99,32 +101,45 @@ struct Chip: View {
     }
 }
 
-/// `.rb`: an 18-point radio mark.
+/// `.rb`: an 18-point radio mark; off, its 1.5px border is drawn 1 point
+/// wide, as the browser draws it.
 struct RadioMark: View {
     let isOn: Bool
 
     var body: some View {
         Circle()
             .fill(Tok.field)
-            .overlay(Circle().strokeBorder(isOn ? Tok.accent : Tok.control, lineWidth: isOn ? 5 : 1.5))
+            .overlay(Circle().strokeBorder(isOn ? Tok.accent : Tok.control, lineWidth: isOn ? 5 : 1))
             .frame(width: 18, height: 18)
             .accessibilityHidden(true)
     }
 }
 
-/// `.cb`: an 18-point check box mark.
+/// `.cb`: an 18-point check box mark (F-640). Off, its 1.5px border is drawn
+/// 1 point wide, as the browser draws it; on, the accent and the CSS tick.
 struct CheckMark: View {
     let isOn: Bool
 
     var body: some View {
         RoundedRectangle(cornerRadius: 5)
             .fill(isOn ? Tok.accent : Tok.field)
-            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isOn ? Tok.accent : Tok.control, lineWidth: 1.5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(isOn ? Tok.accent : Tok.control, lineWidth: 1))
             .overlay {
-                if isOn { Glyph(name: "check", size: 12).foregroundStyle(.white) }
+                if isOn { Tick().fill(.white) }
             }
             .frame(width: 18, height: 18)
             .accessibilityHidden(true)
+    }
+
+    /// `.cb::after`: the 2-point left and bottom borders of a 9 by 5 box,
+    /// moved 1 right and 1 up, then turned -45 degrees about the mark's centre.
+    private struct Tick: Shape {
+        nonisolated func path(in rect: CGRect) -> Path {
+            var tick = Path()
+            tick.addRect(CGRect(x: -4.5, y: -4.5, width: 2, height: 7))
+            tick.addRect(CGRect(x: -4.5, y: 0.5, width: 11, height: 2))
+            return tick.applying(CGAffineTransform(translationX: rect.midX, y: rect.midY).rotated(by: -.pi / 4))
+        }
     }
 }
 
@@ -139,7 +154,7 @@ struct CheckRow: View {
             isOn.toggle()
         } label: {
             HStack(alignment: .top, spacing: 10) {
-                CheckMark(isOn: isOn).padding(.top, 1)
+                CheckMark(isOn: isOn)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(verbatim: title).frame(minHeight: 20, alignment: .leading)
                     if let detail {
@@ -173,7 +188,7 @@ struct Choice: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            RadioMark(isOn: isOn).padding(.top, 1)
+            RadioMark(isOn: isOn)
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: title).font(.sans(14, .medium)).frame(height: 20, alignment: .leading)
                 if let note { ChoiceNote(text: note, mono: mono) }
@@ -230,9 +245,7 @@ struct SRow<Control: View>: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: title).frame(minHeight: 20, alignment: .leading)
                 if let detail {
-                    // 16-point lines (IBM Plex's own line is 15 at 12).
-                    Text(verbatim: detail).font(.sans(12)).foregroundStyle(Tok.muted)
-                        .lineSpacing(1).padding(.vertical, 0.5)
+                    Text(verbatim: detail).font(.sans(12)).foregroundStyle(Tok.muted).lineBox(12, 16)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

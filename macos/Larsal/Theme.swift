@@ -82,6 +82,21 @@ enum Fonts {
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         }
     }
+
+    /// The line SwiftUI sets for IBM Plex at `size` (F-217): the bundled
+    /// font's ascent and descent, each rounded to a whole point as the text
+    /// system sets them, and its leading. Read from the font once per size,
+    /// once it is registered.
+    static func line(_ size: CGFloat) -> CGFloat {
+        if let known = lines[size] { return known }
+        let font = CTFontCreateWithName(sans as CFString, size, nil)
+        let set = CTFontGetAscent(font).rounded() + CTFontGetDescent(font).rounded() + CTFontGetLeading(font).rounded()
+        if CTFontCopyPostScriptName(font) as String == sans { lines[size] = set }
+        return set
+    }
+
+    private static let sans = "IBMPlexSans-Regular"
+    private static var lines: [CGFloat: CGFloat] = [:]
 }
 
 extension Font {
@@ -182,10 +197,10 @@ extension View {
     func num() -> some View { monospacedDigit() }
 
     /// The mockup's CSS line box for wrapping text: `lineHeight` per line
-    /// for IBM Plex at `size` (its own line is 1.3 em), the extra split
-    /// above and below each line as CSS does.
+    /// for IBM Plex at `size`, the extra over the font's own line
+    /// (`Fonts.line`, F-217) split above and below each line as CSS does.
     func lineBox(_ size: CGFloat, _ lineHeight: CGFloat) -> some View {
-        let extra = max(lineHeight - 1.3 * size, 0)
+        let extra = max(lineHeight - Fonts.line(size), 0)
         return lineSpacing(extra).padding(.vertical, extra / 2)
     }
 }

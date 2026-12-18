@@ -29,19 +29,16 @@ struct DialogCard<Body: View, Foot: View>: View {
             HStack(alignment: .top, spacing: 14) {
                 Tile(color: Tok.tileColor(tint), glyph: glyph, size: 44)
                 VStack(alignment: .leading, spacing: 6) {
-                    // 22-point lines (IBM Plex's own line is 20 at 16).
                     Text(verbatim: shown)
                         .accessibilityLabel(Text(verbatim: spoken))
                         .font(.sans(16, .semibold))
-                        .lineSpacing(2)
-                        .padding(.vertical, 1)
+                        .lineBox(16, 22)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                     if let text {
                         Text(verbatim: text)
                             .foregroundStyle(Tok.muted)
-                            .lineSpacing(2)
-                            .padding(.vertical, 1)
+                            .lineBox(14, 20)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }

@@ -291,8 +291,9 @@ struct BrowserVerifyView: View {
                     .frame(height: 20)
                     .padding(.top, 4)
                 // R2-4: while Rust checks, the form is disabled and drawn at
-                // .55, as the proposal frame `e7-s5-verify-panel-busy`.
-                form.disabled(model.busy).opacity(model.busy ? 0.55 : 1)
+                // .55, as the proposal frame `e7-s5-verify-panel-busy`; its
+                // buttons are not dimmed again.
+                form.disabled(model.busy).dimmed(model.busy)
             }
             .frame(width: 380)
             .padding(.horizontal, 25)

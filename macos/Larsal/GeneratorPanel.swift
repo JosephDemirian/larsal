@@ -284,7 +284,7 @@ private struct LookAlikes: View {
     var body: some View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 10) {
-                CheckMark(isOn: isOn).padding(.top, 1)
+                CheckMark(isOn: isOn)
                 (Text(verbatim: "Leave out look-alikes ")
                     + Text(verbatim: "l I 1 O 0").font(.mono(14)).foregroundColor(Tok.muted))
                     .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)

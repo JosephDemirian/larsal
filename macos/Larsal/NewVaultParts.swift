@@ -140,7 +140,7 @@ struct MarkRow<Mark: View, Control: View>: View {
                 .padding(.bottom, 2.5)
                 if let detail {
                     Text(verbatim: detail).font(.sans(12)).foregroundStyle(bad ? Tok.negative : Tok.muted)
-                        .lineSpacing(1).padding(.vertical, 0.5)
+                        .lineBox(12, 16)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(bad ? .updatesFrequently : [])
                 }

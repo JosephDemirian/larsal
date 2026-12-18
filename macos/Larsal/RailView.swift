@@ -42,7 +42,7 @@ struct RailView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: entry.title)
                     .font(.sans(18, .semibold))
-                    .frame(minHeight: 24)
+                    .lineBox(18, 24)
                     .accessibilityAddTraits(.isHeader)
                 if !link.isEmpty && !link.lowercased().hasPrefix("ssh") {
                     Button {

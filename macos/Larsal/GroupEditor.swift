@@ -92,13 +92,6 @@ struct GroupEditorScreen: View {
     }
 }
 
-extension View {
-    /// A `.help` line with its 6 above, at W-15's 22 points (F-214): SwiftUI
-    /// sets IBM Plex 12 in a 15-point line, so `lineBox(12, 16)` leaves each
-    /// one 0.6 short, and the rows under it rose 2 points.
-    fileprivate func helpRow() -> some View { frame(minHeight: 22, alignment: .leading) }
-}
-
 /// The Sharing page (INT-08.21 to INT-08.23, INT-08.39; mockup `sharePage`).
 struct SharingPage: View {
     let model: VaultModel
@@ -133,7 +126,7 @@ struct SharingPage: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel(Text(verbatim: "Type"))
                 } help: {
-                    Help(text: Self.helps[mode]).helpRow()
+                    Help(text: Self.helps[mode])
                 }
                 FieldCell(label: "Path") {
                     path(off)
@@ -142,7 +135,7 @@ struct SharingPage: View {
                         let shown = sharePathShown(path: view.fullPath)
                         (Text(verbatim: "Full path: ") + Text(verbatim: shown).font(.mono(12)))
                             .font(.sans(12)).foregroundStyle(Tok.muted).lineBox(12, 16)
-                            .fixedSize(horizontal: false, vertical: true).padding(.top, 6).helpRow()
+                            .fixedSize(horizontal: false, vertical: true).padding(.top, 6)
                     }
                 }
                 if !off, let warning = view.warning { ShareWarningNotice(warning: warning, path: view.path) }
@@ -151,7 +144,6 @@ struct SharingPage: View {
                 } help: {
                     if !off {
                         Help(text: "Give it to the people you share with. It opens the file, never your vault.")
-                            .helpRow()
                     }
                 }
                 if !off, view.weak { ShareWarningNotice.weak }
@@ -178,7 +170,6 @@ struct SharingPage: View {
                 }
                 .buttonStyle(Btn())
                 .disabled(!view.item)
-                .opacity(view.item ? 1 : 0.55)
                 Text(
                     verbatim: "Removes the sharing settings from this group when you save. The file stays where it is."
                 )
