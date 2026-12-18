@@ -40,6 +40,7 @@ rusqlite = { workspace = true, features = ["bundled"] }
 # E20-S4 (WEB-02.8): the TEST release key of web.rs is built in with it.
 # E20-S5 (WEB-03.4): open_challenge, the web vault's challenge with a known
 # nonce.
+# E20-S7 (C2-6): log_lines, the log's own lines
 test-seams = []
 
 [dev-dependencies]

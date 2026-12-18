@@ -739,6 +739,11 @@ fn syn06_17_t22_the_refusals_of_claim_existing() {
             site.call("POST", path, &ask.line, &claim.to_json()).await
         };
         assert_eq!(mac_claims(&theirs).await.status, 201);
+        // Claimed by its own Mac, it is still another account's: the same
+        // 401, and it stays as it is.
+        let before = values(&site.s, &[]);
+        code_refused(&site.existing(&auth, &theirs).await);
+        assert_eq!(values(&site.s, &[]), before, "claimed and untouched");
 
         // Claimed already: by a Mac, and by this browser.
         for by_mac in [true, false] {
