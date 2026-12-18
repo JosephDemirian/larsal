@@ -736,6 +736,35 @@ fn web02_4_the_web_folder_is_the_served_files() {
     }
 }
 
+/// WEB-02.4: the repo's `web/app.css` and `web/fonts/` name each other: each
+/// `url()` of `app.css` names a file in `web/fonts/`, and each font there (not
+/// its licence texts) is named by a `url()`. The server serves a font only
+/// when `app.css` names it (`fonts_match`, at start); this holds the repo's
+/// own files to each other before a build.
+#[test]
+fn web02_4_the_repos_fonts_are_those_its_app_css_names() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let css = std::fs::read_to_string(repo.join("web/app.css")).unwrap();
+    let named: BTreeSet<String> = css
+        .split("url(")
+        .skip(1)
+        .map(|rest| rest.split_once(')').unwrap().0)
+        .map(|url| url.trim_matches(['"', '\'', ' ']).to_owned())
+        .collect();
+    let fonts = std::fs::read_dir(repo.join("web/fonts")).unwrap();
+    let shipped: BTreeSet<String> = fonts
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        // The licence texts go with their fonts; repro-build.sh leaves the
+        // Finder's own file out.
+        .filter(|name| !name.ends_with(".txt") && name != ".DS_Store")
+        .map(|name| format!("fonts/{name}"))
+        .collect();
+    assert_eq!(
+        named, shipped,
+        "the url()s of web/app.css, the fonts of web/fonts"
+    );
+}
+
 /// WEB-02 T12, the Messages tables of WEB-01, WEB-02 and WEB-03 and
 /// FEA-04.10's state texts: `web/app.js` and `web/index.html` hold each
 /// message once, in its card's exact words, and no other; and the sign-in
