@@ -177,6 +177,7 @@ fn syn04_9_a_dropped_server_signs_v_out_and_the_kit_still_opens_it() {
             device: Id::from_bytes([1; 16]),
             label: "0a".repeat(16),
             public_key: [4; 65],
+            kit_due: false,
         }),
     });
     let (file, f1, link) = (b.file(), b.key(1).unwrap(), b.sh.clone());
