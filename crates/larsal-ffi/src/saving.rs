@@ -3408,8 +3408,10 @@ mod tests {
     }
 
     /// E4-S14b C5 (MOD-12.17): the open alone sets the Passwords' own flags
-    /// and nothing else: ProtectPassword as read, no time moved, no history
-    /// item, nothing saved, no unsaved change.
+    /// and nothing else: ProtectPassword as read, no time moved (the entry's
+    /// and its history item's, the root's, and those of the group that holds
+    /// the entry: the lead's ruling L1 of round 2), no history item, nothing
+    /// saved, no unsaved change.
     #[test]
     fn mod12_17_the_open_alone_changes_nothing_else() {
         let path = TempDir::new("saving-t36-open").file("Plain.larsalvault");
@@ -3429,13 +3431,22 @@ mod tests {
                     e.history.len() == r.history.len(),
                     e.times == r.times && e.history[0].times == r.history[0].times,
                     open.root.times == read.root.times,
+                    open.root.groups[0].times == read.root.groups[0].times,
                     open.meta.settings_changed == read.meta.settings_changed,
                 ))
             })
             .unwrap();
         assert_eq!(
             seen,
-            (false, (true, true, false, false), true, true, true, true)
+            (
+                false,
+                (true, true, false, false),
+                true,
+                true,
+                true,
+                true,
+                true
+            )
         );
         assert_eq!(s.save_status(v).unwrap().changes, 0, "no unsaved change");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing saved");
