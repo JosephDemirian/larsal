@@ -89,6 +89,7 @@ APP-08.5 **Vault menu.**
 | `action.reports` | Reports | ⇧⌘R | the shown vault is unlocked | The reports view of the mockup's sidebar (FEA-05, FEA-06, FEA-07) |
 | `action.passkeys` | Passkeys… | – | the shown vault is unlocked | INT-04 |
 | `action.import_passkey` | Import Passkey… | – | the shown vault is unlocked | INT-04 |
+| `action.move_passkeys` | Move Passkeys… | – | the shown vault is unlocked | INT-04.E24.12 to .14: the sheet of frame `e24-s1-exchange`; Export Selected Passkeys… for the passkey entry selected in the list, Import from Another Provider… for the shown vault |
 | `ACT-MERGE` | Merge Another Vault… | – | the shown vault is unlocked | MOD-11 |
 
 Remote sync (INT-09) adds its item here when the owner's scope for E11 includes it.
