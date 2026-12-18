@@ -93,7 +93,9 @@ pub fn read(text: &str) -> Option<Kit<'_>> {
         server,
         address,
         pin: read_printed(fingerprint?)?,
-        account: AccountId::parse(&account?.to_ascii_lowercase())?,
+        account: account
+            .filter(|a| a.len() == 32 && a.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|a| AccountId::parse(&a.to_ascii_lowercase()))?,
         secret: base32::read(secret?, SECRET)?,
     })
 }
@@ -137,10 +139,11 @@ pub fn printed(pin: &[u8; 32]) -> String {
 /// [`printed`] read back, spaces ignored and either case taken.
 #[must_use]
 pub fn read_printed(text: &str) -> Option<[u8; 32]> {
-    let hex: Vec<u8> = text.bytes().filter(|b| *b != b' ').collect();
-    if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
+    let digits = || text.bytes().filter(|b| *b != b' ');
+    if digits().count() != 64 || !digits().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let hex: Vec<u8> = digits().collect();
     let mut pin = [0u8; 32];
     for (byte, pair) in pin.iter_mut().zip(hex.chunks(2)) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;

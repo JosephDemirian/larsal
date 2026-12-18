@@ -1160,6 +1160,17 @@ function hostile() {
     }
 }
 
+// A kit whose line break before `Secret:` got lost: the Account line holds the
+// secret's text, and the reader must leave no copy of it.
+function kitInOneLine() {
+    steps([]);
+    const kit = demo.kit.replace("\nSecret:", " Secret:");
+    const secret = utf8(kit.split("Secret:")[1].trim().toLowerCase());
+    const r = step("kit_read", { input: fields([kit]) });
+    const left = count(whole(), secret);
+    check(r.status === 1 && r.reply === null && left === 0, "e20_s7 kit_read, no line break before Secret: status " + r.status + " (want 1), the secret's text " + left + " times in memory");
+}
+
 // WEB-01 T03: with a random import that fails at either draw, compare_commit
 // gives 7, no reply and no key; account_unlock and device_sign the same.
 function noRandom() {
@@ -1224,6 +1235,7 @@ function signin() {
     records();
     webauthn();
     hostile();
+    kitInOneLine();
     noRandom();
     inputsWiped();
     leaks();
