@@ -896,6 +896,66 @@ fn mod12_17_passwords_always_protected() {
     assert!(a.root.entries[0].field("Password").unwrap().protected);
 }
 
+#[test]
+fn mod12_17_a_new_entry_is_protected_whatever_the_vault_says() {
+    // T36 on creation (E4-S14b C4): an entry added with an unflagged
+    // Password in a vault with ProtectPassword False gets its own flag, so
+    // the file protects it; ProtectPassword stays False.
+    let mut v = demo();
+    v.meta.memory_protection.password = false;
+    let root = v.root.uuid;
+    let id = larsal_core::edit::add_entries(&mut v, root, vec![entry(0x0b)], t5()).unwrap()[0];
+    let flag = |v: &Vault| {
+        let e = v.root.entries.iter().find(|e| e.uuid == id).unwrap();
+        e.field("Password").unwrap().protected
+    };
+    assert!(flag(&v));
+    let read = save_open(&v);
+    assert!(flag(&read), "written Protected=\"True\"");
+    assert!(!read.meta.memory_protection.password);
+}
+
+#[test]
+fn mod12_17_the_read_walk_reaches_every_group_and_the_bin() {
+    // T36 on read (E4-S14b R2): ProtectPassword False and a plain Password
+    // in the root's own entry, in an entry two groups below the root and in
+    // one in the recycle bin, each with a history item whose Password is
+    // plain too. The walk flags all six, the file protects them, and
+    // ProtectPassword stays False.
+    let mut v = demo();
+    v.meta.memory_protection.password = false;
+    v.root.entries[0].history.push(entry(0x0a));
+    let mut deep = Group::new(uid(0x03), "Deep".into(), t0());
+    let mut e = entry(0x0b);
+    e.history.push(entry(0x0b));
+    deep.entries.push(e);
+    let mut sub = Group::new(uid(0x02), "Sub".into(), t0());
+    sub.groups.push(deep);
+    let mut bin = Group::new(uid(0x04), "Recycle Bin".into(), t0());
+    let mut e = entry(0x0c);
+    e.history.push(entry(0x0c));
+    bin.entries.push(e);
+    v.root.groups.push(sub);
+    v.root.groups.push(bin);
+    v.meta.recycle_bin = Some(uid(0x04));
+    assert_eq!(recycle::bin_id(&v), Some(uid(0x04)));
+    let flags = |v: &Vault| -> Vec<bool> {
+        v.root
+            .all_entries()
+            .flat_map(|e| std::iter::once(e).chain(&e.history))
+            .map(|x| x.field("Password").unwrap().protected)
+            .collect()
+    };
+    assert_eq!(flags(&v), [false; 6]);
+    settings::protect_all_passwords(&mut v);
+    assert_eq!(flags(&v), [true; 6]);
+    assert!(!v.meta.memory_protection.password);
+    let read = save_open(&v);
+    assert_eq!(recycle::bin_id(&read), Some(uid(0x04)));
+    assert_eq!(flags(&read), [true; 6], "written Protected=\"True\"");
+    assert!(!read.meta.memory_protection.password);
+}
+
 fn browser(name: &str) -> String {
     format!(
         "{}{name}",

@@ -463,6 +463,34 @@ fn t08_int08_6_empty_share_password_is_a_password_part() {
     );
 }
 
+/// MOD-12.17 on a share container (E4-S14b C8): a container, as another app
+/// writes it, whose ProtectPassword is False and whose Password, in the entry
+/// and its history item, has no own flag opens with every Password flagged;
+/// ProtectPassword stays False.
+#[test]
+fn mod12_17_a_container_opens_with_every_password_protected() {
+    let mut mail = entry(0x0A, "Mail", "ann", "pw-1");
+    mail.set_field("Password".into(), field("pw-1", false));
+    let mut old = mail.duplicate(false);
+    old.set_field("Password".into(), field("pw-0", false));
+    mail.history.push(old);
+    let mut team = Group::new(id(0x20), "Team".into(), T0);
+    team.entries.push(mail);
+    let mut c = larsal_model::Vault::new(team, T0);
+    c.meta.memory_protection.password = false;
+    c.encryption.kdf = Kdf::AesKdf { rounds: 1_000 };
+    let d = Dir::new("mod12-17");
+    let p = d.path("team.larsalvault");
+    let pw = secret(SHARE_PASSWORD);
+    container::write_file(&p, &c, &pw, &mut host(), &Limits::DEFAULT, &[], clock).unwrap();
+    let opened = open(&std::fs::read(p).unwrap(), SHARE_PASSWORD).unwrap();
+    let e = find(&opened.vault, id(0x0A));
+    let flag = |x: &larsal_model::Entry| x.field("Password").unwrap().protected;
+    let history: Vec<bool> = e.history.iter().map(flag).collect();
+    assert_eq!((flag(e), history), (true, vec![true]));
+    assert!(!opened.vault.meta.memory_protection.password);
+}
+
 #[test]
 fn t46_int08_28_signed_suffix_still_gets_an_unsigned_container() {
     // INT-08.11, INT-08.28 option (a): the reference's signed suffix, stored

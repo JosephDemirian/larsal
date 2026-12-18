@@ -965,8 +965,10 @@ impl Session {
         };
         drop(host);
         match result {
-            Ok(Opened::Vault(opened)) => {
+            Ok(Opened::Vault(mut opened)) => {
                 self.key_seen(opened.vault.root.uuid, opened.vault.meta.master_key_changed);
+                // MOD-12.17: every Password protected from the read on.
+                larsal_core::settings::protect_all_passwords(&mut opened.vault);
                 Some(Ok(opened))
             }
             Err(larsal_format::Error::WrongKey) => Some(Err(())),
@@ -3263,5 +3265,201 @@ mod tests {
             ),
             "the committed setting is the user's draft value"
         );
+    }
+
+    /// MOD-12 T36's vault (E4-S14b): ProtectPassword False; each of `titles`
+    /// an entry whose Password, and its one history item's, has no own flag.
+    /// The first entry sits in a subgroup, the others in the root (R2-2: the
+    /// read walk must reach below the root).
+    fn t36_vault(titles: &[&str]) -> Vault {
+        use larsal_model::{Entry, Field, Group, Uuid};
+        let t = Time::from_unix(1_700_000_000).unwrap();
+        let entry = |n: u8, title: &str, password: &str| {
+            let mut e = Entry::new(Uuid([n; 16]), t);
+            for (name, value) in [("Title", title), ("Password", password)] {
+                let value = SecretString::new(value.into());
+                e.set_field(
+                    name.into(),
+                    Field {
+                        value,
+                        protected: false,
+                    },
+                );
+            }
+            e
+        };
+        let mut root = Group::new(Uuid([0x30; 16]), "T36".into(), t);
+        let mut sub = Group::new(Uuid([0x2f; 16]), "Demo Group".into(), t);
+        for (n, title) in (0x31..).zip(titles) {
+            let mut e = entry(n, title, "demo-now");
+            e.history.push(entry(n, title, "demo-old"));
+            let group = if n == 0x31 { &mut sub } else { &mut root };
+            group.entries.push(e);
+        }
+        root.groups.push(sub);
+        let mut v = Vault::new(root, t);
+        v.meta.memory_protection.password = false;
+        v
+    }
+
+    fn t36_credentials(password: &SecretString) -> Credentials<'_> {
+        Credentials {
+            password: Some(password),
+            ..Credentials::default()
+        }
+    }
+
+    fn t36_host() -> larsal_crypto::kdf::Host {
+        larsal_crypto::kdf::Host {
+            physical_memory: 8 << 30,
+            logical_processors: 4,
+            argon2_record: None,
+            aes_record: None,
+        }
+    }
+
+    /// `vault` written to `path` as another app writes it, with no read of
+    /// Larsal's on the way: password demo-pass-7, a fast KDF.
+    fn write_plain(mut vault: Vault, path: &Path) {
+        vault.encryption.kdf = larsal_model::Kdf::Argon2 {
+            kind: larsal_model::Argon2Kind::Id,
+            iterations: 2,
+            memory_kib: 1024,
+            lanes: 1,
+        };
+        let pw = SecretString::new("demo-pass-7".into());
+        let saved = larsal_format::save(
+            &vault,
+            &t36_credentials(&pw),
+            None,
+            &mut t36_host(),
+            &Limits::DEFAULT,
+            None,
+            larsal_platform::macos::unix_time,
+        );
+        let Ok(Saved::File(f)) = saved else {
+            panic!("a cheap KDF")
+        };
+        std::fs::write(path, &f.bytes).unwrap();
+    }
+
+    /// The file at `path` as larsal-format reads it.
+    fn read_plain(path: &Path) -> Vault {
+        let pw = SecretString::new("demo-pass-7".into());
+        let opened = larsal_format::open(
+            &std::fs::read(path).unwrap(),
+            &t36_credentials(&pw),
+            &mut t36_host(),
+            &Limits::DEFAULT,
+            None,
+            larsal_platform::macos::unix_time,
+        );
+        let Ok(Opened::Vault(o)) = opened else {
+            panic!("the file opens")
+        };
+        o.vault
+    }
+
+    /// MOD-12 T36's check of the file at `path`: every Password, in each
+    /// entry and history item, written protected (its own flag as read);
+    /// ProtectPassword as it was, False. The number of history items.
+    fn t36_protected(path: &Path) -> usize {
+        let v = read_plain(path);
+        assert!(!v.meta.memory_protection.password, "ProtectPassword");
+        let mut history = 0;
+        for e in v.root.all_entries() {
+            history += e.history.len();
+            for x in std::iter::once(e).chain(&e.history) {
+                let f = x.field("Password").unwrap();
+                assert!(f.protected, "{} written plain", x.value("Title"));
+            }
+        }
+        history
+    }
+
+    /// MOD-12 T36 on the Mac (E4-S14b C1, MOD-12.17): a file whose
+    /// ProtectPassword is False and whose Password, in the entry and its
+    /// history item, has no own flag; unlock, one edit, the Mac's own save:
+    /// every Password is written protected, and ProtectPassword stays False.
+    #[test]
+    fn mod12_t36_the_mac_writes_every_password_protected() {
+        let path = TempDir::new("saving-t36").file("Plain.larsalvault");
+        write_plain(t36_vault(&["Demo Mail"]), &path);
+        let (s, v) = window(&path, "demo-pass-7");
+        note(&s, v, "Demo Mail", "one edit");
+        saved(&s.save(v).unwrap());
+        assert!(t36_protected(&path) >= 1, "the file's history item");
+    }
+
+    /// T36 through `open_bytes` (E4-S14b C1): another app writes a newer file
+    /// with one more entry whose Passwords have no own flag; the silent
+    /// reload (APP-05.26) takes it; one edit of that entry, the Mac's save:
+    /// every Password is written protected.
+    #[test]
+    fn mod12_t36_a_reloaded_disk_version_is_protected_too() {
+        let path = TempDir::new("saving-t36-reload").file("Plain.larsalvault");
+        write_plain(t36_vault(&["Demo Mail"]), &path);
+        let (s, v) = window(&path, "demo-pass-7");
+        write_plain(t36_vault(&["Demo Mail", "Demo Shop"]), &path);
+        assert_eq!(s.check_disk(v).unwrap(), DiskEvent::Reloaded);
+        note(&s, v, "Demo Shop", "one edit");
+        saved(&s.save(v).unwrap());
+        assert!(t36_protected(&path) >= 2, "the file's history items");
+    }
+
+    /// E4-S14b C5 (MOD-12.17): the open alone sets the Passwords' own flags
+    /// and nothing else: ProtectPassword as read, no time moved, no history
+    /// item, nothing saved, no unsaved change.
+    #[test]
+    fn mod12_17_the_open_alone_changes_nothing_else() {
+        let path = TempDir::new("saving-t36-open").file("Plain.larsalvault");
+        write_plain(t36_vault(&["Demo Mail"]), &path);
+        let (bytes, read) = (std::fs::read(&path).unwrap(), read_plain(&path));
+        let (s, v) = window(&path, "demo-pass-7");
+        let seen = s
+            .with_vault(v, |open| {
+                let (e, r) = (
+                    &open.root.groups[0].entries[0],
+                    &read.root.groups[0].entries[0],
+                );
+                let flag = |x: &larsal_model::Entry| x.field("Password").unwrap().protected;
+                Ok((
+                    open.meta.memory_protection.password,
+                    (flag(e), flag(&e.history[0]), flag(r), flag(&r.history[0])),
+                    e.history.len() == r.history.len(),
+                    e.times == r.times && e.history[0].times == r.history[0].times,
+                    open.root.times == read.root.times,
+                    open.meta.settings_changed == read.meta.settings_changed,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            (false, (true, true, false, false), true, true, true, true)
+        );
+        assert_eq!(s.save_status(v).unwrap().changes, 0, "no unsaved change");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing saved");
+    }
+
+    /// E4-S14b C4 (MOD-12.17): in a vault whose ProtectPassword is False the
+    /// Mac's new entry (begin_new, set_password, commit_edit) is written with
+    /// its Password protected.
+    #[test]
+    fn mod12_17_the_macs_new_entry_is_written_protected() {
+        let path = TempDir::new("saving-t36-new").file("Plain.larsalvault");
+        write_plain(t36_vault(&[]), &path);
+        let (s, v) = window(&path, "demo-pass-7");
+        s.begin_new(v, None).unwrap();
+        s.set_text(v, EditText::Title, "Demo Shop".into()).unwrap();
+        s.set_password(v, "demo-typed".into()).unwrap();
+        s.commit_edit(v).unwrap();
+        saved(&s.save(v).unwrap());
+        t36_protected(&path);
+        let titles: Vec<String> = read_plain(&path)
+            .root
+            .all_entries()
+            .map(|e| e.value("Title").to_owned())
+            .collect();
+        assert_eq!(titles, ["Demo Shop"]);
     }
 }

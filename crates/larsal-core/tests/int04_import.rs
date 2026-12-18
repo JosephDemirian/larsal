@@ -218,6 +218,27 @@ fn t71_int04_48_new_entry_in_imported_passkeys() {
 }
 
 #[test]
+fn mod12_17_a_placed_passkey_has_a_protected_password() {
+    // MOD-12.17 (E4-S14b C4): with ProtectPassword False the new entry's
+    // Password still gets its own flag; ProtectPassword stays False.
+    let file = read(&p1_file()).unwrap();
+    let mut v = vault();
+    v.meta.memory_protection.password = false;
+    for at in [Place::Imported, Place::New(Uuid([0x81; 16]))] {
+        let id = place(&mut v, &file, at, time()).unwrap();
+        let e = v
+            .root
+            .groups
+            .iter()
+            .flat_map(|g| &g.entries)
+            .find(|e| e.uuid == id)
+            .unwrap();
+        assert!(e.field("Password").unwrap().protected);
+    }
+    assert!(!v.meta.memory_protection.password);
+}
+
+#[test]
 fn t72_int04_48_into_l1_keeps_its_url() {
     let file = read(&p1_file()).unwrap();
     let mut v = vault();

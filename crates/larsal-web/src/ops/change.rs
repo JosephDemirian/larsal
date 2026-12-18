@@ -929,18 +929,19 @@ fn held(e: &Entry, name: &str) -> SecretString {
 }
 
 /// Sets the field `name` of [`FIELDS`] in an entry of `vault`; the field keeps
-/// its own protection. A text that the file protects, by its own flag or the
+/// its own protection, and a Password gets its own flag, as import's `set()`
+/// gives it (MOD-12.17). A text that the file protects, by its own flag or the
 /// vault's, as the writer writes it (larsal-format's document/write.rs), stays
 /// as typed; any other goes without the characters a save drops (FMT-12.25),
-/// so it is the text that this page's own file brings back. Not
-/// [`view::is_protected`]: it hides every Password (F-272), also one that the
-/// file stores plain.
+/// so it is the text that this page's own file brings back. Since MOD-12.17
+/// this rule and [`view::is_protected`] agree for every Password: the view
+/// hides it (F-272), and the file protects it.
 fn put(e: &mut Entry, name: &str, value: &SecretString, vault: &Vault) {
     if name == TAGS {
         e.set_tags(tags::from_text(&clean_key(value.expose())));
         return;
     }
-    let protected = e.field(name).is_some_and(|f| f.protected);
+    let protected = e.field(name).is_some_and(|f| f.protected) || name == "Password";
     let mut field = Field {
         value: SecretString::from(value.expose()),
         protected,

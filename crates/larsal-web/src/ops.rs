@@ -322,9 +322,11 @@ fn unsealed(
         host::clock,
     )
     .map_err(format_status)?;
-    let Opened::Vault(opened) = opened else {
+    let Opened::Vault(mut opened) = opened else {
         return Err(Status::Other);
     };
+    // MOD-12.17: every Password protected from the read on; no time moves.
+    larsal_core::settings::protect_all_passwords(&mut opened.vault);
     Ok(opened)
 }
 

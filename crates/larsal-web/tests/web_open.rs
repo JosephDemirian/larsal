@@ -387,8 +387,9 @@ fn draw_docs() -> Vec<(&'static str, &'static str, String)> {
 /// larsal-format's save never writes: ProtectTitle and ProtectUserName on,
 /// ProtectPassword off, and every value stored plain but one custom field's,
 /// under its own flag (field stream key `key`, from byte 0). Its titles and
-/// user names are hidden by the vault's flags alone and its passwords by
-/// F-272 alone (MOD-12.16).
+/// user names are hidden by the vault's flags alone, and its passwords by
+/// F-272 (MOD-12.16) and, once vault_open reads the file, by their own flags
+/// (MOD-12.17).
 fn flags_doc(key: &[u8]) -> String {
     use write_common::{doc, enc, entry, idt, s};
     let flag =
@@ -745,6 +746,153 @@ fn e20_s3_web01_10_ceiling_refuses_before_key_work() {
     assert!(ops::lock(&mut s, &[]).unwrap().is_none());
     assert!(s.account.is_none() && s.vault.is_none());
     assert_eq!(s.ceiling, ops::WEB_ARGON2_MAX_MEMORY);
+}
+
+/// MOD-12 T36's vault (E4-S14b C2): ProtectPassword False; each of `titles` an
+/// entry (ids 31, 32, ...) whose Password, and its one history item's, has no
+/// own flag.
+fn t36_vault(titles: &[&str]) -> Vault {
+    let entry = |n: u8, title: &str, password: &str| {
+        let mut e = Entry::new(larsal_model::Uuid([n; 16]), Time::default());
+        for (name, value) in [("Title", title), ("Password", password)] {
+            let value = SecretString::from(value);
+            e.set_field(
+                name.into(),
+                Field {
+                    value,
+                    protected: false,
+                },
+            );
+        }
+        e
+    };
+    let mut root = Group::new(
+        larsal_model::Uuid([0x30; 16]),
+        "T36".into(),
+        Time::default(),
+    );
+    for (n, title) in (0x31..).zip(titles) {
+        let mut e = entry(n, title, "demo-now");
+        e.history.push(entry(n, title, "demo-old"));
+        root.entries.push(e);
+    }
+    let mut v = Vault::new(root, Time::default());
+    v.meta.memory_protection.password = false;
+    v.encryption.kdf = Kdf::AesKdf { rounds: 1_000 };
+    v
+}
+
+/// `vault` as another app writes it, with no read of Larsal's on the way:
+/// [`WEB_PASSWORD`] and the key-file part `part`.
+fn t36_file(vault: &Vault, part: &SecretBytes) -> Vec<u8> {
+    let key_file = read_key_file(Cursor::new(part.expose()), &Limits::DEFAULT).unwrap();
+    let pw = SecretString::from(WEB_PASSWORD);
+    let credentials = Credentials {
+        password: Some(&pw),
+        key_file: Some(&key_file),
+        hardware_key: None,
+    };
+    let saved = larsal_format::save(
+        vault,
+        &credentials,
+        None,
+        &mut native_host(),
+        &Limits::DEFAULT,
+        None,
+        clock,
+    );
+    let Ok(Saved::File(saved)) = saved else {
+        panic!("demo save failed")
+    };
+    saved.bytes
+}
+
+/// MOD-12 T36's check of a file the page sealed: every Password, in each entry
+/// and history item, written protected (its own flag as read); ProtectPassword
+/// as it was, False. The number of history items.
+fn t36_protected(sealed: &[u8], part: &SecretBytes) -> usize {
+    let key_file = read_key_file(Cursor::new(part.expose()), &Limits::DEFAULT).unwrap();
+    let pw = SecretString::from(WEB_PASSWORD);
+    let credentials = Credentials {
+        password: Some(&pw),
+        key_file: Some(&key_file),
+        hardware_key: None,
+    };
+    let opened = larsal_format::open(
+        sealed,
+        &credentials,
+        &mut native_host(),
+        &Limits::DEFAULT,
+        None,
+        clock,
+    );
+    let Ok(Opened::Vault(opened)) = opened else {
+        panic!("a sealed file opens")
+    };
+    let v = opened.vault;
+    assert!(!v.meta.memory_protection.password, "ProtectPassword");
+    let mut history = 0;
+    for e in v.root.all_entries() {
+        history += e.history.len();
+        for x in std::iter::once(e).chain(&e.history) {
+            let f = x.field("Password").unwrap();
+            assert!(f.protected, "{} written plain", x.value("Title"));
+        }
+    }
+    history
+}
+
+/// One edit of entry `n`'s notes and the page's file of it (WEB-04.4).
+fn t36_sealed(s: &mut Session, n: u8) -> Vec<u8> {
+    let id = ops::hex(larsal_model::Uuid([n; 16]));
+    change::entry_draft(s, &encode(&[id.as_bytes()])).unwrap();
+    let edit: [&[u8]; 4] = [b"edit", id.as_bytes(), b"Notes", b"one edit"];
+    change::change_make(s, &encode(&edit), clock()).unwrap();
+    let sealed = change::change_seal(s, &[]).unwrap().unwrap();
+    parts(sealed.expose()).swap_remove(0)
+}
+
+/// MOD-12 T36 in the web vault (E4-S14b C2, MOD-12.17): `vault_open` of a file
+/// whose ProtectPassword is False and whose Password, in the entry and its
+/// history item, has no own flag; one edit; `change_seal`: the page's file
+/// protects every Password, and ProtectPassword stays False.
+#[test]
+fn mod12_t36_the_web_seals_every_password_protected() {
+    larsal_web::host::set_test_now_ms(NOW_MS);
+    let account = DemoAccount::new();
+    let part = random::bytes(32).unwrap();
+    let file = t36_file(&t36_vault(&["Demo Mail"]), &part);
+    let u = signed(&account, file, &part, WEB_PASSWORD);
+    let mut s = account.session();
+    ops::vault_open(&mut s, &u.input()).unwrap();
+    let sealed = t36_sealed(&mut s, 0x31);
+    assert!(
+        t36_protected(&sealed, &part) >= 1,
+        "the file's history item"
+    );
+}
+
+/// T36 through `vault_update` (E4-S14b C2): the server's newer copy, written by
+/// another app with one more entry whose Passwords have no own flag, comes in;
+/// one edit of that entry; the page's file protects every Password.
+#[test]
+fn mod12_t36_a_server_copy_is_protected_too() {
+    larsal_web::host::set_test_now_ms(NOW_MS);
+    let account = DemoAccount::new();
+    let part = random::bytes(32).unwrap();
+    let file = t36_file(&t36_vault(&["Demo Mail"]), &part);
+    let u = signed(&account, file, &part, WEB_PASSWORD);
+    let mut s = account.session();
+    ops::vault_open(&mut s, &u.input()).unwrap();
+    let newer = t36_file(&t36_vault(&["Demo Mail", "Demo Shop"]), &part);
+    let line = signature_line(&account.identity, &u.vault_id, 2, &newer);
+    let copy: [&[u8]; 4] = [&newer, b"\"2\"", line.as_bytes(), u.signer.as_bytes()];
+    change::vault_update(&mut s, &encode(&copy), clock()).unwrap();
+    let sealed = t36_sealed(&mut s, 0x32);
+    assert!(
+        t36_protected(&sealed, &part) >= 2,
+        "the file's history items"
+    );
 }
 
 /// `file`, an Argon2 vault file, with an iteration count one over larsal-crypto's
@@ -1380,8 +1528,10 @@ fn e20_s8b_jsc_fixtures() {
     }
     deep.root.groups.push(nested);
 
-    // C1-F1, C1-F7: the vault's own flags and F-272 on wasm, in a file another
-    // app wrote (flags_doc), as the reader gives it.
+    // C1-F1, C1-F7: a file another app wrote (flags_doc), as the reader gives
+    // it: no title, user name or password has its own flag. On wasm the titles
+    // and user names are hidden by the vault's flags, and the passwords by
+    // F-272 and, once vault_open reads the file, by their own flags (MOD-12.17).
     let key: Vec<u8> = (0u8..64).collect();
     let xml = flags_doc(&key);
     let flags = write_common::read_with(&xml, &key, &[]);

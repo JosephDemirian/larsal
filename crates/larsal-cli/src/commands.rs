@@ -1209,6 +1209,8 @@ fn import_cmd(p: &Parsed) -> Res {
         })
     })?;
     drop(bytes);
+    // MOD-12.17: every Password of the document protected, as on any read.
+    settings::protect_all_passwords(&mut v);
     let creds = new_creds(p, key_path)?;
     v.encryption = settings::new_vault("", now(), cores())
         .map_err(core)?

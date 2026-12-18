@@ -2471,6 +2471,65 @@ fn int10_37_a_import() {
     assert!(!d.path("i2.larsalvault").exists());
 }
 
+/// MOD-12 T36's vault (E4-S14b C3): ProtectPassword False; the Password of
+/// "Demo login", and of its one history item, has no own flag.
+fn t36_vault() -> Vault {
+    let mut v = small_vault("Demo login");
+    v.meta.memory_protection.password = false;
+    let e = &mut v.root.entries[0];
+    let mut old = e.duplicate(false);
+    old.set_field("Password".into(), field("demo-old", false));
+    e.set_field("Password".into(), field("demo-now", false));
+    e.history.push(old);
+    v
+}
+
+/// MOD-12 T36's check of a saved vault: every Password, in each entry and
+/// history item, protected (its own flag as read); ProtectPassword as it was,
+/// False; the history item still there.
+fn t36_protected(v: &Vault) {
+    assert!(!v.meta.memory_protection.password, "ProtectPassword");
+    let mut history = 0;
+    for e in v.root.all_entries() {
+        history += e.history.len();
+        for x in std::iter::once(e).chain(&e.history) {
+            let f = x.field("Password").unwrap();
+            assert!(f.protected, "{} written plain", x.value("Title"));
+        }
+    }
+    assert!(history >= 1, "the history item");
+}
+
+/// MOD-12 T36 in the command line tool (E4-S14b C3, MOD-12.17): `larsal edit`
+/// opens a vault whose ProtectPassword is False and whose Password, in the
+/// entry and its history item, has no own flag, makes one change and saves:
+/// every Password is written protected, and ProtectPassword stays False.
+#[test]
+fn mod12_t36_the_tool_writes_every_password_protected() {
+    let d = Dir::new("mod12-t36");
+    store(&d.path("t.larsalvault"), &t36_vault(), "demo-pass-1");
+    let o = d.run(
+        &["edit", "--notes", "n", "t.larsalvault", "Demo login"],
+        "demo-pass-1\n",
+    );
+    assert_eq!(o.code, Some(0), "{}{}", o.out, o.err);
+    t36_protected(&load(&d.path("t.larsalvault"), "demo-pass-1"));
+}
+
+/// MOD-12.17 on `larsal import` (E4-S14b C3): a plain XML document whose
+/// ProtectPassword is False and whose Passwords, in the entry and its history
+/// item, are not marked protected becomes a vault that protects every
+/// Password; ProtectPassword stays False.
+#[test]
+fn mod12_17_the_tools_import_protects_every_password() {
+    let d = Dir::new("mod12-17-import");
+    let xml = larsal_core::export::xml::xml(&t36_vault()).unwrap();
+    std::fs::write(d.path("x.xml"), xml.expose()).unwrap();
+    let o = d.run(&["import", "-p", "x.xml", "i.larsalvault"], "pw\npw\n");
+    assert_eq!(o.code, Some(0), "{}", o.err);
+    t36_protected(&load(&d.path("i.larsalvault"), "pw"));
+}
+
 #[test]
 fn int10_38_a_db_create_defaults() {
     let d = Dir::new("38a");

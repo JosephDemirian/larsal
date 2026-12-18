@@ -898,7 +898,7 @@ impl Session {
         );
         drop(host);
         match result {
-            Ok(Opened::Vault(opened)) => {
+            Ok(Opened::Vault(mut opened)) => {
                 // LD-264: its key time counts as seen, older file or not.
                 self.key_seen(opened.vault.root.uuid, opened.vault.meta.master_key_changed);
                 // APP-05.26: at unlock the rollback guard only warns; an
@@ -911,6 +911,9 @@ impl Session {
                 let keep = Keep::new(password, key, opened.key, &bytes)
                     .with_hardware(hardware)
                     .with_notice(notice);
+                // MOD-12.17: every Password protected from the read on; no
+                // time moves and nothing counts as a change.
+                larsal_core::settings::protect_all_passwords(&mut opened.vault);
                 Attempt::Opened(Box::new(opened.vault), keep)
             }
             Ok(Opened::Ask(report)) => Attempt::Ask(Pending {

@@ -273,7 +273,8 @@ pub fn new_entry(vault: &Vault, group: Uuid, group_icon: bool) -> Result<Entry, 
 /// entries; creation, last modification, last access, location changed and
 /// expiry time are `now`, expires false, usage count 0 (D-01-4). The
 /// group's times do not move (MOD-02.25). An id a live entry already has is
-/// replaced by a fresh one.
+/// replaced by a fresh one. Its `Password` gets its own protected flag, so
+/// it is written protected whatever the vault's flag says (MOD-12.17).
 ///
 /// # Errors
 /// `NoSuchGroup`; `InRecycleBin`; `FieldTooLarge` (MOD-01.9);
@@ -322,6 +323,7 @@ pub fn add_entries(
         t.expires = false;
         t.usage_count = 0;
         e.history.clear();
+        crate::merge::protect_passwords(&mut e);
         ready.push(e);
     }
     let ids = ready.iter().map(|e| e.uuid).collect();

@@ -159,9 +159,11 @@ pub fn session(v: &Vault) -> Session {
     };
     let mut host = host::web_host(1 << 30);
     let opened = larsal_format::open(&bytes, &with, &mut host, &host::limits(), None, now);
-    let Ok(Opened::Vault(opened)) = opened else {
+    let Ok(Opened::Vault(mut opened)) = opened else {
         panic!("demo open failed")
     };
+    // As `unsealed` does (MOD-12.17).
+    larsal_core::settings::protect_all_passwords(&mut opened.vault);
     let mut s = Session {
         account: Some(account()),
         vault: Some(Open {
@@ -890,9 +892,9 @@ fn web04_6_a_text_that_the_file_holds_shorter() {
 /// Checker 1, round 3 (C1-R3-3): F-272 hides every Password
 /// (`view::is_protected`), but the writer protects a field by its own flag or
 /// the vault's (document/write.rs). In a vault whose ProtectPassword is off, a
-/// Password stored plain and typed with a character a save drops: the page's
-/// own file brings back the text the change sent, so a try that leaves the
-/// Password out puts it back (WEB-04.6).
+/// Password stored plain in the file and typed with a character a save drops:
+/// the page's own file brings back the text the change sent, so a try that
+/// leaves the Password out puts it back (WEB-04.6).
 #[test]
 fn c1_r3_a_plain_password_comes_back_from_the_pages_own_file() {
     let a = idtext(A);
@@ -952,6 +954,44 @@ fn c1_r4_a_password_its_own_flag_protects_keeps_what_was_typed() {
         .value("Password")
         .to_owned();
     assert_eq!(back, "a\u{1}b");
+}
+
+/// E4-S14b C4 (MOD-12.17): in a vault whose ProtectPassword is off, a new
+/// entry's Password typed with a character a save drops is written protected,
+/// ProtectPassword stays off, and the page's own file brings the Password back
+/// byte for byte.
+#[test]
+fn mod12_17_a_new_password_comes_back_byte_for_byte() {
+    let root = idtext(ROOT);
+    let mut v = demo();
+    v.meta.memory_protection.password = false;
+    let mut s = session(&v);
+    said(new_draft(&mut s, &[])).unwrap();
+    let made = make(&mut s, &["new", &root, "Password", "a\u{1}b"]).unwrap();
+    let id = made.split(r#""entry":""#).nth(1).unwrap()[..32].to_owned();
+    let new = Id::parse(&id).map(|id| Uuid(*id.as_bytes())).unwrap();
+    let file = every(change_seal(&mut s, &[]).unwrap().unwrap().expose()).unwrap()[0].to_vec();
+    let (password, key_file) = (SecretString::from(PASSWORD), part());
+    let with = Credentials {
+        password: Some(&password),
+        key_file: Some(&key_file),
+        hardware_key: None,
+    };
+    let mut host = host::web_host(1 << 30);
+    let opened = larsal_format::open(&file, &with, &mut host, &host::limits(), None, now);
+    let Ok(Opened::Vault(opened)) = opened else {
+        panic!("the page's file opens")
+    };
+    let f = find(&opened.vault, new)
+        .unwrap()
+        .0
+        .field("Password")
+        .unwrap();
+    assert_eq!((f.value.expose(), f.protected), ("a\u{1}b", true));
+    assert!(!opened.vault.meta.memory_protection.password);
+    said(vault_update(&mut s, &served(2, &file), now())).unwrap();
+    let (e, _) = find(vault(&s), new).unwrap();
+    assert_eq!(e.value("Password"), "a\u{1}b", "from the page's own file");
 }
 
 /// MOD-01.5, rule 4: a typed title, user name or website loses its line breaks

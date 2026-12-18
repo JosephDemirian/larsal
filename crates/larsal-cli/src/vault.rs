@@ -269,6 +269,8 @@ pub fn open(path: &str, creds: Creds, u: &Unlock<'_>) -> Result<Session, (Creds,
         approval,
         password_pages: None,
     };
+    // MOD-12.17: every Password protected from the read on; no time moves.
+    larsal_core::settings::protect_all_passwords(&mut session.vault);
     session.keep_password();
     Ok(session)
 }

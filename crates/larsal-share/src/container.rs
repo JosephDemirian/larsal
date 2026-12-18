@@ -88,6 +88,8 @@ pub fn open(
     for g in &mut opened.vault.root.groups {
         strip(g, None);
     }
+    // MOD-12.17: every Password protected from the read on; no time moves.
+    larsal_core::settings::protect_all_passwords(&mut opened.vault);
     Ok(opened)
 }
 
