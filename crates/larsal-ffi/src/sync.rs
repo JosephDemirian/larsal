@@ -390,6 +390,9 @@ struct Inner {
     /// C1-03: the session's run counter; it only moves up, so a run's number is
     /// never one an earlier run had, whatever unlock or vault it ran for.
     runs_done: u64,
+    /// E17-S4: the account requests (SYN-06.11, SYN-06.12), one per server,
+    /// in memory only (sync_account.rs).
+    requests: Requests,
     /// Tests: the clock's time at the start of each run of a linked vault.
     #[cfg(test)]
     runs: Vec<(u64, u64)>,
@@ -419,6 +422,7 @@ impl Default for Syncs {
             need_bookmarks: false,
             reached: BTreeSet::new(),
             runs_done: 0,
+            requests: Requests::new(),
             #[cfg(test)]
             runs: Vec::new(),
             #[cfg(test)]
@@ -828,8 +832,20 @@ fn make_key(label: &str) -> Result<DeviceKey, KeyError> {
 }
 
 #[cfg(test)]
-fn make_key(_label: &str) -> Result<DeviceKey, KeyError> {
-    DeviceKey::test_seam()
+thread_local! {
+    /// Tests: the device keys made on this thread, by label and public key
+    /// (R2-6: none for a kit refused before any request; R3-7: each one
+    /// removed again when its sign-up, join or restore does not keep it).
+    pub(crate) static MADE_KEYS: std::cell::RefCell<Vec<(String, [u8; 65])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn make_key(label: &str) -> Result<DeviceKey, KeyError> {
+    let key = DeviceKey::test_seam()?;
+    let public = key.public_key()?;
+    MADE_KEYS.with(|m| m.borrow_mut().push((label.to_owned(), public)));
+    Ok(key)
 }
 
 /// LD-325 (5) (a): the key under `label` whose public key is `public`.
@@ -1523,9 +1539,20 @@ impl Session {
     /// later save writes them back); [`Session::sync_finish_drops`] then
     /// writes the state, removes the items and writes it again. The vault
     /// files, key-file parts and part pointers stay. `run` is the vault
-    /// whose run dropped, if a run did.
-    fn sync_drop_account(&self, address: &str, run: Option<u64>) {
-        self.sync_with(|i| {
+    /// whose run dropped, if a run did. E17-S4 R3-4 (C1R2-05): `told`, the
+    /// client that said so, drops only while it is still the server's
+    /// client (a restore may have replaced it since); `None` (tests) always
+    /// drops. True when this call dropped.
+    fn sync_drop_account(
+        &self,
+        address: &str,
+        run: Option<u64>,
+        told: Option<&Arc<Mutex<Client>>>,
+    ) -> bool {
+        let dropped = self.sync_with(|i| {
+            if told.is_some_and(|t| !i.servers.get(address).is_some_and(|c| Arc::ptr_eq(c, t))) {
+                return false;
+            }
             // Round 2 (R10, C2-05): every other open vault linked there shows
             // Signed out from now on, whichever call dropped. A run of one
             // going now reads and merges nothing more and its own report is
@@ -1552,23 +1579,27 @@ impl Session {
                 }
             }
             i.servers.remove(address);
+            i.requests.remove(address);
             larsal_sync::drop::begin(&mut i.state, address);
+            true
         });
         self.sync_finish_drops();
+        dropped
     }
 
     /// E17-S3 (the lead's ruling (4)): after a call of the list, a put or a
     /// download, a client the call left dropping (`must_drop`) forgets its
     /// keys and this Mac drops its account data for `address`, as a run
     /// does. The client lock is released before the sync lock is taken.
-    fn sync_drop_if_told(&self, address: &str, client: &Mutex<Client>) {
+    /// R3-4: a client that is no longer the server's only forgets its keys.
+    fn sync_drop_if_told(&self, address: &str, client: &Arc<Mutex<Client>>) {
         let mut c = client.lock().unwrap_or_else(PoisonError::into_inner);
         if !c.must_drop() {
             return;
         }
         c.forget();
         drop(c);
-        self.sync_drop_account(address, None);
+        self.sync_drop_account(address, None, Some(client));
     }
 
     /// E17-S3: finishes every drop the state records (`larsal_sync::drop`):
@@ -1637,9 +1668,58 @@ impl Session {
                 refused("This Mac's sign-in key for this server is missing. Sign in again.")
             })?;
             c.set_device(a.device, key);
+            // E17-S4 (F-718, LD-701): the account's keys from the device store
+            // (SYN-06.8), so runs sign uploads and check downloads (SYN-03.11).
+            // None there (an account made without keys, or not yet added on
+            // this Mac): larsal-sync fails closed where the server has keys.
+            let _ = c.load_account(&a.account, &DropStore(self));
         }
         let c = Arc::new(Mutex::new(c));
         Ok(self.sync_with(|i| i.servers.entry(address.to_owned()).or_insert(c).clone()))
+    }
+
+    /// [`Session::sync_sign_up`]'s request: the device key, the device
+    /// signed up, and the account entry, saved with `kit_due` (E17-S4 R3-1:
+    /// Create Account marks its kit due in this first save). R3-7: a
+    /// sign-up that fails, or whose entry does not reach the disk, removes
+    /// the key it made (a removal that fails leaves it).
+    fn sign_up_entry(&self, base: &str, pin: [u8; 32], kit_due: bool) -> Result<(), LarsalError> {
+        let label = random_hex()?;
+        let key = make_key(&label)
+            .map_err(|_| refused("macOS could not make this Mac's sign-in key."))?;
+        let public_key = key
+            .public_key()
+            .map_err(|_| refused("macOS could not make this Mac's sign-in key."))?;
+        let made = Client::new(base, pin).and_then(|mut c| c.sign_up(key).map(|made| (c, made)));
+        let (c, made) = match made {
+            Ok(made) => made,
+            Err(f) => {
+                remove_key(&label, &public_key);
+                return Err(failure(f, base));
+            }
+        };
+        let account = Account {
+            account: made.account_id,
+            device: made.device_id,
+            label: label.clone(),
+            public_key,
+            kit_due,
+        };
+        let kept = self.sync_with(|i| {
+            let before = i.state.clone();
+            if let Some(s) = i.state.server_mut(base) {
+                s.account = Some(account);
+            }
+            // F-325 (R5): an account entry that did not reach the disk is
+            // not kept, nor its client.
+            i.saved_or(before)?;
+            i.servers.insert(base.to_owned(), Arc::new(Mutex::new(c)));
+            Ok(())
+        });
+        if kept.is_err() {
+            remove_key(&label, &public_key);
+        }
+        kept
     }
 
     /// One run for vault `id` when it is linked.
@@ -1695,8 +1775,9 @@ impl Session {
                 i.need_bookmarks && !i.reached.contains(&link.file),
             )
         });
-        // E17-S3: the run's client must drop this Mac's account data there.
-        let mut dropped = false;
+        // E17-S3: the run's client, when it must drop this Mac's account
+        // data there.
+        let mut told = None;
         let report = if unreached {
             // SYN-03.3, LD-355: no bookmark resolved for this file in this
             // launch, so no run reads or writes it by its path alone.
@@ -1712,6 +1793,8 @@ impl Session {
         } else {
             match self.sync_client(&link.server) {
                 Ok(client) => {
+                    #[cfg(test)]
+                    tests::run_client_taken(self);
                     let clock = self.sync_with(|i| i.clock.clone());
                     let mut c = client.lock().unwrap_or_else(PoisonError::into_inner);
                     let local = OpenVault {
@@ -1721,7 +1804,7 @@ impl Session {
                     let report = larsal_sync::sync::run(&mut c, &mut link, &local, &*clock);
                     if c.must_drop() {
                         c.forget();
-                        dropped = true;
+                        told = Some(client.clone());
                     }
                     report
                 }
@@ -1732,10 +1815,10 @@ impl Session {
             }
         };
         wipe();
-        if dropped {
-            // The link goes with the account data, so `write_back` finds none.
-            self.sync_drop_account(&link.server, Some(id));
-        }
+        // The link goes with the account data, so `write_back` finds none;
+        // R3-4: only while the run's client is still the server's.
+        let dropped =
+            told.is_some_and(|t| self.sync_drop_account(&link.server, Some(id), Some(&t)));
         self.sync_with(|i| {
             if report.messages.contains(&Message::CertChanged) {
                 i.stopped.insert(link.server.clone());
@@ -1923,31 +2006,7 @@ impl Session {
         }
         // E17-S3: a recorded drop ends before a request to the server.
         self.sync_finish_drops();
-        let label = random_hex()?;
-        let key = make_key(&label)
-            .map_err(|_| refused("macOS could not make this Mac's sign-in key."))?;
-        let public_key = key
-            .public_key()
-            .map_err(|_| refused("macOS could not make this Mac's sign-in key."))?;
-        let mut c = Client::new(&base, entry.pin).map_err(|f| failure(f, &base))?;
-        let made = c.sign_up(key).map_err(|f| failure(f, &base))?;
-        let account = Account {
-            account: made.account_id,
-            device: made.device_id,
-            label,
-            public_key,
-        };
-        self.sync_with(|i| {
-            let before = i.state.clone();
-            if let Some(s) = i.state.server_mut(&base) {
-                s.account = Some(account);
-            }
-            // F-325 (R5): an account entry that did not reach the disk is
-            // not kept, nor its client.
-            i.saved_or(before)?;
-            i.servers.insert(base.clone(), Arc::new(Mutex::new(c)));
-            Ok(())
-        })
+        self.sign_up_entry(&base, entry.pin, false)
     }
 
     /// SYN-03.1: gives the saved vault `vault` its key-file part (P7) and takes
@@ -2710,3 +2769,9 @@ impl Session {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+// E17-S4: the account screens' bridge, in this module's scope so its exports
+// keep the module path `sync` in every build (scripts/check-ffi-surface.sh).
+include!("sync_account.rs");
+// E17-S4: the account password's fields, the same file in every build.
+include!("sync_typed.rs");

@@ -30,20 +30,10 @@ struct LarsalSettingsView: View {
                 SshGitSetupSheet(model: model, recipes: recipes)
             }
         }
-        .overlay {
-            // E16-S9: Add a server over the window (mockup `.scrim`).
-            if let add = model.addServer {
-                ZStack(alignment: .top) {
-                    Tok.scrim.contentShape(Rectangle()).accessibilityHidden(true)
-                    AddServerCard(model: add) { model.addServer = nil }.padding(.top, 52)
-                }
-            }
-        }
+        // E16-S9, E17-S4: Add a server and the account sheets over the window.
+        .overlay { SyncSheets(model: model) }
         .onExitCommand {
-            guard model.addServer == nil else {
-                model.addServer = nil
-                return
-            }
+            guard !SyncSheets.escape(model) else { return }
             guard model.gitRecipes == nil else {
                 model.closeGitRecipe()
                 return

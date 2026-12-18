@@ -598,6 +598,7 @@ fn syn04_9_a_client_from_the_state_file_drops_at_its_second_refusal() {
                 device: DeviceId::from_bytes([9; 16]),
                 label: "0123456789abcdef0123456789abcdef".to_owned(),
                 public_key: Signer::public_key(&key).unwrap(),
+                kit_due: false,
             }),
         }],
         ..State::default()

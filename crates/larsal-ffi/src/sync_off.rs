@@ -348,6 +348,370 @@ impl Session {
     }
 }
 
+// E17-S4: the account password's fields, the same file in every build.
+include!("sync_typed.rs");
+
+// E17-S4: the account screens' bridge (sync_account.rs), each export's
+// signature and words as they are there.
+
+/// E17-S4: this Mac's account on one server, for Settings › Sync (SYN-04.8,
+/// SYN-06.6, SYN-04.9).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncAccount {
+    /// The server's address, `https://host:port`.
+    pub address: String,
+    /// Its pinned certificate's fingerprint, 8 groups of 8 hex digits
+    /// (SYN-01.2, SYN-03.3).
+    pub fingerprint: String,
+    /// The account's id, 32 hex digits (SYN-06.7); `None` when this Mac has
+    /// no account there: none yet, or its account data was dropped (SYN-04.9).
+    pub account_id: Option<String>,
+    /// This Mac holds the account's keys (SYN-06.8), so it can add a Mac.
+    pub has_keys: bool,
+    /// The account is stopped by `MSG-ACCOUNT-KEYS-CHANGED` (SYN-06.6).
+    pub stopped: bool,
+    /// SYN-04.9: with no account there, the files whose key-file part this
+    /// Mac keeps for that server, each one to save as a key file.
+    pub kept_files: Vec<String>,
+    /// R3-1 (SYN-06.7): the Recovery Kit Create Account made here has not
+    /// reached Done; Create Account gives it again for the account password.
+    pub kit_due: bool,
+}
+
+/// E17-S4: one Mac of the account (SYN-04.8).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncDevice {
+    /// Its id, 32 hex digits, for [`Session::sync_revoke`].
+    pub device_id: String,
+    /// Its name: "Mac" (SYN-04.2).
+    pub name: String,
+    /// When it was added, in seconds since 1970.
+    pub added: u64,
+    /// The minute it was last seen, in seconds since 1970.
+    pub last_seen: u64,
+    /// The device of this Mac.
+    pub this_device: bool,
+}
+
+/// E17-S4: the Recovery Kit (SYN-06.7), from Create Account only (LD-220),
+/// while it is due (R3-1): the kit screen shows it, prints it or saves it as
+/// a PDF until Done, and after Done nothing gives it again.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncKit {
+    /// SYN-06.7's six lines, for Print and Save as PDF.
+    pub text: String,
+    /// The server's address, `https://host:port`.
+    pub server: String,
+    /// The certificate's fingerprint, 8 groups of 8 hex digits.
+    pub fingerprint: String,
+    /// The account's id, 32 hex digits.
+    pub account: String,
+    /// The account secret, 52 base32 characters in 13 groups of 4 joined by
+    /// spaces.
+    pub secret: String,
+}
+
+/// E17-S4 (R2-5): Create Account's answer.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncCreated {
+    /// The Recovery Kit, the one time it leaves Rust (LD-220).
+    Kit {
+        /// SYN-06.7's kit.
+        kit: SyncKit,
+    },
+    /// Refused, and no kit: the card's id and words.
+    Refused {
+        /// Why (`MSG-ACCOUNT-ALREADY`, `MSG-SYNC-UNREACHABLE`, …).
+        message: SyncMessage,
+    },
+}
+
+/// E17-S4: one request's state for its sheets (SYN-05.5, SYN-06.11,
+/// SYN-06.12). `left_ms` is the time to its end on the session's clock.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncApproval {
+    /// On the Mac that approves: the code to type on the new Mac
+    /// (`MSG-ACCOUNT-ADD-MAC`), from the call that drew it only.
+    Code {
+        /// 16 bytes as base32 in groups of 4 (SYN-06.11 step 1).
+        code: String,
+        /// The time left.
+        left_ms: u64,
+    },
+    /// Waiting for the other Mac.
+    Waiting {
+        /// The time left.
+        left_ms: u64,
+    },
+    /// `MSG-CODE-COMPARE` on both Macs (SYN-05.5).
+    Compare {
+        /// 6 digits in two groups of 3.
+        code: String,
+        /// The time left.
+        left_ms: u64,
+    },
+    /// The new Mac asks for the account password (SYN-06.11 step 6,
+    /// SYN-06.12).
+    Password,
+    /// Done: the new Mac is in the account.
+    Done,
+    /// The request ended with nothing sealed, registered or kept.
+    Ended {
+        /// Why, in the card's words (`MSG-CODE-FAILED`, …).
+        message: SyncMessage,
+    },
+    /// R2-5: refused before anything changed; a request that was open stays
+    /// as it was.
+    Refused {
+        /// Why: the card's id and words.
+        message: SyncMessage,
+    },
+}
+
+/// E17-S4 (R2-6): Use your Recovery Kit from Add a Server: the kit's server
+/// and the request's state.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncKitStart {
+    /// The kit's server, `https://host:port`; empty when the kit does not
+    /// read.
+    pub address: String,
+    /// `Password`, or why not.
+    pub shown: SyncApproval,
+}
+
+#[uniffi::export]
+impl Session {
+    /// E17-S4 (Settings › Sync): this Mac's account on the server at
+    /// `address`; `None` when the server is not added. Reads the device
+    /// store once per launch, through the server's client: call it off the
+    /// main thread.
+    pub fn sync_account(&self, address: String) -> Option<SyncAccount> {
+        None
+    }
+
+    /// E17-S4, SYN-04.2, SYN-06.1 to SYN-06.8: Create an account on the
+    /// server at `address` with the account password the user typed in
+    /// `typed` (read here, in Rust; Swift keeps no copy, LD-546). This Mac's
+    /// device is signed up first unless an earlier try did, its account
+    /// entry saved with the kit due (R3-1); the account's secrets go into
+    /// the device store. Gives the Recovery Kit (LD-220), again for the
+    /// account password while it is due, until
+    /// [`Session::sync_kit_done`]. Runs Argon2id: call it off the main
+    /// thread. Refused (R2-5, each with its card's id) for fewer than 8
+    /// characters or a repeat that differs, before anything is sent; when
+    /// the server is not added; when the account is stopped, due or not,
+    /// before anything is sent (`MSG-ACCOUNT-KEYS-CHANGED`, R5-1); when
+    /// this Mac holds the account's keys and the kit is not due
+    /// (`MSG-ACCOUNT-ALREADY`); with
+    /// `MSG-ACCOUNT-OTHER-PASSWORD` (the kit stays due),
+    /// `MSG-ACCOUNT-KEYS-CHANGED` or a network failure's card.
+    pub fn sync_create_account(
+        &self,
+        address: String,
+        typed: std::sync::Arc<AccountTyped>,
+    ) -> SyncCreated {
+        SyncCreated::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4 R3-1, SYN-06.7: Done on the Recovery Kit. This Mac's account
+    /// entry on the server at `address` is no longer due, saved; from then
+    /// on Create Account is refused there (`MSG-ACCOUNT-ALREADY`) and no
+    /// route gives the kit again. Closing the sheet, a lock and a quit leave
+    /// it due.
+    ///
+    /// # Errors
+    /// `Refused` for an address that does not read, or when the state does
+    /// not reach the disk: the kit stays due.
+    pub fn sync_kit_done(&self, address: String) -> Result<(), LarsalError> {
+        Err(no_sync())
+    }
+
+    /// E17-S4, SYN-06.11 step 1 on the Mac that approves: Add a Mac. Draws
+    /// the approval code and starts the request (15 minutes); an older
+    /// request of this server ends first. Gives the code, the one time it
+    /// leaves Rust (LD-220), for `MSG-ACCOUNT-ADD-MAC`. `Refused` (R2-5)
+    /// when this Mac holds no account keys there, the account is stopped
+    /// (`MSG-ACCOUNT-KEYS-CHANGED`), it is signed out
+    /// (`MSG-SYNC-SIGNED-OUT`), or the request is not made.
+    pub fn sync_add_mac(&self, address: String) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4, SYN-06.11 step 2 on the new Mac: Add this Mac to your account
+    /// with the code typed in `typed`'s code slot (R2-3: taken from it here,
+    /// never kept or returned), for a new device key. On a Mac whose account
+    /// there is stopped or holds no keys (R2-1), this is the restore that
+    /// lifts the stop: it runs apart until it works. `Refused` (R2-5) when
+    /// the server is not added, this Mac holds the account's keys there, or
+    /// the key is not made. A code that does not work is `Ended` with
+    /// `MSG-CODE-FAILED`.
+    pub fn sync_join_account(
+        &self,
+        address: String,
+        typed: std::sync::Arc<AccountTyped>,
+    ) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4, SYN-06.12's first half: Use your Recovery Kit on a server
+    /// this Mac added. Reads the kit typed in `typed`'s kit slot (R2-3:
+    /// taken from it here, never kept or returned) and signs in with it for
+    /// a new device key; the account password finishes it
+    /// ([`Session::sync_finish_account`]). On a Mac whose account there is
+    /// stopped or holds no keys (R2-1), this is the restore that lifts the
+    /// stop. `Refused` (R2-5) with `MSG-ACCOUNT-RESTORE-FAILED` for a kit
+    /// that does not read or that the server refuses; before any request,
+    /// when the kit names another server or certificate (SYN-06 T14); when
+    /// the server is not added or this Mac holds the account's keys there.
+    pub fn sync_recover_account(
+        &self,
+        address: String,
+        typed: std::sync::Arc<AccountTyped>,
+    ) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4 (R2-6), SYN-06.12: Use your Recovery Kit from Add a Server.
+    /// Reads the kit typed in `typed`'s kit slot (taken from it here) and
+    /// its Server and Fingerprint lines: on a server this Mac added, as
+    /// [`Session::sync_recover_account`] (another fingerprint is refused
+    /// before any request); else the server is pinned by the kit's
+    /// fingerprint, and added only when the account unlock works. A server
+    /// that shows another certificate gives `MSG-SYNC-CERT-CHANGED`.
+    pub fn sync_recover_by_kit(&self, typed: std::sync::Arc<AccountTyped>) -> SyncKitStart {
+        SyncKitStart {
+            address: String::new(),
+            shown: SyncApproval::Refused {
+                message: SyncMessage {
+                    id: "MSG-SYNC-ERROR".to_owned(),
+                    text: NO_SYNC.to_owned(),
+                },
+            },
+        }
+    }
+
+    /// E17-S4: one look at the request of the server at `address`
+    /// (SYN-06.11 steps 3 to 6). Call it about once a second, off the main
+    /// thread, while its sheet is open.
+    pub fn sync_approval_poll(&self, address: String) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4, SYN-05.5: the user's choice on the compare sheet of the
+    /// server at `address`: Codes match (`codes_match`) or Codes differ.
+    /// Only here does a side act on the other's keys: E seals `S_acct` and
+    /// signs N's device after its own Codes match; N opens the seal only
+    /// after its own. Codes differ ends the request on both Macs. Off the
+    /// main thread.
+    pub fn sync_approval_answer(&self, address: String, codes_match: bool) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4, SYN-05.5: Cancel, Escape or closing a request's sheet: the
+    /// request of the server at `address` ends on both Macs, with nothing
+    /// sealed, signed or registered, and the new Mac's key goes (R3-7);
+    /// nothing happens when no request is open (R3-3).
+    pub fn sync_approval_cancel(&self, address: String) {}
+
+    /// E17-S4, SYN-06.11 step 6, SYN-06.12's second half: the account unlock
+    /// on the new Mac with the account password the user typed in `typed`
+    /// (read here, in Rust; Swift keeps no copy, LD-546). Opens the account
+    /// blob on this Mac and only then keeps the secrets (SYN-06.8) and this
+    /// Mac's account entry; a restore (R2-1, R2-6) becomes the server's
+    /// client then, which lifts a stop. Runs Argon2id: off the main thread.
+    /// `Refused` (R2-5) for fewer than 8 characters, before anything is
+    /// sent; with `MSG-ACCOUNT-RESTORE-FAILED` for a wrong password or kit:
+    /// the request stays, for another try. Any other failure is `Ended`.
+    pub fn sync_finish_account(
+        &self,
+        address: String,
+        typed: std::sync::Arc<AccountTyped>,
+    ) -> SyncApproval {
+        SyncApproval::Refused {
+            message: SyncMessage {
+                id: "MSG-SYNC-ERROR".to_owned(),
+                text: NO_SYNC.to_owned(),
+            },
+        }
+    }
+
+    /// E17-S4, SYN-04.8: the Macs of this Mac's account on the server at
+    /// `address`, this Mac's marked. Off the main thread.
+    ///
+    /// # Errors
+    /// `Refused` with the failure's words; a revoked Mac drops its account
+    /// data for that server (SYN-04.9).
+    pub fn sync_devices(&self, address: String) -> Result<Vec<SyncDevice>, LarsalError> {
+        Err(no_sync())
+    }
+
+    /// E17-S4, SYN-04.8: Remove… revokes the Mac `device_id` (32 hex
+    /// digits) of the account on the server at `address`: its sessions go,
+    /// and it signs in again only after an approval. This Mac's own device
+    /// drops this Mac's account data for that server (SYN-04.9). Off the
+    /// main thread.
+    ///
+    /// # Errors
+    /// `Refused` for an id that does not read, the account's last Mac, or
+    /// the failure's words.
+    pub fn sync_revoke(&self, address: String, device_id: String) -> Result<(), LarsalError> {
+        Err(no_sync())
+    }
+
+    /// E17-S4, SYN-04.9: Sign Out Everywhere… on the server at `address`:
+    /// every other Mac is signed out and removed from the account, and this
+    /// Mac signs in again. Off the main thread.
+    ///
+    /// # Errors
+    /// `Refused` with the failure's words.
+    pub fn sync_sign_out_everywhere(&self, address: String) -> Result<(), LarsalError> {
+        Err(no_sync())
+    }
+
+    /// E17-S4, SYN-04.9 with SYN-03.12: after this Mac's account data for a
+    /// server was dropped, saves the key-file part this Mac keeps for the
+    /// file `file` as a key file at `path` from the save panel: FMT-18.20's
+    /// XML 2.0 layout, mode 0400, never over a file (FMT-18.22), read back
+    /// (FMT-18.23).
+    ///
+    /// # Errors
+    /// `TooLong`; `Refused` when no part is kept for `file` or it does not
+    /// read.
+    pub fn sync_save_kept_part(&self, file: String, path: String) -> Result<Outcome, LarsalError> {
+        Err(no_sync())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +759,58 @@ mod tests {
             matches!(&demo, Err(LarsalError::Refused(m)) if m == "The demo server runs only in a test."),
             "the demo server starts only with its seams"
         );
+    }
+
+    /// E17-S4 (C1-01, SN-05): without sync, every account action is refused
+    /// with the one sentence and every read answers that there is no account.
+    #[test]
+    fn e17s4_no_sync_build_refuses_every_account_action() {
+        let refused = |got: Result<(), LarsalError>| {
+            assert!(
+                matches!(&got, Err(LarsalError::Refused(m)) if m == NO_SYNC),
+                "{got:?}"
+            );
+        };
+        let s = Session::new();
+        let a = "https://127.0.0.1:8443".to_owned();
+        assert_eq!(s.sync_account(a.clone()), None);
+        let typed = AccountTyped::new();
+        let check = typed.set_password("demo-account-pw".into()).expect("typed");
+        assert!(
+            check.long_enough && !check.matches,
+            "the fields work without sync"
+        );
+        typed.set_repeat("demo-account-pw".into()).expect("typed");
+        // R2-3: the slots work without sync too.
+        assert!(typed.set_slot(AccountSlot::Kit, "x".into()));
+        assert!(typed.filled(AccountSlot::Kit));
+        assert!(matches!(
+            s.sync_create_account(a.clone(), typed.clone()),
+            SyncCreated::Refused { message } if message.text == NO_SYNC
+        ));
+        refused(s.sync_kit_done(a.clone()));
+        refused(s.sync_devices(a.clone()).map(drop));
+        refused(s.sync_revoke(a.clone(), "00".into()));
+        refused(s.sync_sign_out_everywhere(a.clone()));
+        refused(s.sync_save_kept_part("/x".into(), "/y".into()).map(drop));
+        let start = s.sync_recover_by_kit(typed.clone());
+        assert!(start.address.is_empty());
+        for shown in [
+            s.sync_add_mac(a.clone()),
+            s.sync_join_account(a.clone(), typed.clone()),
+            s.sync_recover_account(a.clone(), typed.clone()),
+            s.sync_finish_account(a.clone(), typed.clone()),
+            s.sync_approval_poll(a.clone()),
+            s.sync_approval_answer(a.clone(), true),
+            start.shown,
+        ] {
+            assert!(
+                matches!(&shown, SyncApproval::Refused { message } if message.text == NO_SYNC),
+                "nothing runs"
+            );
+        }
+        s.sync_approval_cancel(a);
+        typed.clear();
+        assert!(!typed.filled(AccountSlot::Kit));
     }
 }

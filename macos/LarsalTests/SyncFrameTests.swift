@@ -90,6 +90,16 @@ enum SyncFrameDemo {
             Word(
                 label: "Too large", small: "MSG-SYNC-TOO-LARGE · SYN-03.10 · OK",
                 text: "“Personal” is too large for the server."),
+            // E17-S4: the account rows (LD-972 left them here).
+            Word(
+                label: "Kit or password wrong", small: "MSG-ACCOUNT-RESTORE-FAILED · SYN-06.11, SYN-06.12 · OK",
+                text: "The Recovery Kit or the account password is not right."),
+            Word(
+                label: "Account keys changed", small: "MSG-ACCOUNT-KEYS-CHANGED · SYN-06.6 · OK",
+                text: "The server sent other account keys than this Mac knows. Larsal stopped using this account."),
+            Word(
+                label: "Compare failed", small: "MSG-CODE-FAILED · SYN-05.3, SHR-03.8 · OK",
+                text: "The check did not work. Nothing was shared. Start again on both Macs."),
         ],
     ]
 }

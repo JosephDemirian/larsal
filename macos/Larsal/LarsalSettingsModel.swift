@@ -27,6 +27,9 @@ final class LarsalSettingsModel {
     var query = ""
     /// E16-S9: the Add a server sheet over the window.
     var addServer: AddServerModel?
+    /// E17-S4: an account sheet over the window, and the Sync page's account part.
+    var account: AccountModel?
+    var accountPage: AccountPageModel?
     /// APP-01.12 and failed actions: the error shown on the page.
     var error: String?
     /// The SSH page's setup (frame `ssh-agent`, MI06-32): the socket of

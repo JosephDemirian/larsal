@@ -55,6 +55,7 @@ final class LarsalSettingsWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        SyncSheets.closed(model)
         if cancelled { model.cancel() }
         Self.current = nil
     }

@@ -165,7 +165,7 @@ struct LarsalSettingsSyncPage: View {
     let model: LarsalSettingsModel
 
     var body: some View {
-        let servers = model.session.syncServers()
+        let servers = model.syncServers
         if servers.isEmpty {
             LarsalSettingsGroup {
                 LarsalSettingsRow(
@@ -173,19 +173,23 @@ struct LarsalSettingsSyncPage: View {
                     "Keeps your vaults the same on your Macs through a Larsal server you run. The server stores "
                         + "them encrypted and cannot open them."
                 ) {
-                    Button("Add Server…") { model.addServer = AddServerModel(session: model.session) }
+                    Button("Add Server…") { model.addServer = AccountPageModel.addServer(model) }
                         .buttonStyle(Btn(size: .small))
                 }
             }
         } else {
-            LarsalSettingsGroup("Server") {
-                for server in servers {
-                    LarsalSettingsRow(
-                        title: Text(verbatim: SyncWords.shown(server)).font(.mono(14)), detail: Text?.none
-                    ) { EmptyView() }
-                }
-            }
+            // E17-S4: the server with its certificate, and the account (frame e16-s8-devices).
+            SyncAccountPage(model: model, servers: servers)
         }
+    }
+}
+
+extension LarsalSettingsModel {
+    /// The servers, read again when a sync sheet comes or goes: a sheet adds
+    /// the server (They match; the kit, R2-6).
+    var syncServers: [String] {
+        _ = (addServer, account)
+        return session.syncServers()
     }
 }
 
@@ -218,6 +222,11 @@ final class AddServerModel {
     private(set) var readFor: String?
     /// C1-11: the server this sheet pinned, until its sign-up ends.
     private(set) var pinned: String?
+    /// E17-S4: after the pin, the account sheet for this origin (frame
+    /// e16-s8-account) in place of the device sign-up; `nil` keeps `match()`.
+    @ObservationIgnored var account: ((String) -> Void)?
+    /// E17-S4 (R2-6): Use your Recovery Kit on the first card; `nil` shows none.
+    @ObservationIgnored var kit: (() -> Void)?
     /// The certificate's read (MSG-SYNC-FINGERPRINT); tests watch it.
     @ObservationIgnored var fingerprint: @Sendable (Session, String) async throws -> String = { session, address in
         try session.syncFingerprint(address: address)
@@ -336,6 +345,10 @@ struct AddServerCard: View {
                         Glyph(name: "globe-simple").foregroundStyle(Tok.muted)
                         PlainField(prompt: "127.0.0.1:8443", text: $model.address, mono: true, label: "Address")
                     }
+                    if fingerprint == nil, let kit = model.kit {
+                        // R2-6 (SYN-06.12): the kit names the server and its certificate (no frame, W-21).
+                        LinkButton(title: "Use your Recovery Kit", action: kit).padding(.top, 10)
+                    }
                     if let fingerprint {
                         Text(verbatim: "Check that this code matches the code the server printed:")
                             .padding(.top, 16).padding(.bottom, 8)
@@ -355,7 +368,16 @@ struct AddServerCard: View {
                         .disabled(model.busy || model.address.isEmpty)
                 } else {
                     SheetButton(title: "They match", kind: .primary) {
-                        Task { if await model.match() { close() } }
+                        Task {
+                            if let account = model.account {
+                                if await model.pin() {
+                                    close()
+                                    account(model.origin)
+                                }
+                            } else if await model.match() {
+                                close()
+                            }
+                        }
                     }
                     .disabled(model.busy)
                 }

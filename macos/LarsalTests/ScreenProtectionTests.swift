@@ -82,6 +82,9 @@ struct ScreenProtectionTests {
             way: .swept({ NSAlert().window })),
         Kind(name: "Open and save panels", marker: #"\bNS(Open|Save)Panel\("#, files: nil, way: .swept(panel)),
         Kind(
+            name: "Print and progress panels (the Recovery Kit's Print)", marker: #"\bNSPrintOperation\b"#,
+            files: ["AccountKit.swift"], way: .swept(panel)),
+        Kind(
             name: "Menus Larsal builds (menu bar, pop-up menus, pickers, calendars)",
             marker: #"\bNS(Hosting)?Menu\(|\.contextMenu\b|\bMenu\s*[({]|\bCommand(Menu|Group)\(|\b(Date)?Picker\("#,
             files: nil, way: .swept(panel)),
@@ -101,7 +104,7 @@ struct ScreenProtectionTests {
         #"\bNSPopover(\.init)?\("#, #"contentViewController:"#, #"beginSheet"#,
         #"NS(Color|Font)Panel"#,
         #"orderFrontStandardAboutPanel"#, #"\bNSDrawer\b"#, #"\bNSWindowController\b"#, #"\bColorPicker\b"#,
-        #"\bShareLink\b"#, #"\bNS(Print(Operation|Panel)|PageLayout)\b"#, #"\.fileMover\("#,
+        #"\bShareLink\b"#, #"\bNS(PrintPanel|PageLayout)\b"#, #"\.fileMover\("#,
     ]
 
     @Test("APP-10.3, AT-D04: the window list is complete; every window Larsal makes is made or adopted as listed")

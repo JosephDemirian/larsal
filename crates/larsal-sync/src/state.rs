@@ -60,6 +60,10 @@ pub struct Account {
     pub label: String,
     /// The device key's public key, compared on every open of the key.
     pub public_key: [u8; 65],
+    /// SYN-06.7 (E17-S4 R3-1): the Recovery Kit this Mac made at Create
+    /// Account has not reached Done. Written only while true, so an entry
+    /// that is not due keeps the bytes it had before the mark existed.
+    pub kit_due: bool,
 }
 
 /// One server Larsal was told to use (SYN-01.2).
@@ -360,6 +364,9 @@ fn server_json(s: &Server) -> Value {
         am.insert("device".into(), a.device.to_string().into());
         am.insert("label".into(), a.label.clone().into());
         am.insert("public_key".into(), hex(&a.public_key).into());
+        if a.kit_due {
+            am.insert("kit_due".into(), true.into());
+        }
         m.insert("account".into(), Value::Object(am));
     }
     Value::Object(m)
@@ -370,14 +377,20 @@ fn server_of(v: &Value) -> Option<Server> {
     let account = match m.get("account") {
         None => None,
         Some(a) => {
-            let am = only(a, &["account", "device", "label", "public_key"])?;
+            let am = only(a, &["account", "device", "label", "public_key", "kit_due"])?;
             let label = am.get("label")?.as_str()?;
             unhex::<16>(am.get("label")?)?;
+            // Only `true` is ever written; any other value is a bad file.
+            let kit_due = match am.get("kit_due") {
+                None => false,
+                Some(due) => due.as_bool().filter(|due| *due)?,
+            };
             Some(Account {
                 account: id_of(am.get("account")?)?,
                 device: id_of(am.get("device")?)?,
                 label: label.to_owned(),
                 public_key: unhex(am.get("public_key")?)?,
+                kit_due,
             })
         }
     };
@@ -846,6 +859,7 @@ mod tests {
                         device: DeviceId::from_bytes([2; 16]),
                         label: "0123456789abcdef0123456789abcdef".into(),
                         public_key: [4; 65],
+                        kit_due: false,
                     }),
                 },
                 Server {
@@ -1040,6 +1054,42 @@ mod tests {
         assert_eq!(State::read(good.as_bytes()), Some(s));
         for value in ["\"\"", "\"5E\"", "null"] {
             let bad = good.replacen(&saved, &format!(r#""saved_sha":{value}"#), 1);
+            assert_eq!(State::read(bad.as_bytes()), None, "{value}");
+        }
+    }
+
+    /// E17-S4 round 3 (R3-1), SYN-06.7: this Mac's account entry holds the
+    /// mark only while its Recovery Kit is due. An entry that is not due has
+    /// the bytes it had before the mark existed; one that is reads back due;
+    /// any other value of the mark is a bad file, never read as not due.
+    #[test]
+    fn syn06_7_r3_1_the_kit_due_mark_is_written_only_while_due() {
+        let mut s = sample();
+        let entry = |due: &str| {
+            format!(
+                r#"{{"account":{{"account":"{}","device":"{}",{due}"label":"{}","public_key":"{}"}},"address":"https://127.0.0.1:8443","pin":"{}"}}"#,
+                "01".repeat(16),
+                "02".repeat(16),
+                "0123456789abcdef0123456789abcdef",
+                "04".repeat(65),
+                "07".repeat(32)
+            )
+        };
+        assert_eq!(json::to_string(&server_json(&s.servers[0])), entry(""));
+        let today = json::to_string(&s.to_json());
+        assert!(!today.contains("kit_due"), "{today}");
+        if let Some(a) = s.servers[0].account.as_mut() {
+            a.kit_due = true;
+        }
+        let due = r#""kit_due":true,"#;
+        assert_eq!(json::to_string(&server_json(&s.servers[0])), entry(due));
+        let good = json::to_string(&s.to_json());
+        assert_eq!(State::read(good.as_bytes()).as_ref(), Some(&s));
+        assert_eq!(good.replacen(due, "", 1), today);
+        let read = State::read(today.as_bytes()).unwrap();
+        assert!(!read.servers[0].account.as_ref().unwrap().kit_due);
+        for value in ["false", "1", "\"true\"", "null"] {
+            let bad = good.replacen(due, &format!(r#""kit_due":{value},"#), 1);
             assert_eq!(State::read(bad.as_bytes()), None, "{value}");
         }
     }

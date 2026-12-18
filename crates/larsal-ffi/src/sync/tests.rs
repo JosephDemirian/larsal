@@ -331,6 +331,7 @@ fn approved(port: u16, address: &str, pin: [u8; 32], from: &Mac) -> (Client, Acc
         device,
         label: random_hex().unwrap(),
         public_key,
+        kit_due: false,
     };
     (c, entry)
 }
@@ -369,9 +370,10 @@ fn second(app: &LarsalServer, address: &str, pin: [u8; 32], a: &Mac, tag: &str) 
 }
 
 /// SYN-03.2, SYN-03 T03: another Mac picks the vault from the list, saves it and
-/// opens it, with the key-file part the test helper copied (LD-266 (2)). Its state
-/// links the vault, its file holds the server's bytes, and its later unlocks ask
-/// only for the password.
+/// opens it, with the key-file part that reached it through the server
+/// (`parts_through_server`, SYN-06.9, LD-266 (2)). Its state links the vault,
+/// its file holds the server's bytes, and its later unlocks ask only for the
+/// password.
 #[test]
 fn syn03_2_t03_another_mac_takes_the_vault_and_links_it() {
     let app = larsal_server();
@@ -1015,6 +1017,20 @@ thread_local! {
     /// before it takes the sync lock; it may set itself again.
     static DROP_SAVING: std::cell::RefCell<Option<DropHook>> =
         const { std::cell::RefCell::new(None) };
+    /// E17-S4 R3-4: run once a run holds the server's client, before its
+    /// requests (a restore's last step may replace that client then).
+    static RUN_CLIENT_TAKEN: std::cell::RefCell<Option<RunHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// E17-S4 R3-4: what [`run_client_taken`] runs.
+type RunHook = Box<dyn FnOnce(&Session)>;
+
+/// E17-S4 R3-4: a run took the server's client.
+pub(crate) fn run_client_taken(s: &Session) {
+    if let Some(f) = RUN_CLIENT_TAKEN.with(|m| m.borrow_mut().take()) {
+        f(s);
+    }
 }
 
 /// E17-S3 round 2: what [`drop_saving`] runs.
@@ -9603,6 +9619,7 @@ fn with_entry(tag: &str, address: &str, byte: u8) -> (Mac, Vec<String>, Account)
         device: larsal_sync::state::DeviceId::from_bytes([0x22; 16]),
         label: format!("{byte:02x}").repeat(16),
         public_key: [4; 65],
+        kit_due: false,
     };
     let labels = entry_labels(&m, address, account.clone());
     (m, labels, account)
@@ -9659,7 +9676,7 @@ fn e17s3_r1_c2_01_b_a_refused_delete_keeps_the_drop_for_the_next_start() {
     let (m, labels, account) = with_entry("e17s3-r1b", address, 0x11);
     m.s.sync_with(|i| i.store_refuses = true);
     REMOVED_KEYS.with(|r| r.borrow_mut().clear());
-    m.s.sync_drop_account(address, None);
+    m.s.sync_drop_account(address, None, None);
     let on_disk = State::load(&state_file(&m)).unwrap();
     assert_eq!(on_disk.servers[0].account, None, "the first write");
     assert_eq!(on_disk.dropping.len(), 1, "the record on disk");
@@ -9707,7 +9724,7 @@ fn e17s3_r2_a_failed_first_drop_write_removes_nothing() {
     let bytes = std::fs::read(state_file(&m)).unwrap();
     REMOVED_KEYS.with(|r| r.borrow_mut().clear());
     state_writable(&m, false);
-    m.s.sync_drop_account(address, None);
+    m.s.sync_drop_account(address, None, None);
     let again = m.s.sync_finish_drops();
     state_writable(&m, true);
     assert!(!again, "the drop is not done");
@@ -9766,7 +9783,7 @@ fn e17s3_r2_a_failed_last_drop_write_keeps_the_record() {
         }));
     });
     REMOVED_KEYS.with(|r| r.borrow_mut().clear());
-    m.s.sync_drop_account(address, None);
+    m.s.sync_drop_account(address, None, None);
     DROP_SAVING.with(|h| h.borrow_mut().take());
     state_writable(&m, true);
     let on_disk = State::load(&state_file(&m)).unwrap();
@@ -9809,6 +9826,7 @@ fn e17s3_r9_a_drop_begun_during_a_finish_stays() {
         device: larsal_sync::state::DeviceId::from_bytes([0x23; 16]),
         label: "15".repeat(16),
         public_key: [5; 65],
+        kit_due: false,
     };
     let others = entry_labels(&m, second, account.clone());
     let mut begun = false;
@@ -9821,7 +9839,7 @@ fn e17s3_r9_a_drop_begun_during_a_finish_stays() {
         }));
     });
     REMOVED_KEYS.with(|r| r.borrow_mut().clear());
-    m.s.sync_drop_account(first, None);
+    m.s.sync_drop_account(first, None, None);
     DROP_SAVING.with(|h| h.borrow_mut().take());
     let on_disk = State::load(&state_file(&m)).unwrap();
     assert_eq!(on_disk.dropping.len(), 1, "{:?}", on_disk.dropping);
@@ -10558,3 +10576,6 @@ fn e17s3_r4_3_c1r3_01_an_adoption_clears_the_drop_mark() {
     assert!(after.iter().all(|s| s.vault != a.v), "{after:?}");
     assert!(a.s.sync_state(a.v).is_none());
 }
+
+/// E17-S4: the account screens' bridge (sync_account.rs).
+mod account;

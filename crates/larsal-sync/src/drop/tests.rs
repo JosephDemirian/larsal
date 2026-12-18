@@ -221,6 +221,7 @@ fn world(tag: &str) -> World {
             device: DeviceId::from_bytes([pin; 16]),
             label: label.to_owned(),
             public_key: public(key),
+            kit_due: false,
         }),
     };
     let state = State {
@@ -681,6 +682,7 @@ fn e17s3_a_dropped_mac_is_added_again() {
                 device: n_id,
                 label: LABEL_A.to_owned(),
                 public_key: n_public,
+                kit_due: false,
             }),
         }],
         links: vec![link(&address, 0x5a, &vault)],

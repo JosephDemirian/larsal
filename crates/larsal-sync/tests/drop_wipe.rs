@@ -100,6 +100,7 @@ fn e17s3_a_drop_leaves_no_account_secret_in_memory() {
                 device,
                 label: "0a".repeat(16),
                 public_key: public,
+                kit_due: false,
             }),
         }],
         ..State::default()

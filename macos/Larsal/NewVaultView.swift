@@ -364,7 +364,7 @@ private struct WizardSheet: View {
 
 /// `.inp.lg`: 44 tall, radius 10, 15-point text; the accent ring with focus,
 /// the negative one for M07-20 (`.inp.bad`).
-private struct BigInput<Content: View>: View {
+struct BigInput<Content: View>: View {
     let focused: Bool
     let bad: Bool
     @ViewBuilder let content: Content
