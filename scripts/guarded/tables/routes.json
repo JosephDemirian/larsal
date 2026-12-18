@@ -168,8 +168,9 @@
   "passkey_key_read": "c64e30ea93e165dfcff30ac4049d58741075a91b1eb6e98fe876e0b186357eb7",
   "proto_group_routes": "83819123859f05c5b050d16d6f9e6458155cca9695ae88df7017f615b2ace3d7",
   "proto_members": "0b087805a7eddef0491eb20ef976e0fbede41f119c7d59abd175f0f3ddc586f3",
-  "proto_webauthn": "3ee3fa2d7edd728ceef60a46d6cd76d203625bf1abbac61a7a4bac3f089272ac",
-  "webauthn_reader": "1a6232526febf2426d5a824bf5f24d36d31e10630a23d44852f86171edd41db0"
+  "proto_webauthn": "284299db90a92fecceae98ea0a8f68624c3e09fad6c3188d8e60e76d1647eb27",
+  "webauthn_reader": "1a6232526febf2426d5a824bf5f24d36d31e10630a23d44852f86171edd41db0",
+  "exchange_read": "5ca4a16fc1cb16a188a4586c0438a256e30e900aaaebed300b60df66eb4bfd10"
  },
  "fuzz_bins": {
   "autotype_match": [
@@ -483,6 +484,13 @@
   "webauthn_reader": [
    "name = \"webauthn_reader\"",
    "path = \"fuzz_targets/webauthn_reader.rs\"",
+   "test = false",
+   "doc = false",
+   "bench = false"
+  ],
+  "exchange_read": [
+   "name = \"exchange_read\"",
+   "path = \"fuzz_targets/exchange_read.rs\"",
    "test = false",
    "doc = false",
    "bench = false"
