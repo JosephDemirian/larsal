@@ -623,6 +623,12 @@ fn e20_s7_syn05_a_swapped_key_or_nonce_gives_another_code() {
 /// (F-907).
 #[test]
 fn e20_s7_web03_10_only_the_compared_requests_seal_opens() {
+    // A passkey made after the commitment does not move the request.
+    let mut page = Page::new();
+    page.steps(&["passkey_key", "compare_commit", "compare_code"]);
+    page.section = "16.4";
+    page.steps(&["passkey_key", "seal_open"]);
+
     let demo = &DEMO.0;
     let mut page = Page::new();
     page.steps(&["passkey_key", "compare_commit", "compare_code"]);
@@ -890,6 +896,11 @@ fn e20_s7_web01_4_hostile_input_is_status_1_and_keeps_no_secret() {
         ];
         match op {
             "seal_open" => inputs.push(input(&[&padded(&page.seal, MAX_WRAP + 1)])),
+            "compare_code" => {
+                let (keys, nonce) = (&good[4..good.len() - 36], &good[good.len() - 32..]);
+                inputs.push(input(&[&keys[1..], nonce]));
+                inputs.push(input(&[keys, &nonce[1..]]));
+            }
             "account_unlock" => inputs.push(input(&[
                 PASSWORD.as_bytes(),
                 &padded(&page.record, MAX_JSON + 1),

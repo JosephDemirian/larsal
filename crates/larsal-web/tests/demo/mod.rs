@@ -175,6 +175,14 @@ pub fn records(demo: &Demo) -> Vec<(&'static str, Vec<u8>, [i32; 2])> {
             [3, 3],
         ),
         (
+            "the same binding and a blob that does not open",
+            edit(&|r| {
+                r.kem_signature[40] ^= 1;
+                r.blob[60] ^= 1;
+            }),
+            [3, 3],
+        ),
+        (
             "another account's keys, bound for this account",
             edit(&|r| {
                 r.identity_public_key = other.keys.identity_public_key().to_vec();

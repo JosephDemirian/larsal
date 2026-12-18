@@ -831,6 +831,8 @@ function timing() {
 let demo = null;
 const given = []; // every reply of the nine operations
 
+let revealed = false; // n_C is public once compare_code has answered
+
 // A WebAuthn Level 3 vector (sections 16.2 to 16.6) as the page gets it. The
 // key is the COSE key's x and y, at the end of the attestation object.
 const vectors = {};
@@ -874,6 +876,7 @@ function step(op, o = {}) {
     if (op === "compare_commit") rng.queue.push(unhex(c.seed), unhex(c.nonce_c));
     const r = call(op, o.input === undefined ? opInput(op, o) : o.input);
     rng.queue.length = 0;
+    if (op === "compare_code" && r.status === 0) revealed = true;
     if (r.reply) given.push(r.reply);
     return r;
 }
@@ -882,6 +885,7 @@ function step(op, o = {}) {
 function steps(ops, o = {}) {
     demo = demo || json("signin.json");
     fresh();
+    revealed = false;
     nowMs = json("account.json").now_ms;
     rng.fail = false;
     rng.failAt = 0;
@@ -911,11 +915,13 @@ const HELD_BY = {
     "identity key, Ed25519 seed": ["identity-key"],
     "receiving seed": ["account"],
     "one-request key": ["asked", "compared"],
+    "n_C": ["asked"],
 };
 function residue(keeps, when) {
     const m = whole(), wrong = [], once = [];
     const K = hex(acvp().sk.slice(32, 64));
-    for (const [name, value] of demo.memory.concat([["K", K]])) {
+    for (const [name, value] of demo.memory.concat([["K", K], ["n_C", demo.compares[0].nonce_c]])) {
+        if (name === "n_C" && revealed) continue;
         const want = (HELD_BY[name] || []).filter((v) => keeps.split(" ").includes(v)).length;
         const found = count(m, unhex(value));
         if (found !== want) wrong.push(name + " " + found + " times (want " + want + ")");
@@ -949,6 +955,21 @@ function paths() {
             check(wrong.length === 0, when + ": status 7, no reply: " + refused + (wrong.length ? "; NOT " + wrong : ""));
         }
     }
+    // lock after each step of both adds: each kept value goes.
+    for (const ops of [KITS_ADD, CODES_ADD]) for (let n = 1; n <= ops.length; n++) {
+        steps(ops.slice(0, n));
+        check(call("lock", null).status === 0, "e20_s7 lock after " + ops[n - 1]);
+        residue("", "e20_s7 lock after " + ops[n - 1]);
+    }
+}
+
+// WEB-01.17: a lock may come after any step.
+function lockAnywhere() {
+    for (const path of [KITS_ADD, CODES_ADD]) path.forEach((_, i) => {
+        steps(path.slice(0, i + 1));
+        call("lock", null);
+        residue("", "e20_s7 a lock after " + path.slice(0, i + 1).join(", "));
+    });
 }
 
 // C3: the kit's add, its replies and the two signatures the native side
@@ -993,6 +1014,10 @@ function codesAdd() {
         check(equal(r.reply, fields([unhex(c.keys_c), unhex(c.nonce_c), c.browser])), "e20_s7 swapped " + c.what + ": K_C, n_C and the code " + c.browser);
         check((c.browser === c.mac) === (c.what === "nothing"), "e20_s7 swapped " + c.what + ": the Mac shows " + c.mac);
     }
+    // A passkey made after the commitment does not move the request.
+    steps(COMPARED);
+    const later = step("passkey_key", { section: "16.4" }).status, opened = step("seal_open").status;
+    check(later === 0 && opened === 0, "e20_s7 a passkey made after the commitment: the request's seal opens");
     for (const [what, seal, want] of demo.seals) {
         steps(COMPARED);
         const r = step("seal_open", { seal });
@@ -1113,6 +1138,7 @@ function hostile() {
             ["the origin with its default port", fields([demo.origin + ":443", unhex(demo.nonce), demo.id])],
             ["another account", fields([demo.origin, unhex(demo.nonce), demo.approval])]);
         if (op === "device_sign") inputs.push(["another account", fields([demo.approval, demo.registration])]);
+        if (op === "compare_code") inputs.push(["a key list one byte short", fields([good[0].slice(1), last])], ["a nonce of 31 bytes", fields([good[0], last.slice(1)])]);
         if (op === "passkey_key") inputs.push(["an object over 16 KiB", fields([concat(new Uint8Array(16385 - 32), marker)])]);
         if (op === "signin_key") inputs.push(
             ["client data over 4 KiB", fields([p.key, p.data, concat(new Uint8Array(4097 - 32), marker), p.signature])],
@@ -1194,6 +1220,7 @@ function signin() {
     kitsAdd();
     codesAdd();
     paths();
+    lockAnywhere();
     records();
     webauthn();
     hostile();
