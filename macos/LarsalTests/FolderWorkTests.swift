@@ -86,11 +86,13 @@ extension FolderSuites {
             #expect(flow.screen == .newFolder)
             flow.newName = "Photos"
             flow.makeFolder()
+            try await FolderDemo.changed(flow)
             #expect(flow.screen == .list)
             #expect(flow.rows.map(\.name) == ["Photos", "Travel notes.txt"])
             flow.askNewFolder()
             flow.newName = "Photos"
             flow.makeFolder()
+            try await FolderDemo.changed(flow)
             #expect(flow.screen == .newFolder)
             #expect(flow.notice != nil)
             flow.cancel()
@@ -99,15 +101,18 @@ extension FolderSuites {
             #expect(flow.newName == "Travel notes.txt")
             flow.newName = "Travel plans.txt"
             flow.rename()
+            try await FolderDemo.changed(flow)
             #expect(flow.rows.map(\.name) == ["Photos", "Travel plans.txt"])
             let photos = try #require(flow.rows.first { $0.name == "Photos" })
             flow.enter(photos)
             #expect(flow.crumbLine == "Trips / Photos")
             #expect(flow.rows.isEmpty)
             flow.up()
+            try await FolderDemo.listed(flow)
             #expect(flow.crumbLine == "Trips")
             flow.selected = flow.rows.first { $0.name == "Photos" }?.item
             flow.askDelete()
+            try await FolderDemo.listed(flow)
             #expect(flow.screen == .delete)
             #expect(flow.deleteLine == "Remove 1 empty folder, “Photos”, from Trips.")
             flow.delete()
@@ -225,11 +230,14 @@ extension FolderSuites {
             flow.askNewFolder()
             flow.newName = "Albums"
             flow.makeFolder()
+            try await FolderDemo.changed(flow)
             flow.enter(try #require(flow.rows.first { $0.name == "Albums" }))
             try await FolderDemo.add(flow, [files[1], files[2]])
             flow.up()
+            try await FolderDemo.listed(flow)
             flow.selected = flow.rows.first { $0.name == "Albums" }?.item
             flow.askDelete()
+            try await FolderDemo.listed(flow)
             #expect(flow.screen == .delete)
             let two = "Remove 1 folder, “Albums”, with everything in it (2 items at its top level), from Trips."
             #expect(flow.deleteLine == two)

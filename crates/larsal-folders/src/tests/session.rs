@@ -1,7 +1,7 @@
 //! FIL-04-T13, FIL-06-T08, T17: revocation, lock, cancel and busy, with no late effect.
 
 use super::common::*;
-use super::fx;
+use super::{fx, tree_but_new_firsts};
 use crate::error::Error;
 use crate::{Digest, Kept, Node, Phase, Vault, seam};
 use std::fs;
@@ -59,9 +59,18 @@ fn fil06_t08_every_way_in_is_denied_after_revoke() {
     );
     assert_eq!(v.make_dir(&root, "x").err(), Some(Error::Locked));
     assert_eq!(v.rename(&file, &root, "x").err(), Some(Error::Locked));
-    assert_eq!(v.delete_file(&file, &base).err(), Some(Error::Locked));
-    assert_eq!(v.delete_dir(&dir).err(), Some(Error::Locked));
-    assert_eq!(v.delete_tree(&dir).err(), Some(Error::Locked));
+    assert_eq!(
+        v.delete_file(&file, &base, &mut |_, _| true).err(),
+        Some(Error::Locked)
+    );
+    assert_eq!(
+        v.delete_dir(&dir, &mut |_, _| true).err(),
+        Some(Error::Locked)
+    );
+    assert_eq!(
+        v.delete_tree(&dir, &mut |_, _| true).err(),
+        Some(Error::Locked)
+    );
     assert_eq!(v.capture(&file, go).err(), Some(Error::Locked));
     assert_eq!(
         v.capture_recovery(&id, Kept::New, go).err(),
@@ -191,8 +200,12 @@ fn fil06_t08_no_change_is_published_after_a_revoke() {
             v.update_file(f, b, &mut &b"edit"[..], 4, &mut |_, _| true)
                 .map(|_| ())
         }),
-        ("delete.after_base", |v, _, f, _, b| v.delete_file(f, b)),
-        ("rmdir.before_aside", |v, _, _, d, _| v.delete_dir(d)),
+        ("delete.after_base", |v, _, f, _, b| {
+            v.delete_file(f, b, &mut |_, _| true)
+        }),
+        ("rmdir.before_aside", |v, _, _, d, _| {
+            v.delete_dir(d, &mut |_, _| true)
+        }),
         ("rename.before_switch", |v, r, f, _, _| {
             v.rename(f, r, "moved.bin").map(|_| ())
         }),
@@ -222,8 +235,9 @@ fn fil06_t08_no_change_is_published_after_a_revoke() {
         let got = work(&vault, &root, &file, &empty, &base);
         seam::clear();
         assert_eq!(got.err(), Some(Error::Locked), "{point}");
+        // F-1264: a new folder's own first-level folder stays, empty (FIL-04.9).
         assert_eq!(
-            raw_tree(&fx.path),
+            tree_but_new_firsts(raw_tree(&fx.path), &before, "d/"),
             before,
             "{point}: the folder is as it was"
         );
@@ -551,7 +565,7 @@ fn fil05_t12_a_lock_stops_a_tree_delete_look_at_the_next_block() {
                 }
             }
         });
-        let got = vault.delete_tree(&tree);
+        let got = vault.delete_tree(&tree, &mut |_, _| true);
         seam::clear();
         assert!(asked.get(), "{point}: the lock came during the look");
         assert_eq!(got.err(), Some(Error::Locked), "{point}");
@@ -608,7 +622,7 @@ fn fil05_t14_a_lock_stops_a_whole_file_hash_at_the_next_block() {
             }
         });
         let got = match case {
-            "delete" => vault.delete_file(&node, &base),
+            "delete" => vault.delete_file(&node, &base, &mut |_, _| true),
             _ => vault
                 .update_file(
                     &node,
@@ -704,8 +718,8 @@ fn fil06_t07_t12_a_lock_stops_the_id_walk_at_the_next_entry() {
         });
         let got = match case {
             "move" => vault.rename(&a, &b, "a").map(|_| ()),
-            "delete_dir" => vault.delete_dir(&a),
-            _ => vault.delete_tree(&a),
+            "delete_dir" => vault.delete_dir(&a, &mut |_, _| true),
+            _ => vault.delete_tree(&a, &mut |_, _| true),
         };
         seam::clear();
         assert!(asked.get(), "{case}: the lock came during the walk");

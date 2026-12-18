@@ -221,10 +221,10 @@ fn fil04_t10_malformed_nodes_are_preserved_and_refused() {
         );
         assert!(out.is_empty());
         assert!(fx.vault.rename(&row.node, &root, "repaired").is_err());
-        assert!(fx.vault.delete_dir(&row.node).is_err());
+        assert!(fx.vault.delete_dir(&row.node, &mut |_, _| true).is_err());
         assert!(
             fx.vault
-                .delete_file(&row.node, &fx.digest(&control))
+                .delete_file(&row.node, &fx.digest(&control), &mut |_, _| true)
                 .is_err()
         );
     }
@@ -242,7 +242,10 @@ fn fil04_t10_malformed_nodes_are_preserved_and_refused() {
         b"unknown",
     )
     .unwrap();
-    assert_eq!(fx.vault.delete_tree(&sub).err(), Some(Error::Open));
+    assert_eq!(
+        fx.vault.delete_tree(&sub, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
     assert_eq!(
         fx.read(&fx.find(&sub, "good.txt").node),
         b"good",
@@ -332,7 +335,7 @@ fn fil04_t11_links_and_special_objects_are_visible_and_never_followed() {
             "{name}"
         );
         assert!(out.is_empty());
-        assert!(fx.vault.delete_tree(&row.node).is_err());
+        assert!(fx.vault.delete_tree(&row.node, &mut |_, _| true).is_err());
         assert!(fx.vault.rename(&row.node, &root, "moved").is_err());
     }
     // A file that became one of these after its handle was made: opening it says no.
@@ -546,14 +549,19 @@ fn fil06_t03_tree_limits_and_id_cycles_remove_nothing() {
     let back = fx.find(&b, "back-to-a").node;
     assert_eq!(back.kind(), Kind::Dir);
     assert_eq!(fx.read(&fx.find(&back, "kept.txt").node), b"kept");
-    assert_eq!(fx.vault.delete_tree(&a).err(), Some(Error::Open));
+    assert_eq!(
+        fx.vault.delete_tree(&a, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
     assert_eq!(raw_tree(&fx.path), before);
     // Two nodes with one ID: the same refusal.
     plant_dir(&fx, b"", "twin-1", b"id-of-twins");
     plant_dir(&fx, b"id-of-twins", "twin-2", b"id-of-twins");
     let before = raw_tree(&fx.path);
     assert_eq!(
-        fx.vault.delete_tree(&fx.find(&root, "twin-1").node).err(),
+        fx.vault
+            .delete_tree(&fx.find(&root, "twin-1").node, &mut |_, _| true)
+            .err(),
         Some(Error::Open)
     );
     assert_eq!(raw_tree(&fx.path), before);
@@ -565,7 +573,9 @@ fn fil06_t03_tree_limits_and_id_cycles_remove_nothing() {
     plant_file(&fx, b"id-of-shared", "shared.txt", b"shared");
     let before = raw_tree(&fx.path);
     assert_eq!(
-        fx.vault.delete_tree(&fx.find(&root, "diamond").node).err(),
+        fx.vault
+            .delete_tree(&fx.find(&root, "diamond").node, &mut |_, _| true)
+            .err(),
         Some(Error::Open)
     );
     assert_eq!(raw_tree(&fx.path), before);
@@ -587,10 +597,13 @@ fn fil06_t03_tree_limits_and_id_cycles_remove_nothing() {
     };
     let too_deep = chain(&fx, "deep", 130);
     let before = raw_tree(&fx.path);
-    assert_eq!(fx.vault.delete_tree(&too_deep).err(), Some(Error::Open));
+    assert_eq!(
+        fx.vault.delete_tree(&too_deep, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
     assert_eq!(raw_tree(&fx.path), before);
     let fits = chain(&fx, "fits", 129);
-    fx.vault.delete_tree(&fits).unwrap();
+    fx.vault.delete_tree(&fits, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&root, "fits").unwrap().is_none());
 }
 
@@ -735,4 +748,27 @@ fn fil05_t06_keep_both_names_fit_the_limit_and_keep_a_dot_name() {
     assert_eq!(kept(&long).len(), 255);
     assert_eq!(kept(&wide), format!("{} 2.txt", "\u{e9}".repeat(124)));
     assert!(kept(&wide).len() <= 255);
+}
+
+/// FIL-06.2 (RT-3, RT-4): `fold` joins exactly the names `text::file_name_key` joins, the key
+/// E11-S6 held to this disk: each of the two is a key of the other's. Over every character
+/// with a case or a decomposition, alone, under an accent, and with two marks out of order:
+/// each NFC step counts, so does the place of an iota subscript, and dotless i stays apart.
+#[test]
+fn fil06_t02_rt4_the_fold_joins_what_the_shared_file_name_key_joins() {
+    use larsal_crypto::text::file_name_key as key;
+    let fold = |name: &str| crate::names::fold(name).expose().to_owned();
+    for c in ' '..='\u{1ffff}' {
+        let alone = c.to_string();
+        let caseless = c.to_lowercase().chain(c.to_uppercase()).all(|x| x == c);
+        if caseless && key(&alone) == alone {
+            continue;
+        }
+        for marks in ["", "\u{301}", "\u{345}\u{301}"] {
+            let name = format!("{alone}{marks}");
+            let folded = fold(&name);
+            assert_eq!(fold(&key(&name)), folded, "{name:?}");
+            assert_eq!(key(&folded), key(&name), "{name:?}");
+        }
+    }
 }

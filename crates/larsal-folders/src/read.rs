@@ -14,12 +14,14 @@ use crate::store::{self, Fwd, Undo};
 use crate::vault::{Digest, Kind, Node, Vault};
 use larsal_crypto::hash::{Algorithm, Hasher};
 use larsal_crypto::random;
-use larsal_platform::macos::{NodeInfo, info_of, open_dir_in, open_regular_in};
+use larsal_platform::macos::{NodeInfo, free_bytes, info_of, open_dir_in, open_regular_in};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 
 const COPY_BLOCK: usize = 1 << 20;
+/// A capture's one ciphertext copy in its own scratch folder.
+const SCRATCH_FILE: &str = "ciphertext";
 
 /// What was seen of the source: nothing changed under the copy if all of it still holds.
 fn same_source(a: &NodeInfo, b: &NodeInfo) -> bool {
@@ -59,6 +61,11 @@ pub(crate) fn copy_verified(
 ) -> Result<Copied, Error> {
     let (mut src, before) = open_object(dir, name)?;
     crate::seam::hit("capture.after_open")?;
+    // FIL-06.4, FIL-06.13 (RT-5): a copy that cannot fit is refused before its first byte,
+    // as a write's preflight is; a sparse object can claim terabytes.
+    if before.size > free_bytes(dest).map_err(|e| io(&e))? {
+        return Err(Error::Space);
+    }
     let fwd = gate.fwd();
     let mut hasher = Hasher::new(Algorithm::Sha256);
     let mut block = vec![0u8; COPY_BLOCK];
@@ -88,7 +95,9 @@ pub(crate) fn copy_verified(
     if copied != before.size || !same_source(&before, &after) {
         return Err(Error::Io);
     }
-    fwd.sync(dest).map_err(|e| io(&e))?;
+    // No flush here (E23-S6): a capture's scratch copy loses its name at once and is read
+    // back through its own handle (FIL-06.6), so a device flush (about 5 ms) bought nothing
+    // for each read; keep_base syncs the base copy it keeps (FIL-06.13).
     let digest = Digest::from_hash(hasher.finalize().expose())?;
     Ok(Copied {
         digest,
@@ -331,13 +340,31 @@ impl Vault {
         }
         let (dir, name) = self.place(keys, node)?;
         let mut gate = self.gate(control, Phase::Capture);
-        self.scratch_copy(&dir, &name, &mut gate)
-            .map(|(file, copied)| Snapshot {
-                vault: self,
-                file,
-                digest: copied.digest,
-                len: copied.len,
-            })
+        let (file, copied) = self.scratch_copy(&dir, &name, &mut gate)?;
+        // FIL-06.9 (RT-1): a version this Mac's own committed update replaced at this name
+        // stops here, unrepaired; both copies are in that update's record.
+        if self.known_older(node, copied.digest) {
+            return Err(Error::Changed);
+        }
+        Ok(Snapshot {
+            vault: self,
+            file,
+            digest: copied.digest,
+            len: copied.len,
+        })
+    }
+
+    /// FIL-06.9: whether `digest` at `node`'s name is a version this Mac's own committed
+    /// update replaced there, its record still kept.
+    fn known_older(&self, node: &Node, digest: Digest) -> bool {
+        let Some(stored) = node.stored.as_ref() else {
+            return false;
+        };
+        let key = (node.parent.clone(), stored.entry().to_owned(), digest);
+        self.known_older
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&key)
     }
 
     /// Captures one copy of a recovery record: ciphertext in custody like any other, so
@@ -390,9 +417,11 @@ impl Vault {
         let place_id = info_of(&place)
             .map(|i| (i.dev, i.ino))
             .map_err(|e| io(&e))?;
-        let file_name = OsStr::new("ciphertext");
+        let file_name = OsStr::new(SCRATCH_FILE);
         let mut made = None;
         let done = (|| {
+            // RT-6: held while this copy lives, so a later session's sweep leaves it.
+            place.try_lock().map_err(|_| Error::Io)?;
             let mut writer = fwd.create(&place, file_name, 0o600).map_err(|e| io(&e))?;
             made = Some(
                 info_of(&writer)
@@ -429,6 +458,58 @@ impl Vault {
             return Err(Error::Io);
         }
         Ok((reader, copied))
+    }
+
+    /// RT-6 (FIL-06.4, FIL-06.14): what a killed session's capture left in scratch goes at
+    /// the next unlock: an `op-` folder of this crate's own form whose lock no live copy
+    /// holds, with its one ciphertext copy, each by the identity read on it right before
+    /// (custody::step). Anything else stays; a step that fails is said by the next tidy.
+    pub(crate) fn sweep_scratch(&self) {
+        let file = OsStr::new(SCRATCH_FILE);
+        let Ok(names) = Fwd::setup().names(self.scratch(), crate::limits::MAX_CHILDREN) else {
+            return;
+        };
+        for name in names {
+            let ours = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("op-"))
+                .is_some_and(|h| {
+                    h.len() == 32 && h.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+                });
+            let Some(place) = ours
+                .then(|| open_dir_in(self.scratch(), &name).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            // One with no copy in it may be a capture's at its first step or its last, so
+            // it is not even tried (C1-03, C2-05): a try holds the lock for a moment, and
+            // the capture's own try in that moment would fail. A kill there leaves one empty
+            // folder for good.
+            let copy = || custody::id_at(&place, file);
+            // A live copy holds it; one that a killed process held is free.
+            if copy().is_none() || place.try_lock().is_err() {
+                continue;
+            }
+            // Looked at again under the lock: a capture that ended since then took it.
+            let (Some(id), Ok(info)) = (copy(), info_of(&place)) else {
+                continue;
+            };
+            let gone = custody::step(Undo, &place, file, Known::node(id), Step::Remove);
+            let gone = gone.and_then(|()| {
+                custody::step(
+                    Undo,
+                    self.scratch(),
+                    &name,
+                    Known::folder((info.dev, info.ino), &[]),
+                    Step::Rmdir,
+                )
+            });
+            if gone.is_err() {
+                self.unproven
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     /// Reads a whole file to `out`: capture, prove, then release.

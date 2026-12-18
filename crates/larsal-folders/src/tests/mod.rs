@@ -3,6 +3,7 @@
 #[path = "../../tests/common/mod.rs"]
 pub(crate) mod common;
 
+mod bounds;
 mod changes;
 mod content_rules;
 mod custody;
@@ -13,6 +14,7 @@ mod metadata;
 mod names_rules;
 mod put_back;
 mod resume_proof;
+mod rt_held;
 mod session;
 mod stops;
 
@@ -101,13 +103,53 @@ pub(crate) fn swap_says_unsupported() -> bool {
     SWAP_UNSUPPORTED.with(Cell::get)
 }
 
-/// A hand-made folder, opened, with its paths.
+thread_local! {
+    /// R3-4: what the swap probe's call does on this thread: 0 the real call, 45 that
+    /// answer (exFAT, HFS+), 28 a full disk's (R5-2), 1 the first name renamed over the
+    /// second and 0 (FAT32).
+    pub(crate) static SWAP_PROBE: Cell<i32> = const { Cell::new(0) };
+    /// R3-4: set while the swap probe runs on this thread, so a cut meant for a resume's
+    /// own work (S5's) passes over the probe's calls.
+    pub(crate) static PROBING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn swap_probe_as() -> i32 {
+    SWAP_PROBE.with(Cell::get)
+}
+
+/// R3-4: the swap probe runs on this thread until this is dropped.
+pub(crate) struct Probing;
+
+pub(crate) fn probing() -> Probing {
+    PROBING.set(true);
+    Probing
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        PROBING.set(false);
+    }
+}
+
+/// A hand-made folder, opened, with its paths. Its last field goes last: the session ends
+/// first, then the test's folder.
 pub(crate) struct Fx {
     pub(crate) top: PathBuf,
     pub(crate) path: PathBuf,
     pub(crate) stores_path: PathBuf,
     pub(crate) stores: Stores,
     pub(crate) vault: Vault,
+    pub(crate) _guard: TopGuard,
+}
+
+/// Removes a test's folder when its fixture goes, at the test's end or in a panic's
+/// unwinding, so a run leaves none of it in its TMPDIR (C1R15-07, F-1297).
+pub(crate) struct TopGuard(pub(crate) PathBuf);
+
+impl Drop for TopGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub(crate) fn fx(tag: &str) -> Fx {
@@ -118,12 +160,41 @@ pub(crate) fn fx(tag: &str) -> Fx {
     let stores = Stores::open(&stores_path).unwrap();
     let vault = Vault::unlock(&path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
     Fx {
+        _guard: TopGuard(top.clone()),
         top,
         path,
         stores_path,
         stores,
         vault,
     }
+}
+
+/// `tree` (a `raw_tree`; `d` is the data folder's path in it: `d/` for the vault folder's,
+/// empty for the data folder's own) without each first-level folder (`<d>XX/`) that
+/// `before` lacks and that holds nothing: a stopped new folder leaves the one its own mkdir
+/// made (F-1264, FIL-04.9).
+pub(crate) fn tree_but_new_firsts(
+    mut tree: std::collections::BTreeMap<String, String>,
+    before: &std::collections::BTreeMap<String, String>,
+    d: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let gone: Vec<String> = tree
+        .keys()
+        .filter(|k| {
+            k.len() == d.len() + "XX/".len()
+                && k.starts_with(d)
+                && k.ends_with('/')
+                && !before.contains_key(*k)
+                && !tree
+                    .keys()
+                    .any(|o| o.len() > k.len() && o.starts_with(k.as_str()))
+        })
+        .cloned()
+        .collect();
+    for k in gone {
+        tree.remove(&k);
+    }
+    tree
 }
 
 impl Fx {

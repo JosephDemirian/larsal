@@ -18,8 +18,16 @@ fn try_open(path: &Path, stores: &Stores, password: &str) -> (Result<Vault, Erro
     (got, seam::kdf_calls() - before)
 }
 
+thread_local! {
+    /// F-1297: the folders `folder_with` made on this test's thread, removed when the test
+    /// ends (each test runs on a thread of its own).
+    static MADE: std::cell::RefCell<Vec<super::TopGuard>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn folder_with(key: &str, config: &str) -> (std::path::PathBuf, Stores) {
     let top = fresh("meta");
+    MADE.with(|m| m.borrow_mut().push(super::TopGuard(top.clone())));
     let path = top.join("folder");
     make_folder_with(&path, key, config);
     (path, Stores::open(&top.join("stores")).unwrap())
@@ -38,6 +46,7 @@ fn good_config() -> String {
 #[test]
 fn fil04_t01_create_and_reopen_has_the_exact_wire_profile() {
     let top = fresh("create");
+    let _top = super::TopGuard(top.clone());
     let path = top.join("folder");
     let stores = Stores::open(&top.join("stores")).unwrap();
     let vault = Vault::create(&path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
@@ -122,6 +131,7 @@ fn fil04_t01_create_and_reopen_has_the_exact_wire_profile() {
 #[test]
 fn fil06_t13_stores_apart_refuses_on_its_own() {
     let top = fresh("apart");
+    let _top = super::TopGuard(top.clone());
     let place = top.join("place");
     let stores = Stores::open(&place).unwrap();
     assert!(
@@ -154,6 +164,7 @@ fn fil06_t13_stores_apart_refuses_on_its_own() {
 #[test]
 fn fil06_t13_a_create_refused_as_not_apart_removes_only_what_it_made() {
     let top = fresh("apart-made");
+    let _top = super::TopGuard(top.clone());
     let stores_path = top.join("stores");
     let stores = Stores::open(&stores_path).unwrap();
     let before = raw_tree(&stores_path);
@@ -176,6 +187,7 @@ fn fil06_t13_a_create_refused_as_not_apart_removes_only_what_it_made() {
 #[test]
 fn fil04_t01_create_refuses_a_used_place_and_an_empty_password() {
     let top = fresh("create-no");
+    let _top = super::TopGuard(top.clone());
     let stores = Stores::open(&top.join("stores")).unwrap();
     let used = top.join("used");
     fs::create_dir(&used).unwrap();
@@ -789,6 +801,10 @@ fn fil06_t18_every_message_is_the_exact_text_and_holds_nothing_else() {
             "This folder has reached the safe limit for new encrypted data on this Mac. Your files can still be read.",
         ),
         (Error::Cancelled, "Cancelled. Nothing was changed."),
+        (
+            Error::DeleteCancelled,
+            "Cancelled. Some items were already deleted. Their recovery copies are kept.",
+        ),
         (
             Error::Inside,
             "A folder cannot be moved into itself or into a folder inside it.",

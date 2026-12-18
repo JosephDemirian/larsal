@@ -19,7 +19,7 @@ use super::common::sha256_hex;
 use super::common::{
     ENC, MAC, PASSWORD, deflated, demo_bytes, dir_path, raw_name, raw_tree, seal_plain, secret,
 };
-use super::{Fx, NEXT_PUT_BACK, SWAP_UNSUPPORTED, fx};
+use super::{Fx, NEXT_PUT_BACK, PROBING, SWAP_UNSUPPORTED, fx};
 use crate::limits::MAX_PUT_BACKS;
 use crate::seam::{self, Point};
 use crate::store::Op;
@@ -30,8 +30,8 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 fn go() -> impl FnMut(crate::Phase, u64) -> bool {
     |_, _| true
@@ -597,16 +597,21 @@ struct Prep {
     admit: Vec<u8>,
 }
 
-/// The admitted version for a Keep Both: its digest above X's (it loses, and goes to its
-/// own conflict name) or below (it takes the name). X's stored bytes carry a random nonce, so
-/// the side is chosen against X's digest in each run; the first try is the version the
-/// premise's runs admitted.
-fn admitted(x: &crate::Digest, below: bool) -> Vec<u8> {
-    let x = x.hex();
-    (0..1_000_000)
-        .map(|i| seal_plain(&ENC, &demo_bytes(3_000 + i, 35)))
-        .find(|raw| (sha256_hex(raw) < x) == below)
-        .expect("a version on the kind's side of X")
+/// A version of another writer whose digest is below `of` (it keeps or takes the name) or
+/// above it (it goes to its own conflict name): a Keep Both's admitted version beside the
+/// user's, the version another writer then puts at its name beside the admitted one, and an
+/// update's X beside the new version. `of` is the digest of bytes with a random nonce, or
+/// was chosen by one, so the side is chosen in each run. An X fixed before the call (its
+/// digest began ff) fell on the other side of up to one new version in 256, and that cell
+/// ran as the other kind: the rows rounds 14 and 15 saw change (F-1295).
+fn beside(of: &str, below: bool) -> Vec<u8> {
+    (0u64..)
+        .map(|i| seal_plain(&ENC, &i.to_le_bytes()))
+        .find(|raw| {
+            let sha = sha256_hex(raw);
+            if below { *sha < *of } else { *sha > *of }
+        })
+        .unwrap()
 }
 
 fn prepare(case: Case, fx: &Fx) -> Prep {
@@ -627,8 +632,8 @@ fn prepare(case: Case, fx: &Fx) -> Prep {
         }
     };
     let admit = match case {
-        Case::AdmitKeepBoth | Case::AdmitKeepBothTakesName => admitted(
-            &fx.digest(node.as_ref().unwrap()),
+        Case::AdmitKeepBoth | Case::AdmitKeepBothTakesName => beside(
+            &fx.digest(node.as_ref().unwrap()).hex(),
             case == Case::AdmitKeepBothTakesName,
         ),
         _ => Vec::new(),
@@ -673,9 +678,10 @@ fn perform(case: Case, fx: &Fx, p: &Prep) -> Result<(), Error> {
                 .map(drop)
         }
         Case::DeletePlain | Case::DeleteShort => {
-            fx.vault.delete_file(node(), p.base.as_ref().unwrap())
+            fx.vault
+                .delete_file(node(), p.base.as_ref().unwrap(), &mut |_, _| true)
         }
-        Case::DeleteDir => fx.vault.delete_dir(node()),
+        Case::DeleteDir => fx.vault.delete_dir(node(), &mut |_, _| true),
         Case::MkdirPlain | Case::MkdirShort => {
             let (name, _) = record_name(case);
             fx.vault.make_dir(&root, &name).map(drop)
@@ -689,44 +695,6 @@ fn perform(case: Case, fx: &Fx, p: &Prep) -> Result<(), Error> {
             fx.vault.rename(node(), &root, &to).map(drop)
         }
     }
-}
-
-/// X above every new version (its digest begins ff), as another writer's version.
-fn x_above() -> Vec<u8> {
-    static X: OnceLock<Vec<u8>> = OnceLock::new();
-    X.get_or_init(|| {
-        for seed in 0u8..=255 {
-            for len in 1..=2048usize {
-                let raw = seal_plain(&ENC, &demo_bytes(len, seed));
-                if sha256_hex(&raw).starts_with("ff") {
-                    return raw;
-                }
-            }
-        }
-        panic!("no high version")
-    })
-    .clone()
-}
-
-/// X below any new version (its digest begins 0000), as another writer's version (Q7).
-fn x_below() -> Vec<u8> {
-    static X: OnceLock<Vec<u8>> = OnceLock::new();
-    X.get_or_init(|| {
-        for seed in 0u8..=255 {
-            for len in 1..=2048usize {
-                let raw = seal_plain(&ENC, &demo_bytes(len, seed));
-                if sha256_hex(&raw).starts_with("0000") {
-                    return raw;
-                }
-            }
-        }
-        panic!("no low version")
-    })
-    .clone()
-}
-
-fn x_bytes(case: Case) -> Option<Vec<u8>> {
-    x_of(case).map(|above| if above { x_above() } else { x_below() })
 }
 
 /// W3 (round 14; C1R13-03): whether the bytes after the unlock show the call's change
@@ -820,6 +788,8 @@ struct Ctx {
     path: PathBuf,
     top: PathBuf,
     base: Option<crate::Digest>,
+    /// The digest of a Keep Both's admitted version.
+    admit: Option<String>,
     dir_id: Option<Vec<u8>>,
     ops_before: BTreeSet<PathBuf>,
     /// The user's tree before the call, for the made folders.
@@ -1030,7 +1000,13 @@ impl Ctx {
             } else if node.exists() {
                 std::fs::remove_file(&node).unwrap();
             }
-            self.put(&node, None);
+            // An admission's resume compares the version at its name with the admitted one,
+            // so the plant lies on the side the user's version had (F-1295).
+            let bytes = match &self.admit {
+                Some(new) => beside(new, self.case == Case::AdmitKeepBoth),
+                None => self.next_bytes(),
+            };
+            self.put_bytes(&node, bytes, None);
             return;
         }
         if node.join("dir.c9r").exists() {
@@ -1298,24 +1274,25 @@ fn asks_of(case: Case) -> usize {
 type Hook = Rc<RefCell<Box<dyn FnMut(&str)>>>;
 
 /// The case's own setup for a run: the volume without the swap call, and X put at the
-/// name at the swap (the tree before the call then holds X).
+/// name at the swap, on the kind's side of the new version staged there (the tree before
+/// the call then holds X).
 fn arm(case: Case, fx: &Fx, before: &Rc<RefCell<Option<BTreeMap<String, String>>>>, hook: Hook) {
     let no_swap = no_swap(case);
     if no_swap {
         SWAP_UNSUPPORTED.with(|s| s.set(true));
     }
-    let x = x_bytes(case);
-    let x_at = x.as_ref().map(|_| {
+    let x_at = x_of(case).map(|above| {
         let (name, short) = record_name(case);
-        version_path(&fx.path, &name, short)
+        (above, version_path(&fx.path, &name, short))
     });
-    let (b, d) = (Rc::clone(before), fx.path.join("d"));
+    let (b, path) = (Rc::clone(before), fx.path.clone());
     seam::at_every_point(move |now| {
         if now == "update.swap" {
-            if let (Some(at), Some(x)) = (&x_at, &x) {
+            if let Some((above, at)) = &x_at {
+                let new = std::fs::read(stagings(&path)[0].join("new")).unwrap();
                 std::fs::remove_file(at).unwrap();
-                std::fs::write(at, x).unwrap();
-                *b.borrow_mut() = Some(raw_tree(&d));
+                std::fs::write(at, beside(&sha256_hex(&new), !above)).unwrap();
+                *b.borrow_mut() = Some(raw_tree(&path.join("d")));
             }
             if no_swap {
                 seam::fail_at("update.swap", Error::Io);
@@ -1389,6 +1366,7 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
         path: fx.path.clone(),
         top: fx.top.clone(),
         base: p.base,
+        admit: (!p.admit.is_empty()).then(|| sha256_hex(&p.admit)),
         dir_id,
         ops_before: op_dirs(&fx.stores_path),
         tree_before,
@@ -1495,7 +1473,9 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
             } else {
                 matches!(point, Point::Ask(_) | Point::Check(_))
             };
-            if armed.get() && at && !h.get() {
+            // R3-4: the swap probe's calls are passed over, so the cut lands in the
+            // resume's own work, as before the probe (its own cut: r3_4's kill test).
+            if armed.get() && at && !h.get() && !PROBING.get() {
                 h.set(true);
                 return true;
             }
@@ -1535,15 +1515,21 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
     let uncertain = call_uncertain || unlock_uncertain;
     let after_unlock = snapshot(&fx.path);
     let tree = raw_tree(&fx.path);
-    let user = raw_tree(&fx.path.join("d"));
+    // F-1264 (FIL-04.9): the first-level folder a stopped new folder's own mkdir made stays,
+    // empty, and a reader treats it as nothing.
+    let user = super::tree_but_new_firsts(
+        raw_tree(&fx.path.join("d")),
+        &before.borrow().clone().unwrap_or_default(),
+        "",
+    );
     let in_staging = |p: &str| staging_named.iter().any(|s| p.starts_with(s.as_str()));
-    let found = |bytes: &[u8]| -> Vec<String> {
-        let want = sha256_hex(bytes);
+    let places_of = |sha: &str| -> Vec<String> {
         tree.iter()
-            .filter(|(_, v)| **v == want)
+            .filter(|(_, v)| *v == sha)
             .map(|(k, _)| k.clone())
             .collect()
     };
+    let found = |bytes: &[u8]| places_of(&sha256_hex(bytes));
     let plants = ctx.plants.borrow();
     // A plant took the place of `node` (it is at that node or inside it).
     let plant_took = |node: &str| plants.iter().any(|p| under(&p.at, node));
@@ -1584,13 +1570,14 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
     // order); after a crash, where the crash left it; with no crash and Uncertain, in
     // staging only when a plant took its place or a put back's; or taken away by the test.
     let x_put = before.borrow().as_ref() != Some(&ctx.tree_before);
-    if let Some(x) = x_bytes(case).filter(|_| x_put) {
-        let at = found(&x);
+    if x_put {
+        let x_key = rel(&fx.path.join("d"), &version);
+        let sha = before.borrow().as_ref().unwrap()[&x_key].clone();
+        let at = places_of(&sha);
         let mut places = vec![rel(&fx.path, &version)];
         if x_of(case) == Some(true) {
-            places.push(rel(&fx.path, &conflict_path(&fx.path, &sha256_hex(&x))));
+            places.push(rel(&fx.path, &conflict_path(&fx.path, &sha)));
         }
-        let sha = sha256_hex(&x);
         let left = left_by_crash
             .iter()
             .filter(|(_, v)| **v == sha)
@@ -1623,7 +1610,15 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
         .op(&fx.stores_path)
         .and_then(|op| copies(&op).get("new").cloned());
     let done = |tree| done_by_bytes(case, &fx.path, &objects, new_sha.as_deref(), tree);
-    let forward_done = forward && done(&after_unlock);
+    // C1R14-03 (F-1290): a move's resume never moves its nodes (W1), so a move is Done
+    // only when the crash already left it whole; a move the unlock finished late leaves
+    // INV-3, INV-R and INV-5 on, and they see it.
+    let forward_done = forward
+        && done(if target_name(case).is_some() {
+            &left_by_crash
+        } else {
+            &after_unlock
+        });
     // A change the crash already left whole: the unlock may tidy staging only; the user's
     // tree stays byte for byte.
     if forward && done(&left_by_crash) {
@@ -1747,6 +1742,9 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
             bad.push(format!("INV-3: not accounted for: {unexplained:?}"));
         }
     }
+    // The row leaves out a first-level folder: a reader treats it as nothing (F-1264), and a
+    // new folder's random ID makes one or falls in one already there by chance (F-1295).
+    s2_left.retain(|s| s.len() > "+XX/".len());
     // INV-4: no record a stop sealed ends Done.
     let items: Vec<_> = fx
         .vault
@@ -1982,6 +1980,68 @@ fn run_cell(index: usize, cell: Cell5, asks: usize) -> Row {
             .then(|| backs.get()),
         unbuilt,
     }
+}
+
+/// F-1295 (C1R14-07, C1R15-02): the other writer's version lies on its kind's side whatever
+/// the new version's digest. Each one found is the next search's new version, so the bound
+/// passes any version fixed before the call.
+#[test]
+fn fil06_t07_f1295_the_other_version_lies_on_its_kinds_side_of_any_new_one() {
+    for below in [false, true] {
+        let mut new = sha256_hex(b"a new version");
+        for _ in 0..6 {
+            let x = sha256_hex(&beside(&new, below));
+            assert!(if below { x < new } else { x > new }, "{x} beside {new}");
+            new = x;
+        }
+    }
+}
+
+/// F-1295 (C1R14-07, C1R15-02): the four cells the runs of rounds 14 and 15 did not agree
+/// on, and the fifth that E23-S6's own runs did not, each with its one outcome: the put
+/// backs, whether the tree is as before, and what is gone (-) or added (+). With X on the
+/// other side of the new version (mutant XO) the four read as the one run that differed:
+/// 0 false +, 3 true, 0 false + and 3 false -+; with the plant at an admission's name on the
+/// other side (mutant XA) the fifth reads as the two that did: 0 true.
+#[test]
+fn fil06_t07_f1295_the_cells_that_changed_have_one_outcome() {
+    use Case::{UpdateOverXAbove as Above, UpdateOverXAboveNoSwap as NoSwap};
+    let admit = Timing::Forward("admit.after_stage");
+    let pinned: [(Cell5, &str); 5] = [
+        (
+            (Above, Some(1), Inter::StagingNew, Timing::AfterSeal),
+            "0 false -++",
+        ),
+        (
+            (Above, None, Inter::StagingOld, Timing::AfterSeal),
+            "2 true ",
+        ),
+        (
+            (Above, Some(0), Inter::StagingOld, Timing::AfterCrash),
+            "0 false -++",
+        ),
+        (
+            (NoSwap, None, Inter::PutBackPlace, Timing::AfterPutBack(3)),
+            "3 true ",
+        ),
+        (
+            (Case::AdmitKeepBoth, None, Inter::AtName, admit),
+            "0 false ",
+        ),
+    ];
+    let got = pinned.map(|(cell, _)| {
+        let index = cells().iter().position(|c| *c == cell).unwrap();
+        let row = run_cell(index, cell, asks_of(cell.0));
+        assert!(row.bad.is_empty(), "{cell:?}: {:?}", row.bad);
+        let col: Vec<&str> = row.line.split('\t').collect();
+        let left: String = col[14]
+            .split(' ')
+            .filter(|w| *w != "-")
+            .filter_map(|w| w.chars().next())
+            .collect();
+        format!("{} {} {left}", col[8], col[13])
+    });
+    assert_eq!(got, pinned.map(|(_, outcome)| outcome));
 }
 
 /// FIL-06.7, FIL-06.10, FIL-06.11, FIL-06.12 (S5, round 11; U6, round 12): every cell of

@@ -94,7 +94,7 @@ struct FolderListBody: View {
                 FileButton(title: "Delete…") { flow.askDelete() }.disabled(row == nil || row?.kind == .other)
             }
             .padding(.top, 14)
-            if flow.rows.isEmpty {
+            if flow.showsEmpty {
                 FolderEmpty(flow: flow)
             } else {
                 FolderTable(flow: flow)

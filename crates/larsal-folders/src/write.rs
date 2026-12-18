@@ -16,7 +16,8 @@ use crate::custody::{self, Id, Known, Step};
 use crate::error::{Error, io};
 use crate::keys::MasterKeys;
 use crate::limits::{
-    GCM_INVOCATIONS, MAX_CHILDREN, MAX_DEPTH, MAX_DIR_ID, MAX_INFLATED, MAX_NAME, MAX_NODES,
+    GCM_INVOCATIONS, MAX_CHILDREN, MAX_DEPTH, MAX_DIR_ID, MAX_INFLATED, MAX_KNOWN, MAX_NAME,
+    MAX_NODES, MAX_ORDER_READ,
 };
 use crate::names::{self, BACKUP, CONTENTS, DIR_FILE, INFLATED, Stored, hex};
 use crate::read::{Copied, copy_verified, open_object};
@@ -32,6 +33,7 @@ use larsal_crypto::hash::{Algorithm, Hasher};
 use larsal_crypto::random;
 use larsal_crypto::secret::SecretString;
 use larsal_platform::macos::{NodeInfo, NodeType, free_bytes, info_in, info_of, open_dir_in};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, LinkedList};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -56,6 +58,21 @@ const INNER_BACKUP: &str = "backup";
 const GONE: &str = "gone";
 const JOURNAL_ALLOWANCE: u64 = 16_384;
 const STAGING_PREFIX: &str = ".larsal-staging-";
+/// R3-4: the swap probe's own folder, never a change's staging folder, so a kill in the
+/// probe leaves no node where a change's staging could be (FIL-06.7).
+const PROBE_PREFIX: &str = ".larsal-probe-";
+/// R3-4: the swap probe's two files, each with bytes of its own.
+const PROBE: [(&str, &[u8]); 2] = [("swap-a", b"a"), ("swap-b", b"b")];
+/// macOS's ENOTSUP (sys/errno.h): exFAT's and HFS+'s answer to a swap (C1R2-05). The
+/// standard library gives it no kind of its own.
+const ENOTSUP: i32 = 45;
+/// macOS's ENOSPC (sys/errno.h): a full disk's answer, which the swap probe's test seam
+/// gives too (R5-2, C1R4-01).
+#[cfg(test)]
+const ENOSPC: i32 = 28;
+/// What [`Vault::swap_checked`] found: a real swap, or none.
+const REAL_SWAP: u8 = 1;
+const NO_SWAP: u8 = 2;
 const COMPARE_BLOCK: usize = 1 << 20;
 
 /// How an update or an admitted version ended.
@@ -256,6 +273,55 @@ enum Object<'a> {
     File(Digest),
 }
 
+/// What a long read asks after each block beside the session's lock: a delete's Cancel, an
+/// unlock's control (C2-09, C2-11).
+type Ask<'a> = &'a dyn Fn() -> Result<(), Error>;
+
+/// For a call with no Cancel.
+fn no_ask() -> Result<(), Error> {
+    Ok(())
+}
+
+/// A delete's Cancel: its job's control, told how many items are `gone` so far.
+fn cancel<'a>(control: Control<'a>, gone: &'a Cell<u64>) -> impl Fn() -> Result<(), Error> + 'a {
+    let control = RefCell::new(control);
+    move || match (control.borrow_mut())(Phase::Delete, gone.get()) {
+        true => Ok(()),
+        false => Err(Error::Cancelled),
+    }
+}
+
+/// Which object a look reads (C2-01). Storage decides how long an object is, so a look asks
+/// `fits` about its length before it reads one byte, and `ask` after each block.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    fits: &'a dyn Fn(u64) -> bool,
+    ask: Ask<'a>,
+}
+
+/// A live call's look: an object of any length, which is its bound (`digest_until`).
+const WHOLE: Look<'static> = Look {
+    fits: &|_| true,
+    ask: &no_ask,
+};
+
+/// What a look found at a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    /// An object whose length the look does not read: no version the caller asks for.
+    Other,
+    /// A version: its digest, and the identity of the handle that read it.
+    Version(Digest, Id),
+}
+
+impl Found {
+    /// Whether it is the version `want`; never, when the record names none.
+    fn is(self, want: Option<Digest>) -> bool {
+        matches!(self, Self::Version(digest, _) if Some(digest) == want)
+    }
+}
+
 /// A write a cancel stopped before its copy was whole (F-436): its staging folder and its
 /// record, removed after the cancel is answered, by [`Vault::tidy`].
 pub(crate) struct Leftover {
@@ -424,6 +490,14 @@ impl Walk {
             todo: Held::new("walk.todo"),
         }
     }
+
+    /// The second walk of a folder move, after its switch (C2-02).
+    fn again() -> Self {
+        Self {
+            found: Held::new("walk.again.found"),
+            todo: Held::new("walk.again.todo"),
+        }
+    }
 }
 
 /// A tree delete's collections (C1R6-01), declared before its turn: the ID walk, the
@@ -518,11 +592,15 @@ fn count_name_read() {
 fn count_name_read() {}
 
 /// A whole-file digest and length through one handle, asking `go` after each block it
-/// hashes: a lock waits at most for the block in hand (FIL-05.12, C1R2-02, C1R3-01).
+/// hashes: a lock waits at most for the block in hand (FIL-05.12, C1R2-02, C1R3-01). `size`,
+/// the length the handle had when it was opened, is the bound (C2-01): storage can let a
+/// file grow for as long as it is read, so the read stops as soon as more came, with
+/// [`Error::Io`], as `copy_verified` stops.
 fn digest_until(
     fwd: Fwd<'_>,
     mut file: &File,
-    go: &dyn Fn() -> Result<(), Error>,
+    size: u64,
+    go: Ask<'_>,
 ) -> Result<(Digest, u64), Error> {
     let mut hasher = Hasher::new(Algorithm::Sha256);
     let mut block = vec![0u8; COMPARE_BLOCK];
@@ -540,6 +618,9 @@ fn digest_until(
         total = total
             .checked_add(u64::try_from(got).map_err(|_| Error::Io)?)
             .ok_or(Error::Io)?;
+        if total > size {
+            return Err(Error::Io);
+        }
         go()?;
     }
     Ok((Digest::from_hash(hasher.finalize().expose())?, total))
@@ -547,12 +628,7 @@ fn digest_until(
 
 /// True when two objects hold the same bytes, by a bounded streaming comparison:
 /// deduplication goes only by the bytes (FIL-06.10). `go` is asked after each block.
-fn same_bytes(
-    fwd: Fwd<'_>,
-    a: &File,
-    b: &File,
-    go: &dyn Fn() -> Result<(), Error>,
-) -> Result<bool, Error> {
+fn same_bytes(fwd: Fwd<'_>, a: &File, b: &File, go: Ask<'_>) -> Result<bool, Error> {
     let (la, lb) = (
         a.metadata().map_err(|e| io(&e))?.len(),
         b.metadata().map_err(|e| io(&e))?.len(),
@@ -594,29 +670,36 @@ impl Vault {
         self.allowed_at("block", at)
     }
 
-    /// A whole-file digest and length through one handle, stopped by a lock at the next
-    /// block (C1R3-01). Its caller is the lock point.
+    /// A whole-file digest and length through one handle of `size` bytes, stopped by a lock
+    /// or by `ask` at the next block (C1R3-01). Its caller is the lock point.
     #[track_caller]
-    fn digest_of(&self, file: &File) -> Result<(Digest, u64), Error> {
+    fn digest_of(&self, file: &File, size: u64, ask: Ask<'_>) -> Result<(Digest, u64), Error> {
         let at = Location::caller();
-        digest_until(self.fwd(), file, &|| self.block_at(at))
+        digest_until(self.fwd(), file, size, &|| {
+            self.block_at(at)?;
+            ask()
+        })
     }
 
-    /// The digest of an object, or `None` when nothing has that name.
-    fn digest_at(&self, dir: &File, name: &OsStr) -> Result<Option<Digest>, Error> {
-        let (file, _) = match open_object(dir, name) {
-            Ok(f) => f,
+    /// What `look` finds at `name` in `dir`. A hostile object is an error.
+    fn found_at(&self, dir: &File, name: &OsStr, look: Look<'_>) -> Result<Found, Error> {
+        let (file, info) = match open_object(dir, name) {
+            Ok(found) => found,
             Err(Error::Io) if matches!(info_in(dir, name), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(None);
+                return Ok(Found::Nothing);
             }
             Err(e) => return Err(e),
         };
-        Ok(Some(self.digest_of(&file)?.0))
+        if !(look.fits)(info.size) {
+            return Ok(Found::Other);
+        }
+        let (digest, _) = self.digest_of(&file, info.size, look.ask)?;
+        Ok(Found::Version(digest, identity(&info)))
     }
 
-    fn new_staging(&self) -> Result<Staging, Error> {
-        let name = OsString::from(format!("{STAGING_PREFIX}{}", random_hex()?));
+    fn new_staging(&self, prefix: &str) -> Result<Staging, Error> {
+        let name = OsString::from(format!("{prefix}{}", random_hex()?));
         self.fwd()
             .mkdir(&self.root, &name, 0o700)
             .map_err(|e| io(&e))?;
@@ -756,6 +839,7 @@ impl Vault {
                 new: None,
                 staging: None,
                 moved: None,
+                moved_size: None,
             },
         );
         if let Err(e) = record
@@ -772,7 +856,7 @@ impl Vault {
     /// A staging folder this record names, durably, before anything is put in it. A stop
     /// here takes the record away with what it made (C1R7-01 (b)).
     fn stage_for(&self, keys: &MasterKeys, record: &mut Record) -> Result<Staging, Error> {
-        let staging = match self.new_staging() {
+        let staging = match self.new_staging(STAGING_PREFIX) {
             Ok(staging) => staging,
             Err(e) => {
                 if !crashed() {
@@ -791,6 +875,13 @@ impl Vault {
 
     fn note_kept(&self, bytes: u64) {
         self.recovery_used.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// What a record that went gives back, never below nothing.
+    fn note_freed(&self, bytes: u64) {
+        let used = self.recovery_used.load(Ordering::SeqCst);
+        self.recovery_used
+            .store(used.saturating_sub(bytes), Ordering::SeqCst);
     }
 
     /// FIL-06.8: a handle is bound to the node it named. Before a write the node is read
@@ -859,12 +950,14 @@ impl Vault {
         let mut written = u64::try_from(header.len()).map_err(|_| Error::Io)?;
         let workers = self.workers_for(u64::MAX);
         let mut gate: Gate<'_> = self.gate(control, Phase::Encrypt);
+        // C2-01: a source that grows while it is read ends one byte past its length.
+        let mut input = input.take(expected.saturating_add(1));
         let plain = content::seal_chunks(
             &key,
             &nonce,
             workers,
             GCM_INVOCATIONS,
-            input,
+            &mut input,
             &mut gate,
             &mut |bytes| {
                 hit("write.chunk")?;
@@ -1066,9 +1159,11 @@ impl Vault {
                 }
                 Ok(())
             }
-            // A resume's lock stops it as a crash does: nothing more is asked, and what it
-            // took out of the home stays in staging, which the next unlock holds as it is
-            // and answers Uncertain for (U1, round 12).
+            // A resume's lock (the unlock's control, C2-11, or the session's flag) stops it
+            // as a crash does: nothing more is asked, and what it took
+            // out of the home stays in staging. The next unlock resumes the record again; a
+            // folder delete's content folder, emptied, then goes by rmdir at the record's
+            // ID's path (C1R14-01), and staging closes by U3's rule (round 12).
             Err(Error::Locked) => Err(Error::Locked),
             // S2 (round 11): the folder stays exactly as it was found, every inner file taken
             // out goes back into it (also a shortened home's CONTENTS, so the name reads).
@@ -1494,6 +1589,7 @@ impl Vault {
     ) -> Result<Node, Error> {
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, parent)?;
         let parent_id = self.dir_id_of(parent)?;
         let clear = names::check_new(name)?;
@@ -1581,6 +1677,7 @@ impl Vault {
     ) -> Result<Saved, Error> {
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, node)?;
         if node.kind != Kind::File {
             return Err(Error::Open);
@@ -1623,7 +1720,38 @@ impl Vault {
             self.drop_incomplete(&record);
             return self.settle(&staging, Err(e));
         }
+        // C1-04: the update is committed, however its staging folder closes.
+        self.note_known(&record.journal, true);
         self.settle(&staging, done)
+    }
+
+    /// FIL-06.9 (RT-1): a committed update's record (an update, Done) makes its base known
+    /// older at its name while the record, which keeps both copies, is there; `keep` false
+    /// forgets it, when the last record that says so goes (C1-05). At most [`MAX_KNOWN`]
+    /// are known.
+    fn note_known(&self, journal: &Journal, keep: bool) {
+        let (OpKind::Update, OpState::Done, Some(base)) =
+            (journal.kind, journal.state, journal.base)
+        else {
+            return;
+        };
+        let key = (
+            journal.parent.clone(),
+            journal.stored.entry().to_owned(),
+            base,
+        );
+        let mut known = self
+            .known_older
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let records = known.get(&key).copied().unwrap_or(0);
+        if keep && (records > 0 || known.len() < MAX_KNOWN) {
+            known.insert(key, records.saturating_add(1));
+        } else if !keep && records > 1 {
+            known.insert(key, records.saturating_sub(1));
+        } else if !keep {
+            known.remove(&key);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1640,7 +1768,7 @@ impl Vault {
         control: Control<'_>,
     ) -> Result<Saved, Error> {
         // The current version first, in the recovery store (FIL-06.6).
-        let current = self.keep_base(keys, record, folder, stored, Kind::File)?;
+        let current = self.keep_base(keys, record, folder, stored, Kind::File, &no_ask)?;
         hit("update.after_base")?;
         let (digest, _) =
             self.seal_to_staging(keys, staging, record, input, expected_len, control)?;
@@ -1661,7 +1789,7 @@ impl Vault {
             record.journal.kind = OpKind::Admit;
             record.save(keys, fwd)?;
             let outcome =
-                self.admit_steps(keys, staging, record, folder, stored, STAGED, digest, true)?;
+                self.admit_steps(keys, staging, record, folder, stored, STAGED, digest, None)?;
             record.set_state(keys, OpState::Done, fwd)?;
             return Ok(Saved { outcome, digest });
         };
@@ -1750,14 +1878,14 @@ impl Vault {
         // only after the Done record, by `close_staging` (C1R8-01): its identity is the
         // handle's that proved it (C2).
         let out = OsStr::new(STAGED);
-        let (file, _) = open_object(&staging.dir, out)?;
-        let (came_out, _) = self.digest_of(&file)?;
+        let (file, info) = open_object(&staging.dir, out)?;
+        let (came_out, _) = self.digest_of(&file, info.size, &no_ask)?;
         if came_out == current.digest {
             hit("update.after_old_removed")?;
             return Ok(Outcome::Replaced);
         }
         self.admit_steps(
-            keys, staging, record, folder, stored, STAGED, came_out, true,
+            keys, staging, record, folder, stored, STAGED, came_out, None,
         )?;
         Ok(Outcome::KeptBoth)
     }
@@ -1778,7 +1906,7 @@ impl Vault {
     }
 
     /// A verified copy of the current object as this record's `base`, or `None` if it is
-    /// gone. A hostile object stops the change.
+    /// gone. A hostile object stops the change. `ask` false at a block cancels it.
     fn keep_base(
         &self,
         keys: &MasterKeys,
@@ -1786,6 +1914,7 @@ impl Vault {
         folder: &File,
         stored: &Stored,
         kind: Kind,
+        ask: Ask<'_>,
     ) -> Result<Option<Copied>, Error> {
         let (dir, name) = match self.place_of(folder, stored, kind) {
             Ok(place) => place,
@@ -1803,9 +1932,11 @@ impl Vault {
             .create(&record.dir, OsStr::new(BASE), 0o600)
             .map_err(|e| io(&e))?;
         record.note_copy(BASE, &copy)?;
-        let mut go = |_: Phase, _: u64| true;
+        let mut go = |_: Phase, _: u64| ask().is_ok();
         let mut gate = self.gate(&mut go, Phase::Capture);
-        let copied = match copy_verified(&dir, &name, &mut copy, &mut gate) {
+        let copied = match copy_verified(&dir, &name, &mut copy, &mut gate)
+            .and_then(|copied| fwd.sync(&copy).map(|()| copied).map_err(|e| io(&e)))
+        {
             Ok(copied) => copied,
             Err(e) => {
                 // C1R7-01 (A)(2): the base this call made goes with its stop or failure,
@@ -1829,9 +1960,10 @@ impl Vault {
     /// Keep Both (FIL-06.10). The original name always holds the smallest digest of the
     /// versions seen; every other is `conflict-<digest>.bin`, its ciphertext moved byte
     /// for byte; byte-identical versions are one. So any arrival order gives the same set.
-    /// A reserved name taken by different data stops here, with everything kept. With
-    /// `move_current` false (a resume, V1 round 13) the version at the user's name is never
-    /// moved, since nothing in the record proves it: [`Error::Uncertain`] instead.
+    /// A reserved name taken by different data stops here, with everything kept. With a
+    /// `resumed` look (a resume, V1 round 13) the version at the user's name is never moved,
+    /// since nothing in the record proves it, nor read past that look's lengths (C2-01):
+    /// [`Error::Uncertain`] instead.
     #[allow(clippy::too_many_arguments)]
     fn admit_steps(
         &self,
@@ -1842,13 +1974,17 @@ impl Vault {
         original: &Stored,
         candidate: &'static str,
         digest: Digest,
-        move_current: bool,
+        resumed: Option<Look<'_>>,
     ) -> Result<Outcome, Error> {
         let parent = record.journal.parent.clone();
-        let current = self.current_digest(folder, original)?;
-        let Some(current) = current else {
-            self.publish(staging, candidate, folder, original)?;
-            return Ok(Outcome::Replaced);
+        let look = resumed.unwrap_or(WHOLE);
+        let current = match self.current_at(folder, original, look)? {
+            Found::Version(current, _) => current,
+            Found::Other => return Err(Error::Uncertain),
+            Found::Nothing => {
+                self.publish(staging, candidate, folder, original)?;
+                return Ok(Outcome::Replaced);
+            }
         };
         if current == digest {
             let (dir, name) = self.place_of(folder, original, Kind::File)?;
@@ -1856,7 +1992,7 @@ impl Vault {
                 self.fwd(),
                 &open_object(&dir, &name)?.0,
                 &open_object(&staging.dir, OsStr::new(candidate))?.0,
-                &|| self.block_done(),
+                &|| self.block_done().and_then(|()| (look.ask)()),
             )?;
             return if same {
                 Ok(Outcome::Identical)
@@ -1865,7 +2001,7 @@ impl Vault {
             };
         }
         if digest < current {
-            if !move_current {
+            if resumed.is_some() {
                 return Err(Error::Uncertain);
             }
             let home = Stored::of(keys, &parent, &conflict_name(&current), self.threshold)?;
@@ -1894,7 +2030,8 @@ impl Vault {
                 let (kept_dir, kept_name) = self.place_of(folder, &home, Kind::File)?;
                 let kept = open_object(&kept_dir, &kept_name)?.0;
                 let cand = open_object(&staging.dir, OsStr::new(candidate))?.0;
-                if same_bytes(self.fwd(), &kept, &cand, &|| self.block_done())? {
+                let go = || self.block_done().and_then(|()| (look.ask)());
+                if same_bytes(self.fwd(), &kept, &cand, &go)? {
                     Ok(Outcome::Identical)
                 } else {
                     Err(Error::Conflict)
@@ -1904,10 +2041,11 @@ impl Vault {
         }
     }
 
-    fn current_digest(&self, folder: &File, stored: &Stored) -> Result<Option<Digest>, Error> {
+    /// What `look` finds at the file name `stored` in `folder`.
+    fn current_at(&self, folder: &File, stored: &Stored, look: Look<'_>) -> Result<Found, Error> {
         match self.place_of(folder, stored, Kind::File) {
-            Ok((dir, name)) => self.digest_at(&dir, &name),
-            Err(Error::Open) => Ok(None),
+            Ok((dir, name)) => self.found_at(&dir, &name, look),
+            Err(Error::Open) => Ok(Found::Nothing),
             Err(e) => Err(e),
         }
     }
@@ -1980,6 +2118,7 @@ impl Vault {
     ) -> Result<Saved, Error> {
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, parent)?;
         let parent_id = self.dir_id_of(parent)?;
         let clear = names::check_new(name)?;
@@ -2082,7 +2221,7 @@ impl Vault {
         record.set_state(keys, OpState::Staged, fwd)?;
         hit("admit.after_stage")?;
         let outcome =
-            self.admit_steps(keys, staging, record, folder, stored, STAGED, digest, true)?;
+            self.admit_steps(keys, staging, record, folder, stored, STAGED, digest, None)?;
         record.set_state(keys, OpState::Done, fwd)?;
         Ok(Saved { outcome, digest })
     }
@@ -2120,6 +2259,7 @@ impl Vault {
     pub fn make_dir(&self, parent: &Node, name: &str) -> Result<Node, Error> {
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, parent)?;
         let parent_id = self.dir_id_of(parent)?;
         let clear = names::check_new(name)?;
@@ -2154,10 +2294,9 @@ impl Vault {
             }
             // C1R8-01, C10, R4, S3: for any error, the one stop: the record is sealed Aborted
             // first (a failed seal runs no put back); then the content folder this call made
-            // goes, emptied in place (R2), with the first-level folder only if this call
-            // made it and it is empty (S8); only then the node it published, emptied in
-            // place too. A content folder that does not empty keeps its BACKUP, and the node
-            // stays: Uncertain.
+            // goes, emptied in place (R2), and the first-level folder above it stays
+            // (F-1264); only then the node it published, emptied in place too. A content
+            // folder that does not empty keeps its BACKUP, and the node stays: Uncertain.
             return Err(self.stop(
                 keys,
                 &mut staging,
@@ -2240,9 +2379,8 @@ impl Vault {
     /// each call asks; as a stopped create's cleanup, none does (C1R7-01 (b)). `made`: what
     /// a stopped create made, each by the identity it recorded; a resume has none: it proves
     /// the BACKUP by opening it (`backup_of`, V1 round 13), and each folder by the identity a
-    /// look reads now, which only an rmdir (empty) acts on. The first-level folder is tried only
-    /// when the call made it (`made.first`), or for a resume, when it is empty: one that
-    /// holds another folder's content stays (decision 8), and that is no failure (S8).
+    /// look reads now, which only an rmdir (empty) acts on. The first-level folder above it
+    /// always stays, emptied or not, as a reader treats it as nothing (F-1264, FIL-04.9).
     fn remove_content_dir(
         &self,
         keys: &MasterKeys,
@@ -2276,36 +2414,13 @@ impl Vault {
                 let staging = staging.ok_or(Error::Uncertain)?;
                 Self::empty_in_place(by, staging, &first_dir, &second, content_id, &inner)?;
             }
-            // Never made (a stop at its mkdir): only the first-level folder may be the
-            // call's own.
+            // Never made (a stop at its mkdir): nothing of this call's is there.
             Err(Error::Open) => {}
             Err(e) => return Err(e),
         }
-        let first_id = match made {
-            Some(m) => m.first,
-            None => Some(identity(&info_of(&first_dir).map_err(|e| io(&e))?)),
-        };
-        let changed = match first_id {
-            Some(first_id) => {
-                let gone = Self::step_as(
-                    by,
-                    &d,
-                    OsStr::new(&first),
-                    Known::folder(first_id, &[]),
-                    Step::Rmdir,
-                );
-                // Decision 8, S8 (round 11; C1R10-04): a first level that holds another
-                // folder's content is shared now and stays, made by this call or not; that
-                // is no failed put back, and the node's removal goes on (R2: the node goes
-                // once its own content folder's rmdir succeeded). A lock stops a resume.
-                if gone == Err(Error::Locked) {
-                    return Err(Error::Locked);
-                }
-                &d
-            }
-            None => &first_dir,
-        };
-        Self::sync_as(by, changed)
+        // F-1264: the first-level folder stays, made by this call or not (LD-1330's shared
+        // one included); only the folder that held the content folder changed.
+        Self::sync_as(by, &first_dir)
     }
 
     /// V1 (round 13; C1R12 R17): a content folder's BACKUP, proven by the record's ID: its
@@ -2566,10 +2681,11 @@ impl Vault {
     /// named; [`Error::Inside`] for a folder moved into itself or below itself; others as
     /// [`Vault::create_file`].
     pub fn rename(&self, node: &Node, new_parent: &Node, new_name: &str) -> Result<Node, Error> {
-        // C1R6-01: a folder move's ID walk, declared before the turn, so freed after it.
-        let mut walk = Walk::new();
+        // C1R6-01: a folder move's ID walks, declared before the turn, so freed after it.
+        let (mut walk, mut again) = (Walk::new(), Walk::again());
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, node)?;
         if !matches!(node.kind, Kind::File | Kind::Dir) {
             return Err(Error::Open);
@@ -2580,15 +2696,20 @@ impl Vault {
         let clear = names::check_new(new_name)?;
         let from_folder = self.content_dir(keys, &node.parent)?;
         let to_folder = self.content_dir(keys, to_parent)?;
-        if info_in(&from_folder, OsStr::new(from.entry())).is_err() {
+        let Ok(seen) = info_in(&from_folder, OsStr::new(from.entry())) else {
             return Err(Error::Changed);
+        };
+        // FIL-06.3 (RT-7): a stored file with a second name is refused, as its read, update
+        // and delete are; a shortened one's object is checked by the digest read below.
+        if node.kind == Kind::File && seen.kind == NodeType::File && seen.nlink != 1 {
+            return Err(Error::Open);
         }
         let same_folder = node.parent == to_parent;
         // FIL-06.7: a folder moved into itself or below itself would leave the tree with
         // its whole subtree. Refused before anything changes, as POSIX rename does.
         if let (Kind::Dir, Some(id), false) = (node.kind, &node.dir_id, same_folder)
             && (to_parent == id.as_slice() || {
-                self.ids_below(keys, id, None, &mut walk)?;
+                self.ids_below(keys, id, None, &mut walk, &no_ask)?;
                 walk.found.contains(to_parent)
             })
         {
@@ -2612,7 +2733,8 @@ impl Vault {
             && !matches!((from, &to), (Stored::Plain(_), Stored::Plain(_)))
         {
             let (dir, name) = self.place_of(&from_folder, from, Kind::File)?;
-            Some(self.digest_of(&open_object(&dir, &name)?.0)?.0)
+            let (object, info) = open_object(&dir, &name)?;
+            Some(self.digest_of(&object, info.size, &no_ask)?)
         } else {
             None
         };
@@ -2628,17 +2750,31 @@ impl Vault {
         record.journal.node_is_dir = node.kind == Kind::Dir;
         // F-432: a resume reads back what landed against the ID the record names.
         record.journal.dir_id.clone_from(&node.dir_id);
-        record.journal.moved = moved;
+        (record.journal.moved, record.journal.moved_size) = moved.unzip();
         let mut staging = self.stage_for(keys, &mut record)?;
-        let switched = self.switch_home(
-            &mut staging,
-            &from_folder,
-            from,
-            &to_folder,
-            &to,
-            node.kind,
-            node.dir_id.as_deref(),
-        );
+        let switched = self
+            .switch_home(
+                &mut staging,
+                &from_folder,
+                from,
+                &to_folder,
+                &to,
+                node.kind,
+                node.dir_id.as_deref(),
+            )
+            .and_then(|()| match &node.dir_id {
+                // FIL-06.7 (C2-02): another Mac may have moved the new parent below this
+                // folder since the walk above, and both moves would then leave the tree. The
+                // walk runs again on what is there now, and a stop puts this move back.
+                Some(id) if node.kind == Kind::Dir && !same_folder => {
+                    self.ids_below(keys, id, None, &mut again, &no_ask)?;
+                    match again.found.contains(to_parent) {
+                        true => Err(Error::Inside),
+                        false => Ok(()),
+                    }
+                }
+                _ => Ok(()),
+            });
         // The commit (C1R8-01): up to this save a stop puts back every step, last first.
         let moved = switched.and_then(|()| record.set_state(keys, OpState::Done, self.fwd()));
         if moved == Err(Error::Locked) && !crashed() {
@@ -2655,19 +2791,31 @@ impl Vault {
 
     /// Deletes a file (FIL-06.12): its version is durable here first, and if storage holds
     /// anything but `base` the deletion stays pending and the file stays. Nothing but this
-    /// exact version is removed.
+    /// exact version is removed. `control` is asked at each block ([`Phase::Delete`]).
     ///
     /// # Errors
     /// [`Error::DeleteConflict`] for another version, [`Error::Changed`] for a file already
     /// gone; others as [`Vault::create_file`].
-    pub fn delete_file(&self, node: &Node, base: &Digest) -> Result<(), Error> {
+    pub fn delete_file(
+        &self,
+        node: &Node,
+        base: &Digest,
+        control: Control<'_>,
+    ) -> Result<(), Error> {
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, node)?;
-        self.delete_file_inner(keys, node, *base)
+        self.delete_file_inner(keys, node, *base, &cancel(control, &Cell::new(0)))
     }
 
-    fn delete_file_inner(&self, keys: &MasterKeys, node: &Node, base: Digest) -> Result<(), Error> {
+    fn delete_file_inner(
+        &self,
+        keys: &MasterKeys,
+        node: &Node,
+        base: Digest,
+        ask: Ask<'_>,
+    ) -> Result<(), Error> {
         if node.kind != Kind::File {
             return Err(Error::Open);
         }
@@ -2692,21 +2840,30 @@ impl Vault {
             JOURNAL_ALLOWANCE,
         )?;
         let mut staging = self.stage_for(keys, &mut record)?;
-        let done = self.delete_steps(keys, &mut staging, &mut record, &folder, stored, base);
+        let done = self.delete_steps(keys, &mut staging, &mut record, &folder, stored, base, ask);
         let open = matches!(record.journal.state, OpState::Begun | OpState::Published);
         match done {
-            // C1R8-01, R4: up to its Done record a stop seals the record, then puts the file
-            // back.
             // C1R8-01, R4, S3 (C1R9-07 PF): a lock or any other failure before the Done record
             // ends through the one stop: sealed, then the file put back; nothing taken goes
             // before the Done record.
             Err(e) if open && !crashed() => {
-                Err(self.stop(keys, &mut staging, &mut record, e, None))
+                let end = self.stop(keys, &mut staging, &mut record, e, None);
+                if end == Error::Cancelled {
+                    // C2-09: a Cancel whose put back is proven changed nothing, so its record
+                    // says nothing and its copy gives its room back, as a cancelled write's
+                    // does (F-436). Only a whole copy, which the record names, was counted.
+                    let size = info_in(&record.dir, OsStr::new(BASE)).map_or(0, |i| i.size);
+                    let kept = record.journal.base.map_or(0, |_| size);
+                    self.drop_incomplete(&record);
+                    self.note_freed(kept.saturating_add(JOURNAL_ALLOWANCE));
+                }
+                Err(end)
             }
             done => self.settle(&staging, done),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delete_steps(
         &self,
         keys: &MasterKeys,
@@ -2715,9 +2872,10 @@ impl Vault {
         folder: &File,
         stored: &Stored,
         base: Digest,
+        ask: Ask<'_>,
     ) -> Result<(), Error> {
         let fwd = self.fwd();
-        let current = self.keep_base(keys, record, folder, stored, Kind::File)?;
+        let current = self.keep_base(keys, record, folder, stored, Kind::File, ask)?;
         hit("delete.after_base")?;
         let current = current.ok_or(Error::Changed)?;
         if current.digest != base {
@@ -2751,11 +2909,11 @@ impl Vault {
             .map_err(|e| io(&e))?;
         hit("delete.after_aside")?;
         // What came out must be the version kept. Anything else goes back where it was.
-        // C1R3-01: a lock stops this look at the next block, and the stop puts the file
-        // back after its seal (R4).
+        // C1R3-01: a lock or a Cancel stops this look at the next block, and the stop puts
+        // the file back after its seal (R4).
         let (now_dir, now_name) = self.aside_object(staging, stored, ASIDE)?;
-        let object = open_object(&now_dir, &now_name)?.0;
-        let seen = self.digest_of(&object).map(|(d, _)| d)?;
+        let (object, info) = open_object(&now_dir, &now_name)?;
+        let (seen, _) = self.digest_of(&object, info.size, ask)?;
         if seen != current.digest {
             // Back first, then the record: a lock at the Pending save finds the file in
             // its place (C1R7-01).
@@ -2765,8 +2923,7 @@ impl Vault {
         }
         if short {
             // C1: its CONTENTS goes with it only as the handle that proved it (C2).
-            let proof = identity(&info_of(&object).map_err(|e| io(&e))?);
-            staging.inner(ASIDE, aside, CONTENTS, proof);
+            staging.inner(ASIDE, aside, CONTENTS, identity(&info));
         }
         record.set_state(keys, OpState::Published, fwd)?;
         // C1R9-07 PF: a failure here, after Published, gives the file back.
@@ -2797,17 +2954,19 @@ impl Vault {
     /// and backup by their exact names. A folder with anything in it stays. When another
     /// live folder uses the same directory ID, found by the same walk of the whole folder
     /// a tree delete makes (with its limits, see [`Vault::delete_tree`]), only this node
-    /// goes and the content stays for the other. The top folder is never deleted.
+    /// goes and the content stays for the other. The top folder is never deleted. `control`
+    /// is asked at each item of the walk, which is before any change.
     ///
     /// # Errors
     /// [`Error::DeleteConflict`] for a folder that is not empty; [`Error::Changed`] for a
     /// handle that is out of date; [`Error::Open`] for the top folder or a walk limit;
     /// others as [`Vault::create_file`].
-    pub fn delete_dir(&self, node: &Node) -> Result<(), Error> {
+    pub fn delete_dir(&self, node: &Node, control: Control<'_>) -> Result<(), Error> {
         // C1R6-01: the whole vault's ID walk, declared before the turn, so freed after it.
         let mut walk = Walk::new();
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, node)?;
         let id = self.dir_id_of(node)?;
         if node.stored.is_none() {
@@ -2816,7 +2975,8 @@ impl Vault {
         if !Self::holds_only_backup(self.fwd(), &self.content_dir(keys, id)?)? {
             return Err(Error::DeleteConflict);
         }
-        self.ids_below(keys, b"", Some(node), &mut walk)?;
+        let gone = Cell::new(0);
+        self.ids_below(keys, b"", Some(node), &mut walk, &cancel(control, &gone))?;
         let shared = walk.found.contains(id);
         self.delete_dir_inner(keys, node, shared)
     }
@@ -3028,38 +3188,50 @@ impl Vault {
     /// the walk at the next folder or entry (C1R3-01, C1R5-01). The top folder itself is
     /// never deleted (FIL-06.3: work is below the selected root).
     ///
+    /// `control` is asked at each item of the walk and the look, at each block, and before
+    /// each item goes, with how many went (FIL-05.12, C2-09). What went before a Cancel
+    /// stays deleted, each with its recovery copy, and nothing more goes.
+    ///
     /// # Errors
     /// [`Error::Open`] for the top folder, a node that gives no authority or a limit;
-    /// [`Error::Changed`] for a handle that is out of date; others as
-    /// [`Vault::delete_file`].
-    pub fn delete_tree(&self, node: &Node) -> Result<(), Error> {
+    /// [`Error::Changed`] for a handle that is out of date; [`Error::DeleteCancelled`] for a
+    /// Cancel after the first item went; others as [`Vault::delete_file`].
+    pub fn delete_tree(&self, node: &Node, control: Control<'_>) -> Result<(), Error> {
         // C1R6-01: the walk's, the survey's and the removals' collections, declared before
         // the turn, so freed after it ends.
         let mut tree = Tree::new();
         let turn = self.exclusive()?;
         let keys = turn.keys()?;
+        self.swap_checked()?;
         self.bound(keys, node)?;
         if node.stored.is_none() {
             return Err(Error::Open);
         }
+        let gone = Cell::new(0u64);
+        let ask = cancel(control, &gone);
         // FIL-06.12: the IDs folders outside this subtree use are never followed.
-        self.ids_below(keys, b"", Some(node), &mut tree.walk)?;
+        self.ids_below(keys, b"", Some(node), &mut tree.walk, &ask)?;
         let mut count = 0usize;
         let mut bytes = 0u64;
-        self.survey(keys, node, 0, &mut tree, &mut count, &mut bytes)?;
+        self.survey(keys, node, 0, &mut tree, &mut count, &mut bytes, &ask)?;
         self.preflight(bytes, JOURNAL_ALLOWANCE)?;
         // By reference: what is left after a stop stays in the holder (C1R6-01).
         for (item, digest) in tree.order.iter() {
-            match item.kind {
-                Kind::File => self.delete_file_inner(keys, item, digest.ok_or(Error::Open)?)?,
+            let went = ask().and_then(|()| match item.kind {
+                Kind::File => self.delete_file_inner(keys, item, digest.ok_or(Error::Open)?, &ask),
                 _ => {
                     let shared = item
                         .dir_id
                         .as_ref()
                         .is_some_and(|id| tree.walk.found.contains(id));
-                    self.delete_dir_inner(keys, item, shared)?;
+                    self.delete_dir_inner(keys, item, shared)
                 }
+            });
+            match went {
+                Err(Error::Cancelled) if gone.get() > 0 => return Err(Error::DeleteCancelled),
+                went => went?,
             }
+            gone.set(gone.get().saturating_add(1));
         }
         Ok(())
     }
@@ -3068,7 +3240,7 @@ impl Vault {
     /// into `walk.found`. The walk enters each ID once, never enters the node `skip`, and
     /// stops at the tree limits of FIL-06.3 with [`Error::Open`]. A folder node with no
     /// content folder behind it holds nothing below. `walk` is the caller's, held from
-    /// before its turn (C1R6-01).
+    /// before its turn (C1R6-01); `ask` is asked where the lock is.
     // One whole scan per call; a local ID index if large folders move or go often.
     fn ids_below(
         &self,
@@ -3076,6 +3248,7 @@ impl Vault {
         from: &[u8],
         skip: Option<&Node>,
         walk: &mut Walk,
+        ask: Ask<'_>,
     ) -> Result<(), Error> {
         let skipped = skip.and_then(|s| Some((s.parent.as_slice(), s.stored.as_ref()?.entry())));
         walk.todo.push_back(from.to_vec());
@@ -3084,6 +3257,7 @@ impl Vault {
             // C1R5-01: before each folder's read too, so a lock never waits for the names
             // of more than one folder (one with nothing but its backup asks nothing below).
             self.entry_allowed()?;
+            ask()?;
             hit("ids.folder")?;
             let folder = match self.content_dir(keys, &id) {
                 Ok(folder) => folder,
@@ -3105,6 +3279,7 @@ impl Vault {
                 // entry, so a wipe waits at most for the entry in hand.
                 hit("ids.entry")?;
                 self.still_allowed()?;
+                ask()?;
                 count = count.saturating_add(1);
                 if count > self.node_limit() {
                     return Err(Error::Open);
@@ -3125,7 +3300,9 @@ impl Vault {
     /// subtree also uses (in `tree.walk.found`) is not followed: only its node goes
     /// (FIL-06.12). What it collects goes into `tree`, held from before the turn; the
     /// folder's names wait there too, one level per depth, so a stop frees none of them
-    /// under the turn (C1R6-01).
+    /// under the turn (C1R6-01). The room for the copies of the files so far is asked before
+    /// the next one is hashed (C2-09).
+    #[allow(clippy::too_many_arguments)]
     fn survey(
         &self,
         keys: &MasterKeys,
@@ -3134,6 +3311,7 @@ impl Vault {
         tree: &mut Tree,
         count: &mut usize,
         bytes: &mut u64,
+        ask: Ask<'_>,
     ) -> Result<(), Error> {
         if depth > MAX_DEPTH {
             return Err(Error::Open);
@@ -3162,6 +3340,7 @@ impl Vault {
             // C1R2-02: a lock waits for no whole look, only for the item or block in hand.
             hit("survey.entry")?;
             self.still_allowed()?;
+            ask()?;
             *count = count.saturating_add(1);
             if *count > self.node_limit() {
                 return Err(Error::Open);
@@ -3173,14 +3352,17 @@ impl Vault {
                     let (dir, name) = self.place_of(&folder, stored, Kind::File)?;
                     let (file, info) = open_object(&dir, &name)?;
                     *bytes = bytes.saturating_add(info.size);
-                    let (digest, _) = digest_until(self.fwd(), &file, &|| {
+                    self.preflight(*bytes, JOURNAL_ALLOWANCE)?;
+                    let (digest, _) = digest_until(self.fwd(), &file, info.size, &|| {
                         hit("survey.block")?;
-                        self.still_allowed()
+                        self.still_allowed()?;
+                        ask()
                     })?;
                     tree.order.push_back((row.node, Some(digest)));
                 }
                 Kind::Dir => {
-                    self.survey(keys, &row.node, depth.saturating_add(1), tree, count, bytes)?;
+                    let depth = depth.saturating_add(1);
+                    self.survey(keys, &row.node, depth, tree, count, bytes, ask)?;
                 }
                 _ => return Err(Error::Open),
             }
@@ -3193,18 +3375,31 @@ impl Vault {
 
     /// Finishes or marks every record a crash left, by exact names only (FIL-06.7). A
     /// record that does not prove itself is left alone. A record whose repair fails stays
-    /// as it is, for review; the folder still opens.
-    pub(crate) fn resume_records(&self) -> Result<(), Error> {
+    /// as it is, for review; the folder still opens. The unlock's `control` is asked before
+    /// each record and after each block (C2-11): false ends the session there, as a lock
+    /// does, so the record in hand and the records after it wait for the next unlock.
+    pub(crate) fn resume_records(&self, control: Control<'_>) -> Result<(), Error> {
         let turn = self.reading()?;
         let keys = turn.keys()?;
         check_private(&self.recovery)?;
         let fwd = self.fwd();
+        let control = RefCell::new((control, 0u64));
+        let ask = || {
+            let (control, asked) = &mut *control.borrow_mut();
+            *asked = asked.saturating_add(1);
+            if control(Phase::Resume, *asked) {
+                return Ok(());
+            }
+            self.revoke();
+            Err(Error::Locked)
+        };
         let mut used = 0u64;
         for name in fwd.names(&self.recovery, MAX_NODES).map_err(|e| io(&e))? {
             // C1R7-01 (A)(4): a lock stops the resume before the next record, and the
             // records left wait for the next unlock.
             self.entry_allowed()?;
             hit("resume.record")?;
+            ask()?;
             let Some(id) = name.to_str().filter(|n| n.starts_with("op-")) else {
                 continue;
             };
@@ -3221,6 +3416,7 @@ impl Vault {
             let Some(journal) = read_journal(keys, &dir, id, fwd)? else {
                 continue;
             };
+            self.note_known(&journal, true);
             // C1R2-08: a folder move record with no ID stops, and says so at each unlock. W1
             // (round 14): so does any move held Pending, its staging folder there or not.
             let unproven = journal.kind == OpKind::Rename;
@@ -3241,8 +3437,23 @@ impl Vault {
                 }
                 continue;
             }
+            // R3-4: a resume that would write goes only to a disk whose swap is real; the
+            // record waits as it is, and the unlock says so (FIL-06.6, LD-1323). R4-1
+            // (C1R3-01): where the probe cannot run (a read-only disk, a top without write
+            // rights, a full disk) it waits too, and the unlock says Uncertain, as before
+            // the probe; the next unlock where the probe runs resumes it.
+            match self.swap_checked() {
+                Ok(()) => {}
+                Err(Error::ReadOnly) => continue,
+                Err(Error::Locked) => return Err(Error::Locked),
+                Err(_) => {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    continue;
+                }
+            }
             let mut record = Record::new(dir, journal);
-            self.kept(self.resume_one(keys, &mut record))?;
+            self.kept(self.resume_one(keys, &mut record, &ask))?;
+            self.note_known(&record.journal, true);
             hit("resume.after_record")?;
             if unproven && record.journal.state == OpState::Pending {
                 self.stopped.store(true, Ordering::SeqCst);
@@ -3257,6 +3468,80 @@ impl Vault {
     #[must_use]
     pub fn records_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// R3-4: this folder's disk was found to have no real swap, so it takes no change
+    /// ([`Error::ReadOnly`]); an unlock whose resume found it says so.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.swap.load(Ordering::SeqCst) == NO_SWAP
+    }
+
+    /// R3-4 (LD-1323): a change, or a resume that would write, goes only to a disk whose
+    /// swap is real. Asked once per unlock, under the caller's turn, before the first such
+    /// call touches the folder: two files of its own with different bytes, in a hidden
+    /// folder of its own (`.larsal-probe-`, never a change's staging folder), are swapped
+    /// and both read back. A disk that refuses the call (exFAT and HFS+ answer 45) or
+    /// answers without swapping (FAT32 replaces the second name) has none; its folder still
+    /// reads. That folder goes after, as a call's staging folder does, and an answer that
+    /// is neither is asked again next time.
+    pub(crate) fn swap_checked(&self) -> Result<(), Error> {
+        match self.swap.load(Ordering::SeqCst) {
+            REAL_SWAP => return Ok(()),
+            NO_SWAP => return Err(Error::ReadOnly),
+            _ => {}
+        }
+        #[cfg(test)]
+        let _probing = crate::tests::probing();
+        let mut staging = self.new_staging(PROBE_PREFIX)?;
+        let real = self.swap_probe(&mut staging);
+        let closed = self.close_staging(&staging, true);
+        let real = real.and_then(|real| closed.map(|()| real))?;
+        self.swap
+            .store(if real { REAL_SWAP } else { NO_SWAP }, Ordering::SeqCst);
+        if real { Ok(()) } else { Err(Error::ReadOnly) }
+    }
+
+    fn swap_probe(&self, staging: &mut Staging) -> Result<bool, Error> {
+        let fwd = self.fwd();
+        let mut ids = Vec::new();
+        for (name, bytes) in PROBE {
+            let mut made = None;
+            let id = write_new(fwd, &staging.dir, name, bytes, &mut made);
+            if let Some(made) = made {
+                staging.made(name, made, Vec::new());
+            }
+            ids.push(id?);
+        }
+        let (a, b) = (OsStr::new(PROBE[0].0), OsStr::new(PROBE[1].0));
+        let swapped = swap_probe_call(fwd, &staging.dir, a, b);
+        // What each name holds now, as long as it is one of the two made here.
+        staging.own.clear();
+        for (name, _) in PROBE {
+            if let Some(id) =
+                custody::id_at(&staging.dir, OsStr::new(name)).filter(|i| ids.contains(i))
+            {
+                staging.made(name, id, Vec::new());
+            }
+        }
+        match swapped {
+            Err(e) if store::refused(&e) => return Err(Error::Locked),
+            Err(e)
+                if e.raw_os_error() == Some(ENOTSUP)
+                    || e.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(io(&e)),
+            Ok(()) => {}
+        }
+        let back = |name: &str| match read_small(fwd, &staging.dir, name, 1) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Error::Open) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let (at_a, at_b) = (back(PROBE[0].0)?, back(PROBE[1].0)?);
+        Ok(at_a.as_deref() == Some(PROBE[1].1) && at_b.as_deref() == Some(PROBE[0].1))
     }
 
     fn staging_of(&self, journal: &Journal) -> Option<Staging> {
@@ -3278,17 +3563,17 @@ impl Vault {
 
     /// A version at `name` in `dir`: its digest, and the identity of the handle that read
     /// it, which is what a resume's cleanup step proves (R1). `None` for no regular file,
-    /// or one that does not read as a version.
-    fn version_at(&self, dir: &File, name: &OsStr) -> Result<Option<(Digest, Id)>, Error> {
-        let (file, info) = match open_object(dir, name) {
-            Ok(found) => found,
-            Err(Error::Locked) => return Err(Error::Locked),
-            Err(_) => return Ok(None),
-        };
-        match self.digest_of(&file) {
-            Ok((digest, _)) => Ok(Some((digest, identity(&info)))),
+    /// one of a length `look` does not read, or one that does not read as a version.
+    fn version_at(
+        &self,
+        dir: &File,
+        name: &OsStr,
+        look: Look<'_>,
+    ) -> Result<Option<(Digest, Id)>, Error> {
+        match self.found_at(dir, name, look) {
+            Ok(Found::Version(digest, id)) => Ok(Some((digest, id))),
             Err(Error::Locked) => Err(Error::Locked),
-            Err(_) => Ok(None),
+            Ok(_) | Err(_) => Ok(None),
         }
     }
 
@@ -3299,9 +3584,10 @@ impl Vault {
         staging: &Staging,
         name: &str,
         proven: &[Option<Digest>],
+        look: Look<'_>,
     ) -> Result<(), Error> {
         let os = OsStr::new(name);
-        match self.version_at(&staging.dir, os)? {
+        match self.version_at(&staging.dir, os, look)? {
             Some((digest, id)) if proven.contains(&Some(digest)) => {
                 custody::step(self.fwd(), &staging.dir, os, Known::node(id), Step::Remove)
             }
@@ -3338,7 +3624,12 @@ impl Vault {
     /// Removes a folder delete's node aside only when it is read and holds the record's
     /// ID (F-433): out of ASIDE first, in one rename, then its exact parts as the record
     /// proves them (`clear_proven`, U3). Any other node stays where it is, for review.
-    fn clear_aside(&self, staging: &Staging, journal: &Journal) -> Result<(), Error> {
+    fn clear_aside(
+        &self,
+        staging: &Staging,
+        journal: &Journal,
+        look: Look<'_>,
+    ) -> Result<(), Error> {
         let fwd = self.fwd();
         let os = OsStr::new(ASIDE);
         let Some(id) = journal.dir_id.as_deref() else {
@@ -3362,7 +3653,7 @@ impl Vault {
             Known::node(node_id),
             Step::Rename(&staging.dir, OsStr::new(GONE)),
         )?;
-        self.clear_proven(staging, journal, GONE, &[&journal.stored], &[])
+        self.clear_proven(staging, journal, GONE, &[&journal.stored], &[], look)
     }
 
     /// U3 (round 12): a folder a crash left in staging under `name` (a folder delete's node,
@@ -3381,6 +3672,7 @@ impl Vault {
         name: &str,
         names: &[&Stored],
         digests: &[Option<Digest>],
+        look: Look<'_>,
     ) -> Result<(), Error> {
         let fwd = self.fwd();
         let os = OsStr::new(name);
@@ -3406,7 +3698,7 @@ impl Vault {
             inner.push((DIR_FILE, proof));
         }
         if custody::id_at(&node, OsStr::new(CONTENTS)).is_some() {
-            match self.version_at(&node, OsStr::new(CONTENTS))? {
+            match self.version_at(&node, OsStr::new(CONTENTS), look)? {
                 Some((digest, proof)) if digests.contains(&Some(digest)) => {
                     inner.push((CONTENTS, proof));
                 }
@@ -3437,9 +3729,19 @@ impl Vault {
     /// moves and removes nothing in the user's tree or its staging folder, except a folder
     /// node its ID proves (U2); the record stays in that state and listed, and every unlock
     /// answers Uncertain while its staging folder stays.
-    fn resume_one(&self, keys: &MasterKeys, record: &mut Record) -> Result<(), Error> {
+    fn resume_one(
+        &self,
+        keys: &MasterKeys,
+        record: &mut Record,
+        ask: Ask<'_>,
+    ) -> Result<(), Error> {
         let fwd = self.fwd();
         let journal = record.journal.clone();
+        // C2-01, C2-11: an object whose length is not that of one of the record's own copies
+        // cannot be that version, and none of it is read.
+        let own = record.lengths();
+        let fits = |len| own.iter().any(|own| own.is_none_or(|own| own == len));
+        let look = Look { fits: &fits, ask };
         let mut staging = self.staging_of(&journal);
         let folder = self.content_dir(keys, &journal.parent)?;
         if matches!(journal.state, OpState::Aborted | OpState::Pending) {
@@ -3460,7 +3762,7 @@ impl Vault {
             // and the unlock answers Uncertain. Then the record's own NEW, in the app's
             // private store (FIL-06.13, .14), goes by the identity a look reads now.
             if let Some(staging) = staging.as_ref() {
-                self.kept(self.drop_partial(record, staging))?;
+                self.kept(self.drop_partial(record, staging, ask))?;
                 self.kept(self.close_staging(staging, false))?;
             }
             self.kept(Self::drop_look(fwd, &record.dir, NEW))?;
@@ -3468,29 +3770,31 @@ impl Vault {
         }
         let end = match journal.kind {
             OpKind::Create => {
-                let now = self.current_digest(&folder, &journal.stored)?;
-                if journal.new.is_some() && now == journal.new {
+                let now = self.current_at(&folder, &journal.stored, look)?;
+                if now.is(journal.new) {
                     OpState::Done
                 } else {
                     OpState::Aborted
                 }
             }
             OpKind::Update | OpKind::Admit => {
-                self.resume_version(keys, record, staging.as_mut(), &folder)?
+                self.resume_version(keys, record, staging.as_mut(), &folder, look)?
             }
-            OpKind::Delete => self.resume_delete(staging.as_mut(), &journal)?,
+            OpKind::Delete => self.resume_delete(staging.as_mut(), &journal, look)?,
             // W1 (round 14): the node at the name is the folder made only when a unique byte
             // proves it: its dir.c9r holds the record's ID (`proven_node`; a name proves
             // nothing). Otherwise it ends Aborted and is held: what it made stays (U1), and
             // the unlock answers Uncertain while its staging folder stays.
             OpKind::Mkdir => match journal.dir_id.as_deref() {
-                Some(id) if self.proven_node(&folder, &journal.stored, Object::Dir(id))? => {
+                Some(id)
+                    if self.proven_node(&folder, &journal.stored, Object::Dir(id), look)? =>
+                {
                     OpState::Done
                 }
                 _ => OpState::Aborted,
             },
             OpKind::Rmdir => self.resume_rmdir(keys, staging.as_ref(), &folder, &journal)?,
-            OpKind::Rename => self.resume_rename(keys, &folder, &journal)?,
+            OpKind::Rename => self.resume_rename(keys, &folder, &journal, look)?,
         };
         if let Some(staging) = staging.as_ref() {
             if end == OpState::Done {
@@ -3500,8 +3804,9 @@ impl Vault {
                 // byte leaves staging; what is left stays, and the unlock says Uncertain.
                 // A content folder (CONTENT) stays: only the folder delete's own arm opens
                 // its sealed dirid.c9r to prove it the record's ID (`backup_of`, V1).
-                self.kept(self.clear_known(staging, STAGED, &[journal.base, journal.new]))?;
-                self.kept(self.clear_known(staging, ASIDE, &[journal.base]))?;
+                let versions = [journal.base, journal.new];
+                self.kept(self.clear_known(staging, STAGED, &versions, look))?;
+                self.kept(self.clear_known(staging, ASIDE, &[journal.base], look))?;
                 let own = [&journal.stored];
                 match journal.kind {
                     OpKind::Delete => {
@@ -3511,22 +3816,22 @@ impl Vault {
                             ASIDE,
                             &own,
                             &[journal.base],
+                            look,
                         ))?;
                     }
                     OpKind::Rmdir => {
-                        self.kept(self.clear_aside(staging, &journal))?;
-                        self.kept(self.clear_proven(staging, &journal, GONE, &own, &[]))?;
+                        self.kept(self.clear_aside(staging, &journal, look))?;
+                        self.kept(self.clear_proven(staging, &journal, GONE, &own, &[], look))?;
                     }
                     OpKind::Rename => {
-                        self.kept(self.clear_proven(staging, &journal, OLD, &own, &[]))?;
+                        self.kept(self.clear_proven(staging, &journal, OLD, &own, &[], look))?;
                     }
                     _ => {}
                 }
                 let homes: Vec<&Stored> = std::iter::once(&journal.stored)
                     .chain(journal.to.as_ref().map(|(_, to)| to))
                     .collect();
-                let versions = [journal.base, journal.new];
-                self.kept(self.clear_proven(staging, &journal, HOME, &homes, &versions))?;
+                self.kept(self.clear_proven(staging, &journal, HOME, &homes, &versions, look))?;
                 self.kept(self.close_staging(staging, true))?;
             } else {
                 self.hold(keys, &journal, staging, &folder)?;
@@ -3551,14 +3856,15 @@ impl Vault {
     /// U4 (round 12): an unfinished write's staged copy goes only when its bytes equal the
     /// record's partial NEW byte for byte, by the identity of the handle that read it (R1).
     /// No NEW, or other bytes: it stays, [`Error::Uncertain`].
-    fn drop_partial(&self, record: &Record, staging: &Staging) -> Result<(), Error> {
+    fn drop_partial(&self, record: &Record, staging: &Staging, ask: Ask<'_>) -> Result<(), Error> {
         let os = OsStr::new(STAGED);
         if custody::id_at(&staging.dir, os).is_none() {
             return Ok(());
         }
         let (staged, info) = open_object(&staging.dir, os)?;
         let (kept, _) = open_object(&record.dir, OsStr::new(NEW))?;
-        if !same_bytes(self.fwd(), &kept, &staged, &|| self.block_done())? {
+        let go = || self.block_done().and_then(|()| ask());
+        if !same_bytes(self.fwd(), &kept, &staged, &go)? {
             return Err(Error::Uncertain);
         }
         custody::step(
@@ -3664,19 +3970,19 @@ impl Vault {
         record: &Record,
         staging: Option<&mut Staging>,
         folder: &File,
+        look: Look<'_>,
     ) -> Result<OpState, Error> {
         let journal = &record.journal;
-        let Some(staging) = staging else {
-            return Ok(
-                if self.current_digest(folder, &journal.stored)? == journal.new {
-                    OpState::Done
-                } else {
-                    OpState::Aborted
-                },
-            );
+        let current = self.current_at(folder, &journal.stored, look)?;
+        let landed = if current.is(journal.new) {
+            OpState::Done
+        } else {
+            OpState::Aborted
         };
-        let staged = self.digest_at(&staging.dir, OsStr::new(STAGED))?;
-        let current = self.current_digest(folder, &journal.stored)?;
+        let Some(staging) = staging else {
+            return Ok(landed);
+        };
+        let staged = self.found_at(&staging.dir, OsStr::new(STAGED), look)?;
         // C4, for a record a round 9 stop left: that stop put back the three renames and
         // sealed after them, so a crash among them left the record Published, with STAGED
         // not holding what came out. A round 10 stop seals Aborted before its first put
@@ -3685,9 +3991,9 @@ impl Vault {
         // empty and STAGED holds the new version. Either way ASIDE holds the base, which
         // goes back to its name, each step proven (R1); then Aborted.
         let stopped = journal.kind == OpKind::Update && journal.state == OpState::Published;
-        let first = staged.is_none() && current.is_some() && current == journal.new;
-        let second = staged.is_some() && staged == journal.new && current.is_none();
-        let aside = self.version_at(&staging.dir, OsStr::new(ASIDE))?;
+        let first = staged == Found::Nothing && current.is(journal.new);
+        let second = staged.is(journal.new) && current == Found::Nothing;
+        let aside = self.version_at(&staging.dir, OsStr::new(ASIDE), look)?;
         if stopped
             && (first || second)
             && journal.base.is_some()
@@ -3699,7 +4005,7 @@ impl Vault {
             if first {
                 // V1 (round 13): the version at the name moves only when the read that
                 // gives its identity also proves it the record's new (R1).
-                match self.version_at(&dir, &name)? {
+                match self.version_at(&dir, &name, look)? {
                     Some((d, new_id)) if Some(d) == journal.new => custody::step(
                         fwd,
                         &dir,
@@ -3722,35 +4028,36 @@ impl Vault {
             return Ok(OpState::Aborted);
         }
         Ok(match (staged, journal.kind) {
-            (None, _) => {
-                if current == journal.new {
-                    OpState::Done
-                } else {
-                    OpState::Aborted
-                }
-            }
-            (Some(d), OpKind::Update)
-                if Some(d) == journal.new
-                    && current.is_some()
+            (Found::Nothing, _) => landed,
+            (_, OpKind::Update)
+                if staged.is(journal.new)
+                    && current != Found::Nothing
                     && matches!(journal.state, OpState::Staged | OpState::Published) =>
             {
                 // A crash before the swap: the stopped edit is not finished late.
                 OpState::Aborted
             }
-            (Some(d), OpKind::Update) if Some(d) == journal.base && current == journal.new => {
+            (_, OpKind::Update) if staged.is(journal.base) && current.is(journal.new) => {
                 OpState::Done
             }
             // R4: only the record's own new version is ever published by a resume. V1
             // (round 13): the node published is the one whose digest this read proves (its
             // identity bound for `publish`), and the version at the user's name never moves
-            // (Keep Both's move would be a look): that waits for review, Pending.
-            (Some(d), _) if Some(d) == journal.new => {
-                match self.version_at(&staging.dir, OsStr::new(STAGED))? {
+            // (Keep Both's move would be a look): that waits for review, Pending. So does
+            // one longer than MAX_ORDER_READ that has no length of the record's: the order
+            // of the two needs its digest, and no unlock reads that much for it (C2-01).
+            (Found::Version(d, _), _) if Some(d) == journal.new => {
+                match self.version_at(&staging.dir, OsStr::new(STAGED), look)? {
                     Some((again, id)) if again == d => staging.made(STAGED, id, Vec::new()),
                     _ => return Ok(OpState::Pending),
                 }
                 let stored = &journal.stored;
-                match self.admit_steps(keys, staging, record, folder, stored, STAGED, d, false) {
+                let fits = |len| len <= MAX_ORDER_READ || (look.fits)(len);
+                let order = Some(Look {
+                    fits: &fits,
+                    ..look
+                });
+                match self.admit_steps(keys, staging, record, folder, stored, STAGED, d, order) {
                     Ok(_) => OpState::Done,
                     Err(Error::Uncertain) => OpState::Pending,
                     Err(e) => return Err(e),
@@ -3758,7 +4065,7 @@ impl Vault {
             }
             // Another writer's version in STAGED: never published here; it stays where it
             // is, the record ends Aborted, and the unlock answers Uncertain (U1, round 12).
-            (Some(_), _) => OpState::Aborted,
+            _ => OpState::Aborted,
         })
     }
 
@@ -3766,6 +4073,7 @@ impl Vault {
         &self,
         staging: Option<&mut Staging>,
         journal: &Journal,
+        look: Look<'_>,
     ) -> Result<OpState, Error> {
         let Some(staging) = staging else {
             return Ok(OpState::Aborted);
@@ -3773,14 +4081,14 @@ impl Vault {
         let Ok((dir, name)) = self.aside_object(staging, &journal.stored, ASIDE) else {
             return Ok(OpState::Aborted);
         };
-        match self.digest_at(&dir, &name) {
-            Ok(Some(seen)) if Some(seen) == journal.base => Ok(OpState::Done),
-            // Not the version kept: it stays where it is, the deletion waits, and the
-            // unlock answers Uncertain (U1, round 12).
-            Ok(Some(_)) => Ok(OpState::Pending),
+        match self.found_at(&dir, &name, look) {
+            Ok(seen) if seen.is(journal.base) => Ok(OpState::Done),
             // A lock stops the resume at the block in hand; it is no end of the record.
             Err(Error::Locked) => Err(Error::Locked),
-            _ => Ok(OpState::Aborted),
+            Ok(Found::Nothing) | Err(_) => Ok(OpState::Aborted),
+            // Not the version kept: it stays where it is, the deletion waits, and the
+            // unlock answers Uncertain (U1, round 12).
+            Ok(_) => Ok(OpState::Pending),
         }
     }
 
@@ -3848,6 +4156,12 @@ impl Vault {
             Err(Error::Open) => return Ok(OpState::Done),
             Err(e) => return Err(e),
         };
+        if ours.is_none() {
+            // R3-3 (C1R2-02): nothing aside, its place free, and its content still there:
+            // that content is another Mac's folder's, moved on (C2-03); a content that is
+            // gone (above) means this delete went.
+            return Ok(OpState::Aborted);
+        }
         if Self::holds_only_backup(fwd, &content)? {
             // V1 (round 13): the backup proven by opening it (`backup_of`); not proven, or
             // not emptied, the content folder stays and the record waits for review.
@@ -3888,6 +4202,7 @@ impl Vault {
         keys: &MasterKeys,
         folder: &File,
         journal: &Journal,
+        look: Look<'_>,
     ) -> Result<OpState, Error> {
         let (to_parent, to) = journal.to.as_ref().ok_or(Error::Open)?;
         let to_folder = self.content_dir(keys, to_parent)?;
@@ -3913,8 +4228,8 @@ impl Vault {
             _ => return Ok(OpState::Pending),
         };
         Ok(match (at_source.is_ok(), at_target) {
-            (true, false) if self.proven_node(folder, from, object)? => OpState::Aborted,
-            (false, true) if self.proven_node(&to_folder, to, object)? => OpState::Done,
+            (true, false) if self.proven_node(folder, from, object, look)? => OpState::Aborted,
+            (false, true) if self.proven_node(&to_folder, to, object, look)? => OpState::Done,
             _ => OpState::Pending,
         })
     }
@@ -3931,13 +4246,13 @@ impl Vault {
         folder: &File,
         stored: &Stored,
         object: Object<'_>,
+        look: Look<'_>,
     ) -> Result<bool, Error> {
         let fwd = self.fwd();
         let entry = OsStr::new(stored.entry());
         let digest_is = |dir: &File, name: &OsStr, digest: Digest| -> Result<bool, Error> {
-            Ok(self
-                .version_at(dir, name)?
-                .is_some_and(|(d, _)| d == digest))
+            let seen = self.version_at(dir, name, look)?;
+            Ok(seen.is_some_and(|(d, _)| d == digest))
         };
         if let (Object::File(digest), Stored::Plain(_)) = (object, stored) {
             return digest_is(folder, entry, digest);
@@ -4103,12 +4418,12 @@ impl Vault {
         }
         let mut sizes = 0u64;
         for (copy, want) in [(BASE, base), (NEW, new)] {
-            match (self.digest_at(&record.dir, OsStr::new(copy)), want) {
-                (Ok(Some(found)), Some(w)) if found == w => {
+            match (self.found_at(&record.dir, OsStr::new(copy), WHOLE), want) {
+                (Ok(Found::Version(found, _)), Some(w)) if found == w => {
                     let size = info_in(&record.dir, OsStr::new(copy)).map_or(0, |i| i.size);
                     sizes = sizes.saturating_add(size);
                 }
-                (Ok(None), None) => {}
+                (Ok(Found::Nothing), None) => {}
                 (Err(Error::Locked), _) => return Err(Error::Locked),
                 _ => return Err(Error::Uncertain),
             }
@@ -4130,10 +4445,8 @@ impl Vault {
             &[OsStr::new(BASE), OsStr::new(NEW)],
             OsStr::new(crate::recovery::JOURNAL),
         )?;
-        let freed = sizes.saturating_add(JOURNAL_ALLOWANCE);
-        let used = self.recovery_used.load(Ordering::SeqCst);
-        self.recovery_used
-            .store(used.saturating_sub(freed), Ordering::SeqCst);
+        self.note_known(journal, false);
+        self.note_freed(sizes.saturating_add(JOURNAL_ALLOWANCE));
         Ok(())
     }
 }
@@ -4144,10 +4457,23 @@ impl Vault {
 #[cfg(test)]
 impl Vault {
     pub(crate) fn test_close_taken(&self, plant: impl FnOnce(&OsStr)) -> Result<(), Error> {
-        let mut staging = self.new_staging()?;
+        let mut staging = self.new_staging(STAGING_PREFIX)?;
         plant(&staging.name);
         let id = custody::id_at(&staging.dir, OsStr::new(ASIDE)).ok_or(Error::Open)?;
         staging.took(ASIDE, id, Vec::new());
         self.close_staging(&staging, false)
     }
+}
+
+/// The swap probe's call (R3-4). A test can make it answer as exFAT and HFS+ do (45), as
+/// a full disk does (28), or as FAT32 does (the first name renamed over the second, and 0).
+#[track_caller]
+fn swap_probe_call(fwd: Fwd<'_>, dir: &File, a: &OsStr, b: &OsStr) -> std::io::Result<()> {
+    #[cfg(test)]
+    match crate::tests::swap_probe_as() {
+        errno @ (ENOTSUP | ENOSPC) => return Err(std::io::Error::from_raw_os_error(errno)),
+        1 => return fwd.rename(dir, a, b),
+        _ => {}
+    }
+    fwd.swap(dir, a, dir, b)
 }

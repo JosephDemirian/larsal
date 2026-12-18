@@ -62,3 +62,11 @@ pub const RESERVE_BLOCK: u64 = 4_096;
 /// fails when a kind's count passes it or none reaches it. The lock and key-wipe wait
 /// bound and the inventory are stated with it.
 pub const MAX_PUT_BACKS: usize = 6;
+/// Versions one session knows as older (FIL-06.9): the bases of this Mac's own committed
+/// updates whose records are in the recovery store. Past this, whichever records the
+/// store's directory read gives last are not known; their age plays no part.
+pub const MAX_KNOWN: usize = 65_536;
+/// The longest version at the user's name that a resume reads to order it against its own
+/// stopped one (FIL-06.10, C2-01), unless it has the length of a copy of the record's: about
+/// half a second. A longer one stays, unread, and the record waits for review.
+pub const MAX_ORDER_READ: u64 = 1 << 30;

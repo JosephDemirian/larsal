@@ -189,6 +189,10 @@ struct FolderDetailsFrame: View {
                         + "This format cannot always detect replay or complete trailing-chunk removal.")
                 FileNote(
                     text:
+                        "Storage can also point a folder’s link at another folder’s items, or change the layout "
+                        + "of the key file, without breaking encryption.")
+                FileNote(
+                    text:
                         "Larsal keeps observed conflicting versions for review. It cannot recover a version that "
                         + "storage never delivers. Keep an independent backup.")
                 FileNote(

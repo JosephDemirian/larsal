@@ -270,7 +270,12 @@ fn fil04_t07_the_unauthenticated_representations_itemized() {
     )
     .unwrap();
     let stores = Stores::open(&fix.path.with_file_name("other-stores")).unwrap();
-    assert!(Vault::unlock(&fix.path, &secret(PASSWORD), &stores, &mut |_, _| true).is_ok());
+    let opens = || Vault::unlock(&fix.path, &secret(PASSWORD), &stores, &mut |_, _| true).is_ok();
+    assert!(opens(), "other spacing");
+    let members: Vec<&str> = text.trim().trim_matches(['{', '}']).split(',').collect();
+    let turned: Vec<&str> = members.iter().rev().copied().collect();
+    fs::write(&key_path, format!("{{{}}}", turned.join(","))).unwrap();
+    assert!(turned != members && opens(), "another order");
 
     // Times are never believed: a changed time on a stored file changes nothing it says.
     let file = fix.raw_path("t.bin");

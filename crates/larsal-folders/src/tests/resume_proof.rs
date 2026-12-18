@@ -203,13 +203,18 @@ fn fil06_t07_v3_b_a_folder_node_without_its_content_folder_is_not_given_back() {
         let fx = fx("v3-b-n");
         let root = fx.root();
         let e = fx.vault.make_dir(&root, "e").unwrap();
-        count_asks(|| fx.vault.delete_dir(&e))
+        count_asks(|| fx.vault.delete_dir(&e, &mut |_, _| true))
     };
     let mut fx = fx("v3-b");
     let root = fx.root();
     let e = fx.vault.make_dir(&root, "e").unwrap();
     let id = e.dir_id.clone().unwrap();
-    let (_, crashed) = stop_run(asks, Some(0), || {}, || fx.vault.delete_dir(&e));
+    let (_, crashed) = stop_run(
+        asks,
+        Some(0),
+        || {},
+        || fx.vault.delete_dir(&e, &mut |_, _| true),
+    );
     assert!(crashed);
     fx.reopen();
     assert!(
@@ -246,13 +251,18 @@ fn fil06_t14_v7_c_a_held_folder_delete_is_not_discarded_while_its_node_is_in_sta
         let fx = fx("v7-c-n");
         let root = fx.root();
         let e = fx.vault.make_dir(&root, "e").unwrap();
-        count_asks(|| fx.vault.delete_dir(&e))
+        count_asks(|| fx.vault.delete_dir(&e, &mut |_, _| true))
     };
     let mut fx = fx("v7-c");
     let root = fx.root();
     let e = fx.vault.make_dir(&root, "e").unwrap();
     let id = e.dir_id.clone().unwrap();
-    let (_, crashed) = stop_run(asks, Some(0), || {}, || fx.vault.delete_dir(&e));
+    let (_, crashed) = stop_run(
+        asks,
+        Some(0),
+        || {},
+        || fx.vault.delete_dir(&e, &mut |_, _| true),
+    );
     assert!(crashed);
     std::fs::write(top_node(&fx, "e", false), b"another writer's file at e").unwrap();
     fx.reopen();
@@ -490,7 +500,7 @@ fn done_short_delete(plant: bool) {
     let node = fx.write(&root, &long, &demo_bytes(4_000, 52));
     let base = fx.digest(&node);
     seam::crash_at("delete.after_published");
-    let _ = fx.vault.delete_file(&node, &base);
+    let _ = fx.vault.delete_file(&node, &base, &mut |_, _| true);
     assert!(seam::crashed());
     seam::clear();
     let vault = fx.path.clone();
@@ -552,7 +562,7 @@ fn rmdir_backup(plant: bool) {
     let e = fx.vault.make_dir(&root, "e").unwrap();
     let id = e.dir_id.clone().unwrap();
     seam::crash_at("rmdir.after_aside");
-    let _ = fx.vault.delete_dir(&e);
+    let _ = fx.vault.delete_dir(&e, &mut |_, _| true);
     assert!(seam::crashed());
     seam::clear();
     let content = fx.path.join(dir_path(&ENC, &MAC, &id));
@@ -986,5 +996,38 @@ fn fil06_t07_w1_a_held_move_without_its_staging_folder_says_uncertain() {
     seam::clear();
     std::fs::remove_dir(the_staging(&fx.path)).unwrap();
     held_unchanged(&mut fx, OpKind::Rename, OpState::Pending);
+    let _ = std::fs::remove_dir_all(&fx.top);
+}
+
+/// C1R14-04 (F-1291; Checker 1's probe f3, ported; mutant W1k): a folder move from a
+/// shortened name to a plain one, cut by a crash at its Done record. Its old node in staging
+/// holds only its name file, which proves nothing (W1, V0's R26): the next unlock keeps it
+/// there and answers Uncertain.
+#[test]
+fn fil06_t07_w1_c1r14_04_a_done_move_from_a_short_name_keeps_its_name_file_node() {
+    let long = long_name();
+    let asks = move_asks(true, &long, "e");
+    let mut fx = fx("c1r14-04");
+    let root = fx.root();
+    let n = fx.vault.make_dir(&root, &long).unwrap();
+    assert!(cut_at_done(asks, || fx
+        .vault
+        .rename(&n, &root, "e")
+        .map(drop)));
+    fx.reopen();
+    let old: Vec<String> = std::fs::read_dir(the_staging(&fx.path).join("old"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        old,
+        [crate::names::INFLATED],
+        "the old node holding only its name file stays"
+    );
+    assert!(
+        fx.vault.records_stopped(),
+        "and the unlock answers Uncertain"
+    );
     let _ = std::fs::remove_dir_all(&fx.top);
 }

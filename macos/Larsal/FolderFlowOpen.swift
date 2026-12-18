@@ -299,7 +299,7 @@ extension FolderFlow {
                     flow.olderUncertain = true
                 }
             } else if flow.cleanups == mine, flow.job == nil, flow.notice == FolderFlow.stopping {
-                flow.notice = FolderFlow.cancelled
+                flow.notice = flow.cancelWords
             }
         }
     }
@@ -310,6 +310,13 @@ extension FolderFlow {
     static var addCheckCall: @Sendable (FolderSession, UInt64, [String]) throws -> [FolderAddItem] = {
         try $0.addCheck(parent: $1, sources: $2)
     }
+    /// New Folder's and Rename's call into Rust, off the screen thread (C2-01); tests see
+    /// where it runs and hold it.
+    static var changeCall: @Sendable (@Sendable () -> FolderOutcome) -> FolderOutcome = { $0() }
+    /// Rust's list, off the screen thread (C1R2-03); tests see where it runs and hold it.
+    static var listCall: @Sendable (FolderSession, UInt64) throws -> [FolderRow] = { try $0.list(dir: $1) }
+    /// Whether a Save Out left its copy under its staged name (C2R2-05); tests answer it.
+    static var leftCall: @MainActor (FolderJob) -> Bool = { $0.leftStaged() }
 
     var folderName: String { path?.lastPathComponent ?? "" }
     var title: String { folderName + " · Encrypted Folder" }
@@ -317,9 +324,15 @@ extension FolderFlow {
     var here: UInt64? { crumbs.last?.item }
     var selectedRow: FolderRow? { rows.first { $0.item == selected } }
     var countLine: String {
-        rows.isEmpty
-            ? "0 items" : "\(rows.count) item\(rows.count == 1 ? "" : "s") · storage dates are not authenticated"
+        guard rows.isEmpty else {
+            return "\(rows.count) item\(rows.count == 1 ? "" : "s") · storage dates are not authenticated"
+        }
+        return listingHere ? "" : "0 items"
     }
+    /// A list of the folder shown is on its way, running or waiting its turn (C1R3-03).
+    var listingHere: Bool { here.map { dir in listing == dir || waiting.contains { $0.dir == dir } } ?? false }
+    /// The empty folder's frame: no rows, and no list of the folder shown on its way.
+    var showsEmpty: Bool { rows.isEmpty && !listingHere }
 
     /// Open…: the question first (e23-s1 `open`, FIL-05.7); Open File opens.
     func askOpen(_ row: FolderRow? = nil) {
@@ -333,5 +346,43 @@ extension FolderFlow {
     func again() {
         notice = nil
         screen = .unlock
+    }
+}
+
+// MARK: Moving in the list (FIL-05.5, C1R2-03)
+
+extension FolderFlow {
+    /// A double click: into a folder, or Open's question for a file.
+    func enter(_ row: FolderRow) {
+        guard row.kind == .folder else { return askOpen(row) }
+        show(crumbs + [Crumb(item: row.item, name: row.name)])
+    }
+
+    func up() {
+        guard crumbs.count > 1 else { return }
+        show(Array(crumbs.dropLast()))
+    }
+
+    /// Rust's list, off the screen thread as `change` runs its call: storage decides how
+    /// long it takes, and a lock must get through meanwhile (FIL-05.14). One at a time; one
+    /// asked meanwhile waits its turn. A lock or a closed window drops a late answer, and
+    /// `use` drops one the window no longer wants.
+    func list(_ dir: UInt64, _ use: @escaping @MainActor (FolderFlow, [FolderRow]) -> Void) {
+        guard let folder else { return }
+        guard listing == nil else { return waiting.append((dir, use)) }
+        listing = dir
+        let call = Self.listCall
+        Task { @MainActor in
+            let listed = await Task.detached { Result { try call(folder, dir) } }.value
+            guard self.folder === folder else { return }
+            self.listing = nil
+            switch listed {
+            case .success(let rows): use(self, rows)
+            case .failure(let error): self.notice = Self.words(error)
+            }
+            guard !self.waiting.isEmpty else { return }
+            let next = self.waiting.removeFirst()
+            self.list(next.dir, next.use)
+        }
     }
 }

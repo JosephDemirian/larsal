@@ -277,7 +277,7 @@ fn one_delete_removes_only_its_own_object() {
     let fix = built();
     let node = fix.node("delete-me.bin");
     let base = fix.digest(&node);
-    let got = fix.change(|f| f.vault.delete_file(&node, &base).unwrap());
+    let got = fix.change(|f| f.vault.delete_file(&node, &base, &mut |_, _| true).unwrap());
     assert_eq!(
         got,
         Change {
@@ -290,7 +290,7 @@ fn one_delete_removes_only_its_own_object() {
     let node = fix.node(&name);
     let base = fix.digest(&node);
     let entry = long_entry(b"", &name);
-    let got = fix.change(|f| f.vault.delete_file(&node, &base).unwrap());
+    let got = fix.change(|f| f.vault.delete_file(&node, &base, &mut |_, _| true).unwrap());
     assert_eq!(
         got,
         Change {
@@ -325,7 +325,7 @@ fn a_folder_touches_only_its_own_objects() {
     );
     // Node folder + marker + content folder + backup, and at most a new first level.
     assert!(got.added.len() == 4 || got.added.len() == 5, "{got:?}");
-    let undo = fix.change(|f| f.vault.delete_dir(&node).unwrap());
+    let undo = fix.change(|f| f.vault.delete_dir(&node, &mut |_, _| true).unwrap());
     // A first level is "d/XX/": two path parts and its slash.
     let mut want = got.added.clone();
     want.retain(|p| !(p.starts_with("d/") && p.len() == 5 && p.ends_with('/')));

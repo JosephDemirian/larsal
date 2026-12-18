@@ -213,18 +213,51 @@ pub(crate) fn check_new(name: &str) -> Result<SecretString, Error> {
     }
 }
 
-/// How a file system may see two names as one: lower case of the NFC form. Goes
-/// through wiping memory, like the names.
+/// Full case folding of one character, as `text::file_name_key` folds it for APFS: lower,
+/// then upper, then lower. Dotless i stays apart, as the disk keeps it.
+fn fold_char(c: char) -> impl Iterator<Item = char> {
+    let keep = (c == '\u{131}').then_some(c);
+    let folded = (c != '\u{131}').then(|| {
+        c.to_lowercase()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+    });
+    keep.into_iter().chain(folded.into_iter().flatten())
+}
+
+/// How this disk sees two names as one (APFS, case-insensitive): the NFC form, folded in
+/// full one character at a time, then in NFC again, so a stored name in NFD, a final sigma,
+/// a sharp s and a ligature meet the names the disk takes for them (RT-3, RT-4). The rule is
+/// `text::file_name_key`'s, but through wiping memory, like the names. An iota subscript
+/// folds to a letter behind every other mark of its base, and NFC can hold it inside a
+/// composed letter with marks still to come, so it waits for them here.
 pub(crate) fn fold(name: &str) -> SecretString {
-    let mut out = String::with_capacity(name.len().saturating_mul(3));
-    let wanted: usize = name
+    let none = || SecretString::new(String::new());
+    // NFC and the fold each grow UTF-8 at most threefold.
+    let Ok(nfc) = text::nfc_bounded(name, name.len().saturating_mul(3)) else {
+        return none();
+    };
+    let wanted: usize = nfc
+        .expose()
         .chars()
-        .flat_map(char::to_lowercase)
+        .flat_map(fold_char)
         .map(char::len_utf8)
         .sum();
-    if wanted > out.capacity() {
-        return SecretString::new(String::new());
+    let mut out = String::with_capacity(wanted);
+    let mut iota = None;
+    for c in nfc.expose().chars() {
+        // NFC puts a mark before an iota subscript; anything else ends the base's marks.
+        if iota.is_some()
+            && text::is_nfc(SecretString::new(String::from_iter(['\u{345}', c])).expose())
+        {
+            out.extend(iota.take());
+        }
+        out.extend(fold_char(c));
+        if out.ends_with('\u{3b9}') && fold_char(c).count() > 1 {
+            iota = out.pop();
+        }
     }
-    out.extend(name.chars().flat_map(char::to_lowercase));
-    SecretString::new(out)
+    out.extend(iota);
+    let folded = SecretString::new(out);
+    text::nfc_bounded(folded.expose(), wanted.saturating_mul(3)).unwrap_or_else(|_| none())
 }

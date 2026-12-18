@@ -9,11 +9,41 @@ use std::sync::Mutex as StdMutex;
 #[allow(clippy::all, clippy::pedantic)]
 mod common;
 
-/// The tests share OPEN and PENDING: one at a time.
+/// The tests share OPEN, PENDING and the test hooks: one at a time.
 static SERIAL: StdMutex<()> = StdMutex::new(());
 
+/// Each test starts with no hook armed and no flag set, so one that fails midway never
+/// stops or hangs the next: a hook it left would run in the next one's job, where a hook
+/// that reads the failed test's folder, gone by then, ends that job's thread unfinished.
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    let one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let hooks = [
+        &AFTER_FILE,
+        &BEFORE_KEYS,
+        &AFTER_KEYS,
+        &AFTER_OPEN,
+        &AFTER_WIPE,
+        &AFTER_VIEW,
+        &BEFORE_VIEW,
+        &BEFORE_WRITE,
+        &AT_CHUNK,
+        &BETWEEN_LOOKS,
+    ];
+    for hook in hooks {
+        *lock(hook) = None;
+    }
+    *lock(&WRITE_ENDS) = None;
+    *lock(&AFTER_REVOKE) = None;
+    *lock(&volume::MEANWHILE) = None;
+    for flag in [
+        &STOPPED,
+        &READ_ONLY,
+        &volume::PLACEHOLDER,
+        &volume::NO_EXCLUSIVE,
+    ] {
+        flag.store(false, Ordering::SeqCst);
+    }
+    one
 }
 
 struct Demo {
@@ -159,17 +189,43 @@ fn listing(root: &Path) -> Vec<String> {
     out
 }
 
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// True for a Save Out's staged name: what it is and 32 hex digits, nothing of the file.
+fn is_staged(name: &str) -> bool {
+    name.strip_prefix(".larsal-incomplete-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b"0123456789abcdef".contains(&b)))
+}
+
 /// True when a file below `root` holds `marker`, or a name does. An entry another test
-/// removes from a shared folder (the temporary folder) while this walks is skipped.
+/// removes from a shared folder (the temporary folder) while this walks is skipped. Each
+/// file is read up to 64 MiB, far past any copy of a test's file here: another test's
+/// sparse file in the shared temporary folder (files::tests' free-space checks, up to 1 PiB)
+/// read whole once took 269 GB and the kernel killed the program (E23-S6).
 fn holds_marker(root: &Path, marker: &[u8]) -> bool {
+    use std::io::Read;
     let has = |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker);
+    let head = |path: &Path| {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(64 << 20).read_to_end(&mut bytes))
+            .map(|_| bytes)
+    };
     std::fs::read_dir(root).is_ok_and(|dir| {
         dir.flatten().any(|e| {
             let path = e.path();
             has(e.file_name().as_encoded_bytes())
                 || match std::fs::symlink_metadata(&path) {
                     Ok(m) if m.is_dir() => holds_marker(&path, marker),
-                    Ok(m) if m.is_file() => std::fs::read(&path).is_ok_and(|b| has(&b)),
+                    Ok(m) if m.is_file() => head(&path).is_ok_and(|b| has(&b)),
                     _ => false,
                 }
         })
@@ -525,6 +581,7 @@ fn fil05_t10_save_out_is_exact_new_and_leaves_nothing_on_failure() {
     );
     assert_eq!(std::fs::read(out.join("copy.bin")).unwrap(), body);
     std::fs::write(out.join("sentinel.bin"), b"sentinel").unwrap();
+    *lock(&BEFORE_WRITE) = Some(Box::new(|_: &Job| {}));
     assert_eq!(
         failed_id(finish(&started(f.save_out(
             it,
@@ -532,6 +589,10 @@ fn fil05_t10_save_out_is_exact_new_and_leaves_nothing_on_failure() {
             "sentinel.bin".into()
         )))),
         "MSG-FOLDER-EXISTS"
+    );
+    assert!(
+        lock(&BEFORE_WRITE).take().is_some(),
+        "a taken name is refused before a file is made"
     );
     assert_eq!(
         std::fs::read(out.join("sentinel.bin")).unwrap(),
@@ -552,7 +613,7 @@ fn fil05_t10_save_out_is_exact_new_and_leaves_nothing_on_failure() {
         failed_id(finish(&started(f.save_out(it, out_s, "bad.bin".into())))),
         "MSG-FOLDER-OPEN"
     );
-    assert!(!out.join("bad.bin").exists());
+    assert_eq!(names_in(&out), ["copy.bin", "sentinel.bin"]);
     f.lock();
 }
 
@@ -629,6 +690,59 @@ fn fil05_t12_phases_and_cancel() {
             text: "Cancelled. Nothing was changed.".into()
         }
     );
+    f.lock();
+}
+
+/// FIL-05.12 (C2-09): Cancel ends a folder delete at its next item. After the tenth of 60
+/// files ten are gone, counted in `completed`, and the words say that some went; pressed at
+/// once, the words say that nothing changed whenever nothing went. Red when the delete is
+/// not given the job's control.
+#[test]
+fn fil05_t12_c2_09_a_cancelled_folder_delete_says_what_went() {
+    fn cancel_after_ten(job: &Job) {
+        if job.completed.load(Ordering::SeqCst) < 10 {
+            *lock(&AT_CHUNK) = Some(Box::new(cancel_after_ten));
+        } else {
+            job.revoked.store(true, Ordering::SeqCst);
+        }
+    }
+    let _one = serial();
+    let d = Demo::new("delete-cancel");
+    let f = d.unlock(&d.folder("Cancel", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let FolderOutcome::Done { item: tree } = f.make_folder(top, "tree".into()) else {
+        panic!("not made")
+    };
+    let files: Vec<String> = (0..60)
+        .map(|i| d.file(&format!("f{i}.bin"), format!("content {i}").as_bytes()))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert_eq!(add(&f, tree, &files), FolderEnd::Done);
+    let mut left = 60;
+    for at_once in [true, false] {
+        if !at_once {
+            *lock(&AT_CHUNK) = Some(Box::new(cancel_after_ten));
+        }
+        let job = started(f.delete(tree, true));
+        if at_once {
+            job.revoke();
+        }
+        let end = finish(&job);
+        *lock(&AT_CHUNK) = None;
+        let went = job.progress().completed as usize;
+        assert!(went == 10 || at_once, "{went} went");
+        let (id, text) = match went {
+            0 => ("MSG-FOLDER-CANCELLED", "Cancelled. Nothing was changed."),
+            _ => (
+                "MSG-FOLDER-DELETE-CANCELLED",
+                "Cancelled. Some items were already deleted. Their recovery copies are kept.",
+            ),
+        };
+        let (id, text) = (id.to_owned(), text.to_owned());
+        assert_eq!(end, FolderEnd::Failed { id, text });
+        left -= went;
+        assert_eq!(rows(&f, tree).len(), left);
+    }
     f.lock();
 }
 
@@ -1211,11 +1325,12 @@ fn probe_fil05_t06_preflight_cost_into_2000_items() {
     f.lock();
 }
 
-/// FIL-05.10, FIL-06 MSG-FOLDER-CANCELLED (C2R3-B): a Save Out stopped while it writes
-/// says MSG-FOLDER-CANCELLED only when the readable file it made is proven gone; when it
-/// cannot be removed (its folder read-only from the moment the file is made), a Cancel and
-/// a lock both end MSG-FOLDER-UNCERTAIN, never the cancelled words, and the file is left
-/// where it was chosen. Counted at a seam, not timed.
+/// FIL-05.10, FIL-06 MSG-FOLDER-CANCELLED (C2R3-B, C2-08): a Save Out stopped while it
+/// writes, by a Cancel, by a full disk or by a lock, leaves nothing, and says its cause only
+/// when the readable file it made is proven gone; when that cannot be removed (its folder
+/// read-only from the moment the file is made), a Cancel and a lock both end
+/// MSG-FOLDER-UNCERTAIN, never the cancelled words. Until it ends the file is there under
+/// its staged name alone, and nothing is at the chosen name. Counted at a seam, not timed.
 #[test]
 fn fil05_t10_a_save_out_whose_copy_stays_says_uncertain() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1227,22 +1342,40 @@ fn fil05_t10_a_save_out_whose_copy_stays_says_uncertain() {
     let out = d.dir.join("saved");
     std::fs::create_dir(&out).unwrap();
     let mode = |m: u32| std::fs::set_permissions(&out, std::fs::Permissions::from_mode(m)).unwrap();
-    // (the stop, whether the copy can go)
-    for (stop, removable) in [("cancel", true), ("cancel", false), ("lock", false)] {
+    // A second link to the copy, as a volume that goes on counting one after the unlink
+    // (FAT32, exFAT): what is left says whether the copy went, not the count.
+    let link = d.dir.join("held-by-a-link");
+    // (the stop, its words once the copy went, or none when the copy cannot go)
+    for (stop, gone) in [
+        ("cancel", Some("MSG-FOLDER-CANCELLED")),
+        ("room", Some("MSG-FOLDER-SPACE")),
+        ("lock", Some("MSG-FOLDER-LOCKED")),
+        ("cancel", None),
+        ("room", None),
+        ("lock", None),
+    ] {
         let f = d.unlock(&path, common::PASSWORD);
         let top = f.top().unwrap();
         if rows(&f, top).is_empty() {
             assert_eq!(add(&f, top, &[&source]), FolderEnd::Done);
         }
         let it = item(&f, top, "report.bin");
-        let (dir, by) = (out.clone(), Arc::clone(&f));
+        let (dir, by, held) = (out.clone(), Arc::clone(&f), link.clone());
+        // Read in the job's thread, asserted here: a panic there would leave the job unended.
+        let made = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::clone(&made);
         *lock(&BEFORE_WRITE) = Some(Box::new(move |job: &Job| {
-            assert!(dir.join("copy.bin").exists(), "the copy is made");
-            if !removable {
+            let names = names_in(&dir);
+            for name in &names {
+                let _ = std::fs::hard_link(dir.join(name), &held);
+            }
+            *lock(&seen) = names;
+            if gone.is_none() {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
             }
             match stop {
                 "cancel" => job.revoked.store(true, Ordering::SeqCst),
+                "room" => *lock(&WRITE_ENDS) = Some(Error::Space),
                 _ => {
                     by.inner.revoke();
                 }
@@ -1251,14 +1384,13 @@ fn fil05_t10_a_save_out_whose_copy_stays_says_uncertain() {
         let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
         let end = finish(&job);
         mode(0o700);
-        let copy = out.join("copy.bin");
-        if removable {
-            assert_eq!(
-                failed_id(end),
-                "MSG-FOLDER-CANCELLED",
-                "{stop}: proven gone"
-            );
-            assert!(!copy.exists(), "{stop}: the copy went");
+        // C2R2-05: the window names the staged file only while its handle finds it there.
+        assert_eq!(job.left_staged(), gone.is_none(), "{stop}: the place named");
+        let (left, made) = (names_in(&out), lock(&made).clone());
+        assert!(made.len() == 1 && is_staged(&made[0]), "{stop}: {made:?}");
+        if let Some(id) = gone {
+            assert_eq!(failed_id(end), id, "{stop}: proven gone");
+            assert!(left.is_empty(), "{stop}: {left:?}");
         } else {
             assert_eq!(
                 end,
@@ -1270,10 +1402,765 @@ fn fil05_t10_a_save_out_whose_copy_stays_says_uncertain() {
                 },
                 "{stop}: not proven gone"
             );
-            assert!(copy.exists(), "{stop}: the copy stays at its chosen place");
-            std::fs::remove_file(&copy).unwrap();
+            assert!(left.len() == 1 && is_staged(&left[0]), "{stop}: {left:?}");
+            std::fs::remove_file(out.join(&left[0])).unwrap();
         }
+        // "room" ends the write once the whole copy is there.
+        let size = std::fs::metadata(&link).unwrap().len();
+        assert_eq!(size, 0, "{stop}: emptied first, as FIL-03.9");
+        std::fs::remove_file(&link).unwrap();
         f.lock();
+    }
+}
+
+/// FIL-05.10 (C2-08): a name that comes to exist while a Save Out writes, a file or an OS
+/// link that points nowhere, is never replaced or followed: the copy goes and the job ends
+/// MSG-FOLDER-EXISTS. A name that another file took right after the copy had it is no
+/// proven save: MSG-FOLDER-UNCERTAIN, and that file stays. Red with a rename that replaces.
+#[test]
+fn fil05_t10_c2_08_a_name_taken_during_a_save_out_is_not_replaced() {
+    let _one = serial();
+    let d = Demo::new("saveout-taken");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", b"ours")]),
+        FolderEnd::Done
+    );
+    let it = item(&f, top, "report.bin");
+    let (out, nowhere) = (d.dir.join("saved"), d.dir.join("nowhere"));
+    std::fs::create_dir(&out).unwrap();
+    for link in [false, true] {
+        let at = out.join("copy.bin");
+        let (by, to) = (at.clone(), nowhere.clone());
+        *lock(&BEFORE_WRITE) = Some(Box::new(move |_: &Job| match link {
+            true => std::os::unix::fs::symlink(to, by).unwrap(),
+            false => std::fs::write(by, b"theirs").unwrap(),
+        }));
+        let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+        assert_eq!(failed_id(finish(&job)), "MSG-FOLDER-EXISTS", "link {link}");
+        assert_eq!(names_in(&out), ["copy.bin"], "link {link}: no staged file");
+        assert!(!nowhere.exists(), "nothing is written through the link");
+        if !link {
+            assert_eq!(std::fs::read(&at).unwrap(), b"theirs");
+        }
+        std::fs::remove_file(&at).unwrap();
+    }
+    let at = out.join("copy.bin");
+    let (by, late) = (at.clone(), d.file("late.bin", b"theirs"));
+    *lock(&AFTER_FILE) = Some(Box::new(move |_: &Job| std::fs::rename(late, by).unwrap()));
+    let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+    assert_eq!(failed_id(finish(&job)), "MSG-FOLDER-UNCERTAIN");
+    assert_eq!(std::fs::read(&at).unwrap(), b"theirs");
+    f.lock();
+}
+
+/// FIL-05.10 (C2-08): a Save Out killed in the middle of a 48 MiB copy leaves nothing at
+/// the name the user chose, only its staged file: 0600, its name saying what it is and
+/// nothing of the file. A later Save Out to that name goes through. The test is its own
+/// child: that process holds its copy past 4 MiB and is killed there, as by a crash.
+#[test]
+fn fil05_t10_c2_08_a_killed_save_out_leaves_nothing_at_the_chosen_name() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    const WHERE: &str = "LARSAL_TEST_SAVE_OUT";
+    const HELD: &str = "held in the middle of its copy";
+    /// Waits for the kill at the first chunk past 4 MiB of the copy.
+    fn hold_midway(job: &Job) {
+        if job.step.load(Ordering::SeqCst) == FolderStep::SavingCopy.code()
+            && job.done.load(Ordering::SeqCst) > 4 << 20
+        {
+            println!("{HELD}");
+            loop {
+                std::thread::park();
+            }
+        }
+        *lock(&AT_CHUNK) = Some(Box::new(hold_midway));
+    }
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
+    let _one = serial();
+    if let Ok(dir) = std::env::var(WHERE) {
+        let dir = Path::new(&dir);
+        let pending = Session::new().folder_unlock(text(dir.join("Out")), typed(common::PASSWORD));
+        let pending = started(pending.unwrap());
+        assert_eq!(finish(&pending), FolderEnd::Done);
+        let f = pending.take_folder().unwrap();
+        let big = item(&f, f.top().unwrap(), "big.bin");
+        *lock(&AT_CHUNK) = Some(Box::new(hold_midway));
+        let end = finish(&started(f.save_out(
+            big,
+            text(dir.join("saved")),
+            "big.bin".into(),
+        )));
+        panic!("not killed: {end:?}");
+    }
+    let d = Demo::new("saveout-kill");
+    let path = d.folder("Out", common::PASSWORD);
+    let f = d.unlock(&path, common::PASSWORD);
+    let big = big_source(&d, "big.bin", 48);
+    assert_eq!(add(&f, f.top().unwrap(), &[&big]), FolderEnd::Done);
+    f.lock();
+    let (out, tmp) = (d.dir.join("saved"), d.dir.join("tmp"));
+    std::fs::create_dir(&out).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("folders::tests::fil05_t10_c2_08_a_killed_save_out_leaves_nothing_at_the_chosen_name")
+        .args(["--nocapture", "--test-threads=1"])
+        .env(WHERE, &*d.dir)
+        .env("TMPDIR", &tmp)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let held = said.any(|l| l.is_ok_and(|l| l.contains(HELD)));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(held, "the child never came to the middle of its copy");
+    let left = names_in(&out);
+    assert!(left.len() == 1 && is_staged(&left[0]), "{left:?}");
+    let part = std::fs::metadata(out.join(&left[0])).unwrap();
+    assert!(
+        part.len() >= 4 << 20 && part.len() < 48 << 20,
+        "{}",
+        part.len()
+    );
+    assert_eq!(part.permissions().mode() & 0o777, 0o600);
+    let f = d.unlock(&path, common::PASSWORD);
+    let it = item(&f, f.top().unwrap(), "big.bin");
+    let job = started(f.save_out(it, text(out.clone()), "big.bin".into()));
+    assert_eq!(finish(&job), FolderEnd::Done);
+    assert!(std::fs::read(out.join("big.bin")).unwrap() == std::fs::read(&big).unwrap());
+    assert_eq!(names_in(&out).len(), 2, "the leftover is left alone");
+    f.lock();
+}
+
+/// Seams for what the volume of a Save Out answers (C1R2-01), off until a test under
+/// `serial()` turns one on: FAT32 and exFAT give every empty file one placeholder inode
+/// until its first byte (18446744073709551608 on Checker 1's FAT32 image), and exFAT
+/// answers 45 (ENOTSUP) to the rename that never replaces. A test can also make a file at
+/// a path while the volume is first asked for that rename, as another program would.
+pub(super) mod volume {
+    use super::{AtomicBool, Mutex, Ordering, OsStr, lock};
+    use larsal_platform::macos::{self, NodeInfo, NodeType};
+    use std::fs::File;
+    use std::io;
+    use std::path::PathBuf;
+
+    pub(crate) static PLACEHOLDER: AtomicBool = AtomicBool::new(false);
+    pub(crate) static NO_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
+    pub(crate) static MEANWHILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    const PLACE: u64 = 18_446_744_073_709_551_608;
+
+    fn ino(size: u64, ino: u64) -> u64 {
+        if size == 0 && PLACEHOLDER.load(Ordering::SeqCst) {
+            PLACE
+        } else {
+            ino
+        }
+    }
+
+    pub(crate) fn info_of(file: &File) -> io::Result<NodeInfo> {
+        let mut info = macos::info_of(file)?;
+        info.ino = ino(info.size, info.ino);
+        Ok(info)
+    }
+
+    pub(crate) fn is_file_in(dir: &File, name: &OsStr, file: &File) -> io::Result<bool> {
+        if !PLACEHOLDER.load(Ordering::SeqCst) {
+            return macos::is_file_in(dir, name, file);
+        }
+        let (there, open) = (macos::info_in(dir, name)?, info_of(file)?);
+        Ok(there.kind == NodeType::File
+            && there.dev == open.dev
+            && ino(there.size, there.ino) == open.ino)
+    }
+
+    pub(crate) fn rename_new_in(
+        from_dir: &File,
+        from: &OsStr,
+        to_dir: &File,
+        to: &OsStr,
+    ) -> io::Result<()> {
+        if let Some(path) = lock(&MEANWHILE).take() {
+            std::fs::write(path, b"theirs")?;
+        }
+        if NO_EXCLUSIVE.load(Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(45));
+        }
+        macos::rename_new_in(from_dir, from, to_dir, to)
+    }
+
+    /// A seam on until this goes, so a failed test leaves it off.
+    pub(crate) struct On(&'static AtomicBool);
+
+    impl On {
+        pub(crate) fn new(seam: &'static AtomicBool) -> Self {
+            seam.store(true, Ordering::SeqCst);
+            Self(seam)
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Runs `stop` once, at a Save Out's check before the second chunk of its copy: the check
+/// comes before each chunk is written (C1R8-02), so the first chunk's bytes are in the copy
+/// by then, and a stop there has bytes to leave behind.
+fn at_copy(stop: impl Fn(&Job) + Send + Sync + 'static) {
+    fn arm(stop: Arc<dyn Fn(&Job) + Send + Sync>) {
+        *lock(&AT_CHUNK) = Some(Box::new(move |job: &Job| {
+            let copying = job.step.load(Ordering::SeqCst) == FolderStep::SavingCopy.code();
+            if copying && job.done.load(Ordering::SeqCst) > common::CHUNK as u64 {
+                stop(job);
+            } else {
+                arm(stop);
+            }
+        }));
+    }
+    arm(Arc::new(stop));
+}
+
+/// The names in `dir` but the ones macOS gives other volumes' extended attributes.
+fn shown_in(dir: &Path) -> Vec<String> {
+    names_in(dir)
+        .into_iter()
+        .filter(|n| !n.starts_with("._"))
+        .collect()
+}
+
+/// `shown_in` with each file's length.
+fn sizes_in(dir: &Path) -> Vec<(String, u64)> {
+    shown_in(dir)
+        .into_iter()
+        .map(|n| {
+            let len = std::fs::metadata(dir.join(&n)).map_or(0, |m| m.len());
+            (n, len)
+        })
+        .collect()
+}
+
+/// FIL-05-T10's cases into `out`, which starts empty and ends so: a whole save, a Cancel
+/// midway, a Cancel before the first byte, and a name another program takes while the
+/// volume is asked for its rename. `direct`: the volume has no rename that never
+/// replaces, so the copy is written at the chosen name itself (C1R2-01).
+fn save_out_cases(f: &FolderSession, it: u64, out: &Path, body: &[u8], direct: bool) {
+    let to = out.to_string_lossy().into_owned();
+    let save = |name: &str| finish(&started(f.save_out(it, to.clone(), name.into())));
+    // The copy at the stop: one file, under its staged name or (direct) the chosen one,
+    // holding the first chunk.
+    let copy_at_stop = |seen: &[(String, u64)]| {
+        seen.len() == 1
+            && (seen[0].0 == "copy.bin") == direct
+            && (direct || is_staged(&seen[0].0))
+            && seen[0].1 == common::CHUNK as u64
+    };
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let (dir, at) = (out.to_owned(), Arc::clone(&seen));
+    at_copy(move |_| *lock(&at) = sizes_in(&dir));
+    assert_eq!(save("copy.bin"), FolderEnd::Done, "{}", out.display());
+    assert_eq!(std::fs::read(out.join("copy.bin")).unwrap(), body);
+    assert_eq!(shown_in(out), ["copy.bin"]);
+    let written = lock(&seen).clone();
+    assert!(copy_at_stop(&written[..]), "while written: {written:?}");
+    std::fs::remove_file(out.join("copy.bin")).unwrap();
+    let (dir, at) = (out.to_owned(), Arc::clone(&seen));
+    at_copy(move |job| {
+        *lock(&at) = sizes_in(&dir);
+        job.revoked.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(failed_id(save("copy.bin")), "MSG-FOLDER-CANCELLED");
+    assert!(lock(&AT_CHUNK).take().is_none(), "stopped midway");
+    let stopped = lock(&seen).clone();
+    assert!(
+        copy_at_stop(&stopped[..]),
+        "bytes in the copy at the Cancel: {stopped:?}"
+    );
+    assert_eq!(shown_in(out), Vec::<String>::new(), "a Cancel midway");
+    *lock(&BEFORE_WRITE) = Some(Box::new(|job: &Job| {
+        job.revoked.store(true, Ordering::SeqCst)
+    }));
+    assert_eq!(failed_id(save("copy.bin")), "MSG-FOLDER-CANCELLED");
+    assert_eq!(
+        shown_in(out),
+        Vec::<String>::new(),
+        "a Cancel before the first byte"
+    );
+    *lock(&volume::MEANWHILE) = Some(out.join("copy.bin"));
+    assert_eq!(failed_id(save("copy.bin")), "MSG-FOLDER-EXISTS");
+    assert!(lock(&volume::MEANWHILE).take().is_none());
+    assert_eq!(std::fs::read(out.join("copy.bin")).unwrap(), b"theirs");
+    assert_eq!(shown_in(out), ["copy.bin"], "a name taken meanwhile");
+    std::fs::remove_file(out.join("copy.bin")).unwrap();
+}
+
+/// FIL-05.10 (C1R2-01): on a volume whose empty file has a placeholder identity until its
+/// first byte (FAT32 and exFAT; a seam here), Save Out's cases end as on any volume: the
+/// copy is judged by its open handle at each look. Red when it is judged by the identity
+/// it had while empty (round 2): a whole save then ends MSG-FOLDER-UNCERTAIN.
+#[test]
+fn fil05_t10_c1r2_01_an_identity_that_changes_at_the_first_byte() {
+    let _one = serial();
+    let _seam = volume::On::new(&volume::PLACEHOLDER);
+    let d = Demo::new("saveout-placeholder");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, 6);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let out = d.dir.join("saved");
+    std::fs::create_dir(&out).unwrap();
+    save_out_cases(&f, item(&f, top, "report.bin"), &out, &body, false);
+    f.lock();
+}
+
+/// FIL-05.10 (C1R2-01): on a volume that answers 45 to the rename that never replaces
+/// (exFAT; a seam here), Save Out makes its copy at the chosen name itself, made new, so a
+/// file another program put there is never replaced, and a stop leaves nothing there. Red
+/// when that answer ends the save (round 2: MSG-FOLDER-IO).
+#[test]
+fn fil05_t10_c1r2_01_a_volume_without_the_rename_that_never_replaces() {
+    let _one = serial();
+    let _seam = volume::On::new(&volume::NO_EXCLUSIVE);
+    let d = Demo::new("saveout-noexcl");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, 7);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let out = d.dir.join("saved");
+    std::fs::create_dir(&out).unwrap();
+    save_out_cases(&f, item(&f, top, "report.bin"), &out, &body, true);
+    f.lock();
+}
+
+/// FIL-05.10 (C2R2-01, C2R2-05): a stop empties the copy through its open handle first,
+/// wherever it is now, and removes a name only while the handle finds the copy there. A
+/// copy another program moved away midway is emptied where it went, and a file that
+/// program then put at the staged name stays; the job ends MSG-FOLDER-UNCERTAIN, and the
+/// window is told the copy is not under its staged name. Red when the copy is emptied only
+/// while the staged name holds it (round 2), or a name goes without that look.
+#[test]
+fn fil05_t10_c2r2_01_a_stop_empties_the_copy_wherever_it_went() {
+    let _one = serial();
+    let d = Demo::new("saveout-moved");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, 8);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let it = item(&f, top, "report.bin");
+    let out = d.dir.join("saved");
+    std::fs::create_dir(&out).unwrap();
+    for theirs in [false, true] {
+        let dir = out.clone();
+        let staged = Arc::new(StdMutex::new((String::new(), 0)));
+        let kept = Arc::clone(&staged);
+        at_copy(move |job| {
+            let name = names_in(&dir)
+                .into_iter()
+                .find(|n| is_staged(n))
+                .unwrap_or_default();
+            let _ = std::fs::rename(dir.join(&name), dir.join("moved.bin"));
+            let len = std::fs::metadata(dir.join("moved.bin")).map_or(0, |m| m.len());
+            if theirs {
+                let _ = std::fs::write(dir.join(&name), b"theirs");
+            }
+            *lock(&kept) = (name, len);
+            job.revoked.store(true, Ordering::SeqCst);
+        });
+        let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+        assert_eq!(
+            failed_id(finish(&job)),
+            "MSG-FOLDER-UNCERTAIN",
+            "theirs {theirs}"
+        );
+        let (staged, len) = lock(&staged).clone();
+        assert!(is_staged(&staged), "{staged:?}");
+        assert_eq!(
+            len,
+            common::CHUNK as u64,
+            "theirs {theirs}: bytes in it when moved"
+        );
+        let moved = std::fs::metadata(out.join("moved.bin")).unwrap().len();
+        assert_eq!(moved, 0, "theirs {theirs}: emptied where it went");
+        assert!(!job.left_staged(), "theirs {theirs}: no place named");
+        if theirs {
+            assert_eq!(std::fs::read(out.join(&staged)).unwrap(), b"theirs");
+            std::fs::remove_file(out.join(&staged)).unwrap();
+        }
+        assert_eq!(names_in(&out), ["moved.bin"], "theirs {theirs}");
+        std::fs::remove_file(out.join("moved.bin")).unwrap();
+    }
+    f.lock();
+}
+
+/// FIL-05.10 (C2R2-01) where every empty file has one placeholder identity (FAT32 and
+/// exFAT; a seam here): another program moves the copy away midway and leaves an empty file
+/// of its own at the staged name. The stop looks at that name before it empties the copy,
+/// while the copy's identity is still its own, so that empty file stays, and the moved
+/// copy is emptied. Red when the name is looked at only after the emptying: both files then
+/// have the placeholder, and the other program's file goes.
+#[test]
+fn fil05_t10_c2r2_01_a_stop_leaves_an_empty_file_of_theirs() {
+    let _one = serial();
+    let _seam = volume::On::new(&volume::PLACEHOLDER);
+    let d = Demo::new("saveout-theirs-empty");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, 11);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let it = item(&f, top, "report.bin");
+    let out = d.dir.join("saved");
+    std::fs::create_dir(&out).unwrap();
+    let (dir, staged) = (out.clone(), Arc::new(StdMutex::new(String::new())));
+    let kept = Arc::clone(&staged);
+    at_copy(move |job| {
+        let name = names_in(&dir)
+            .into_iter()
+            .find(|n| is_staged(n))
+            .unwrap_or_default();
+        let _ = std::fs::rename(dir.join(&name), dir.join("moved.bin"));
+        let _ = std::fs::write(dir.join(&name), b"");
+        *lock(&kept) = name;
+        job.revoked.store(true, Ordering::SeqCst);
+    });
+    let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+    assert_eq!(failed_id(finish(&job)), "MSG-FOLDER-UNCERTAIN");
+    let staged = lock(&staged).clone();
+    assert!(is_staged(&staged), "{staged:?}");
+    let len = |name: &str| std::fs::metadata(out.join(name)).map(|m| m.len()).ok();
+    assert_eq!(len("moved.bin"), Some(0), "emptied where it went");
+    assert_eq!(len(&staged), Some(0), "their empty file stays");
+    assert!(!job.left_staged(), "no place named");
+    f.lock();
+}
+
+/// A demo folder holding report.bin (three chunks), unlocked, with an empty folder `saved`
+/// for Save Out's copies: the folder, report.bin's item number and that folder.
+fn one_to_save(d: &Demo, seed: u8) -> (Arc<FolderSession>, u64, PathBuf) {
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, seed);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let it = item(&f, top, "report.bin");
+    let out = d.dir.join("saved");
+    std::fs::create_dir(&out).unwrap();
+    (f, it, out)
+}
+
+/// FIL-05.10 (C1R3-06): a stop's look after the emptying decides too. Between the look
+/// before it and the one after, another program moves the copy away and puts a file of its
+/// own at the staged name: that file stays, the copy is emptied where it went, and the stop
+/// ends MSG-FOLDER-UNCERTAIN with no place named. Red when the name goes on the first look
+/// alone (A8: their file goes, MSG-FOLDER-CANCELLED).
+#[test]
+fn fil05_t10_c1r3_06_a_name_swapped_between_the_stops_two_looks_stays() {
+    let _one = serial();
+    let d = Demo::new("saveout-between-looks");
+    let (f, it, out) = one_to_save(&d, 12);
+    let (dir, staged) = (out.clone(), Arc::new(StdMutex::new(String::new())));
+    let kept = Arc::clone(&staged);
+    at_copy(|job| job.revoked.store(true, Ordering::SeqCst));
+    *lock(&BETWEEN_LOOKS) = Some(Box::new(move |_: &Job| {
+        let name = names_in(&dir)
+            .into_iter()
+            .find(|n| is_staged(n))
+            .unwrap_or_default();
+        let _ = std::fs::rename(dir.join(&name), dir.join("moved.bin"));
+        let _ = std::fs::write(dir.join(&name), b"theirs");
+        *lock(&kept) = name;
+    }));
+    let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+    assert_eq!(failed_id(finish(&job)), "MSG-FOLDER-UNCERTAIN");
+    assert!(
+        lock(&BETWEEN_LOOKS).take().is_none(),
+        "the stop looked twice"
+    );
+    let staged = lock(&staged).clone();
+    assert!(is_staged(&staged), "{staged:?}");
+    assert_eq!(
+        std::fs::read(out.join(&staged)).unwrap(),
+        b"theirs",
+        "their file stays"
+    );
+    let moved = std::fs::metadata(out.join("moved.bin")).unwrap().len();
+    assert_eq!(moved, 0, "the copy emptied where it went");
+    assert!(!job.left_staged(), "no place named");
+    f.lock();
+}
+
+/// FIL-05.10 (C1R3-06): a copy whose staged name another program removed before a Cancel
+/// has no name left, so it is gone once the stop empties it: nothing is left, no place is
+/// named, and the Cancel gives its own words. Red when a copy with no name left is not
+/// taken as gone (A12: MSG-FOLDER-UNCERTAIN).
+#[test]
+fn fil05_t10_c1r3_06_a_cancel_after_the_copys_name_went_says_cancelled() {
+    let _one = serial();
+    let d = Demo::new("saveout-name-went");
+    let (f, it, out) = one_to_save(&d, 13);
+    let dir = out.clone();
+    at_copy(move |job| {
+        for name in names_in(&dir).into_iter().filter(|n| is_staged(n)) {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        job.revoked.store(true, Ordering::SeqCst);
+    });
+    let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
+    assert_eq!(failed_id(finish(&job)), "MSG-FOLDER-CANCELLED");
+    assert!(lock(&AT_CHUNK).take().is_none(), "stopped midway");
+    assert_eq!(names_in(&out), Vec::<String>::new(), "nothing left");
+    assert!(!job.left_staged(), "no place named");
+    f.lock();
+}
+
+/// FIL-05-T10 on real volumes (C1R2-01). `LARSAL_TEST_VOLUMES` names a folder with private
+/// disk images mounted in it as `fat32`, `exfat` and `hfs`, attached as larsal-files'
+/// volume tests say (`hdiutil attach -nobrowse -noverify -noautoopen -mountpoint`). Save
+/// Out's cases into each: FAT32's empty file has a placeholder identity, exFAT has no
+/// rename that never replaces.
+fn save_out_on_volumes(base: &Path) {
+    let d = Demo::new("saveout-volumes");
+    let f = d.unlock(&d.folder("Out", common::PASSWORD), common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 3, 9);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    let it = item(&f, top, "report.bin");
+    for (volume, direct) in [("fat32", false), ("exfat", true), ("hfs", false)] {
+        let mount = base.join(volume);
+        assert!(mount.is_dir(), "no volume at {}", mount.display());
+        let out = mount.join(format!("saveout-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        save_out_cases(&f, it, &out, &body, direct);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    f.lock();
+}
+
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES, a folder holding mounted private disk images fat32, exfat and hfs; the default run proves these rules through the volume seams above"]
+fn fil05_t10_save_out_on_real_volumes() {
+    let _one = serial();
+    let base = std::env::var_os("LARSAL_TEST_VOLUMES").expect("LARSAL_TEST_VOLUMES is not set");
+    save_out_on_volumes(Path::new(&base));
+}
+
+#[test]
+fn fil05_t10_a_set_volume_folder_runs_or_fails_loudly() {
+    let _one = serial();
+    if let Some(base) = std::env::var_os("LARSAL_TEST_VOLUMES") {
+        save_out_on_volumes(Path::new(&base));
+        read_only_on_volumes(Path::new(&base));
+        a_record_waits_on_fat32(Path::new(&base));
+    }
+}
+
+/// R4-4 (C1R3-04): the unlock says what the engine found, no test flag set. A folder copied
+/// onto FAT32 while an add of the original holds its first chunk, so with that add's record
+/// in this Mac's store: the copy's unlock finds the record to resume and a disk without a
+/// real swap, so the record waits and the unlock ends MSG-FOLDER-READ-ONLY; the copy opens
+/// and reads. Red when the bridge does not read the engine's `read_only` (C9).
+fn a_record_waits_on_fat32(base: &Path) {
+    let d = Demo::new("record-on-fat32");
+    let path = d.folder("Waits", common::PASSWORD);
+    let f = d.unlock(&path, common::PASSWORD);
+    let top = f.top().unwrap();
+    assert_eq!(add(&f, top, &[&d.file("a.txt", b"kept")]), FolderEnd::Done);
+    let source = d.file("one.bin", &common::demo_bytes(common::CHUNK * 3, 14));
+    let (entered, release) = hold(&AT_CHUNK);
+    let adding = started(f.add(top, vec![source], false));
+    entered.wait();
+    let at = base
+        .join("fat32")
+        .join(format!("waits-{}", std::process::id()));
+    copy_tree(Path::new(&path), &at);
+    // C1R4-02: the copy goes when this ends, a red run too.
+    let _gone = Gone(at.clone());
+    let job = started(
+        d.s.folder_unlock(at.to_string_lossy().into_owned(), typed(common::PASSWORD))
+            .unwrap(),
+    );
+    let end = finish(&job);
+    // Asserted once released, so a red run never leaves the add held for the other tests.
+    release.wait();
+    let added = finish(&adding);
+    let copy = job.take_folder();
+    assert_eq!(failed_id(end), "MSG-FOLDER-READ-ONLY");
+    assert_eq!(added, FolderEnd::Done, "the add of the original ends");
+    let copy = copy.expect("the copy opens");
+    let it = item(&copy, copy.top().unwrap(), "a.txt");
+    let read = started(copy.save_out(it, d.dir.to_string_lossy().into_owned(), "read.txt".into()));
+    assert_eq!(finish(&read), FolderEnd::Done, "it reads");
+    assert_eq!(std::fs::read(d.dir.join("read.txt")).unwrap(), b"kept");
+    copy.lock();
+    f.lock();
+}
+
+/// A folder that goes when this is dropped, also when a test fails (C1R4-02).
+struct Gone(std::path::PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES, a folder holding a mounted private FAT32 disk image fat32; the default run sets READ_ONLY for the bridge's words"]
+fn r4_4_an_unlock_on_fat32_says_read_only_by_the_engines_answer() {
+    let _one = serial();
+    let base = std::env::var_os("LARSAL_TEST_VOLUMES").expect("LARSAL_TEST_VOLUMES is not set");
+    a_record_waits_on_fat32(Path::new(&base));
+}
+
+/// R3-4 (C1R2-05, LD-1323): an unlock whose resume waits because the folder's disk has no
+/// real swap opens the folder and says MSG-FOLDER-READ-ONLY in its proposed words.
+#[test]
+fn r3_4_an_unlock_says_a_disk_without_a_real_swap() {
+    let _one = serial();
+    let d = Demo::new("read-only");
+    let path = d.folder("Kept", common::PASSWORD);
+    let typed = FolderTyped::new();
+    typed.set(FolderSlot::Password, common::PASSWORD.to_owned());
+    READ_ONLY.store(true, Ordering::SeqCst);
+    let job = started(d.s.folder_unlock(path, typed).unwrap());
+    let end = finish(&job);
+    READ_ONLY.store(false, Ordering::SeqCst);
+    assert_eq!(
+        end,
+        FolderEnd::Failed {
+            id: "MSG-FOLDER-READ-ONLY".into(),
+            text:
+                "This disk cannot replace a file in one safe step, so Larsal does not change this \
+                   encrypted folder here. Its files can still be read."
+                    .into()
+        }
+    );
+    let f = job.take_folder().expect("the folder opens");
+    assert!(f.top().is_ok() && !f.locked());
+    f.lock();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let (from, to) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+/// R3-4 (C1R2-05, LD-1323) on real volumes: a folder copied onto FAT32 (its swap answers 0
+/// and replaces the second name), exFAT and HFS+ (45) opens, lists and reads; add, new
+/// folder, rename, move and both deletes are refused with MSG-FOLDER-READ-ONLY, and every
+/// byte stays. Round 2 lost the user's bytes on FAT32 here. The changes come before the
+/// read, so round 2's head goes red at a change, not at its Save Out (C1R2-01). On FAT32
+/// and exFAT macOS keeps a file's extended attributes in a "._" file beside it, and the
+/// folder lists each such name as a row it cannot open, as it lists any name that is not
+/// its own; a folder whose node holds one lists so too, and takes no change on any disk,
+/// so the tree delete is asked where the subfolder lists as a folder (always on HFS+).
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES, a folder holding mounted private disk images fat32, exfat and hfs; the default run proves these rules through larsal-folders' swap seam"]
+fn r3_4_a_folder_on_a_volume_without_a_real_swap_takes_no_change() {
+    let _one = serial();
+    let base = std::env::var_os("LARSAL_TEST_VOLUMES").expect("LARSAL_TEST_VOLUMES is not set");
+    read_only_on_volumes(Path::new(&base));
+}
+
+fn read_only_on_volumes(base: &Path) {
+    let d = Demo::new("read-only-volumes");
+    let path = d.folder("Kept", common::PASSWORD);
+    let f = d.unlock(&path, common::PASSWORD);
+    let top = f.top().unwrap();
+    let body = common::demo_bytes(common::CHUNK * 2, 5);
+    assert_eq!(
+        add(&f, top, &[&d.file("report.bin", &body)]),
+        FolderEnd::Done
+    );
+    assert!(matches!(
+        f.make_folder(top, "Albums".into()),
+        FolderOutcome::Done { .. }
+    ));
+    f.lock();
+    let more = d.file("more.bin", b"more");
+    let refused = |o: FolderOutcome| matches!(o, FolderOutcome::Failed { id, .. } if id == "MSG-FOLDER-READ-ONLY");
+    for volume in ["fat32", "exfat", "hfs"] {
+        let at = base
+            .join(volume)
+            .join(format!("kept-{}", std::process::id()));
+        copy_tree(Path::new(&path), &at);
+        let before = common::raw_tree(&at);
+        let f = d.unlock(&at.to_string_lossy(), common::PASSWORD);
+        let top = f.top().unwrap();
+        let listed = rows(&f, top);
+        println!("{volume}: {listed:?}");
+        let named: Vec<_> = listed.iter().filter(|r| !r.0.is_empty()).collect();
+        assert_eq!(named.len(), 2, "{volume}: it lists");
+        assert_eq!(
+            (named[1].0.as_str(), named[1].1, named[1].2),
+            ("report.bin", FolderKind::File, Some(body.len() as u64)),
+            "{volume}: it lists"
+        );
+        assert_eq!(named[0].0, "Albums", "{volume}: it lists");
+        let a_folder = named[0].1 == FolderKind::Folder;
+        assert!(a_folder || volume != "hfs", "{volume}: it lists");
+        let (it, albums) = (item(&f, top, "report.bin"), item(&f, top, "Albums"));
+        assert!(
+            refused(f.make_folder(top, "New".into())),
+            "{volume}: new folder"
+        );
+        assert!(
+            refused(f.rename(it, top, "renamed.bin".into())),
+            "{volume}: rename"
+        );
+        assert!(
+            refused(f.rename(it, albums, "report.bin".into())),
+            "{volume}: move"
+        );
+        let mut ends = vec![
+            add(&f, top, &[&more]),
+            finish(&started(f.delete(it, false))),
+        ];
+        if a_folder {
+            ends.push(finish(&started(f.delete(albums, true))));
+        }
+        for (i, end) in ends.into_iter().enumerate() {
+            assert_eq!(
+                failed_id(end),
+                "MSG-FOLDER-READ-ONLY",
+                "{volume}: change {i}"
+            );
+        }
+        let out = format!("read-{volume}.bin");
+        let job = started(f.save_out(it, d.dir.to_string_lossy().into_owned(), out.clone()));
+        assert_eq!(finish(&job), FolderEnd::Done, "{volume}: it reads");
+        assert_eq!(std::fs::read(d.dir.join(&out)).unwrap(), body, "{volume}");
+        assert_eq!(rows(&f, top), listed, "{volume}: it still lists");
+        f.lock();
+        assert_eq!(common::raw_tree(&at), before, "{volume}: every byte stays");
+        std::fs::remove_dir_all(&at).unwrap();
     }
 }
 
@@ -1561,7 +2448,7 @@ fn fil05_t10_t14_a_lock_stopped_save_out_whose_copy_went_says_locked() {
     let job = started(f.save_out(it, out.to_string_lossy().into_owned(), "copy.bin".into()));
     let end = finish(&job);
     assert_eq!(failed_id(end), "MSG-FOLDER-LOCKED");
-    assert!(!out.join("copy.bin").exists(), "the copy went");
+    assert!(names_in(&out).is_empty(), "the copy went");
     f.lock();
 }
 
@@ -1696,6 +2583,37 @@ fn fil05_t14_quit_waits_for_a_pending_unlock_in_its_key_derivation() {
         folders_wait_wiped(0),
         "nothing left to wait for once it ended"
     );
+}
+
+/// FIL-05.14 (C2-11): the bridge hands an unlock's record resume the job's control: with a
+/// change of the same folder held in its first chunk, so with its record in the store, Lock
+/// All at the resume's first look ends the unlock there, MSG-FOLDER-CANCELLED with no
+/// folder open. Red when a resume asks nothing.
+#[test]
+fn fil05_t14_c2_11_a_lock_ends_an_unlock_at_its_records() {
+    let _one = serial();
+    let d = Demo::new("resume-lock");
+    let path = d.folder("Resume", common::PASSWORD);
+    let f = d.unlock(&path, common::PASSWORD);
+    let source = d.file("one.bin", &common::demo_bytes(common::CHUNK * 3, 1));
+    let (entered, release) = hold(&AT_CHUNK);
+    let adding = started(f.add(f.top().unwrap(), vec![source], false));
+    entered.wait();
+    let session = Arc::clone(&d.s);
+    // The first call ends the key derivation, the second is the resume's first look.
+    *lock(&AT_CHUNK) = Some(Box::new(move |_: &Job| {
+        *lock(&AT_CHUNK) = Some(Box::new(move |_: &Job| session.folders_lock_all()));
+    }));
+    let end = finish(&started(
+        d.s.folder_unlock(path, typed(common::PASSWORD)).unwrap(),
+    ));
+    let asked = lock(&AT_CHUNK).take().is_none();
+    release.wait();
+    let added = finish(&adding);
+    assert!(asked, "the resume asked the unlock's control");
+    assert_eq!(failed_id(end), "MSG-FOLDER-CANCELLED");
+    assert_ne!(added, FolderEnd::Done, "the lock stopped the change too");
+    assert_eq!(folders_open(), 0, "no folder open");
 }
 
 /// FIL-05.14 (C1R5-03): two Lock Alls over one held unlock count it once: once it ends,
@@ -2047,25 +2965,28 @@ fn fil05_t14_c1r8_08_a_key_wipe_never_waits_for_a_tidy() {
     assert!(staging(&path).is_empty(), "the tidy ran once let go");
 }
 
-/// FIL-05.10, FIL-05.14 (C1R8-04, C1R8-09): the bridge makes no sync or flush of its own.
-/// Save Out's sync is the crate's `save_to`, asked under the job's turn; any line of
-/// folders.rs outside its tests that holds `sync_all(`, `sync_data(` or `flush(` is red.
+/// FIL-05.10, FIL-05.14 (C1R8-04, C1R8-09): the bridge syncs no bytes of its own. Save
+/// Out's sync is the crate's `save_to`, asked under the job's turn; any line of folders.rs
+/// outside its tests that holds `sync_all(`, `sync_data(` or `flush(` is red, but the one
+/// that makes the whole copy's name durable after that commit (C2-08), which no answer hangs on.
 #[test]
 fn fil05_t10_c1r8_09_the_bridge_makes_no_sync_of_its_own() {
     let text = include_str!("../folders.rs");
-    let found: Vec<String> = text
+    let found: Vec<&str> = text
         .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim_start().starts_with("//"))
-        .filter(|(_, l)| {
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
             ["sync_all(", "sync_data(", "flush("]
                 .iter()
                 .any(|p| l.contains(p))
         })
-        .map(|(i, l)| format!("folders.rs:{} {}", i + 1, l.trim()))
         .collect();
-    assert!(
-        found.is_empty(),
-        "a sync or flush in the bridge: {found:#?}"
+    assert_eq!(
+        found,
+        ["let _ = dir.sync_all();"],
+        "a sync or flush in the bridge"
     );
 }
+
+mod rt;

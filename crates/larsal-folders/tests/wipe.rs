@@ -349,7 +349,7 @@ fn write_success(c: &Ctx) {
             .unwrap();
         v.read_to(&n, &mut io::sink(), &mut |_, _| true).unwrap();
         let base = v.capture(&n, &mut |_, _| true).unwrap().digest();
-        v.delete_file(&n, &base).unwrap();
+        v.delete_file(&n, &base, &mut |_, _| true).unwrap();
     }
     v.lock();
 }
@@ -446,7 +446,7 @@ fn update_and_rename_and_delete(c: &Ctx) {
         .create_file(&dir, "E23name-inner", &mut plain(10), 10, &mut |_, _| true)
         .unwrap();
     let _ = inner;
-    v.delete_tree(&dir).unwrap();
+    v.delete_tree(&dir, &mut |_, _| true).unwrap();
     let rows = v.recovery_items().unwrap();
     assert!(rows.iter().any(|r| r.name.is_some()));
     for row in &rows {
@@ -462,7 +462,7 @@ fn update_and_rename_and_delete(c: &Ctx) {
         }
     }
     let base = v.capture(&moved, &mut |_, _| true).unwrap().digest();
-    v.delete_file(&moved, &base).unwrap();
+    v.delete_file(&moved, &base, &mut |_, _| true).unwrap();
     // Whatever kept versions are left stay as they are for the next ending.
     v.lock();
 }

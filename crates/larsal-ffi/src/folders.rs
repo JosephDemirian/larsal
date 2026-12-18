@@ -74,7 +74,11 @@
 //! on: a folder's dir.c9r holding the record's ID, or a version's or a backup's bytes the
 //! record's. A name (a plain name, a name.c9s) proves nothing, so a node with no such byte
 //! (an empty folder, a shortened folder holding only its name.c9s, a made home before the
-//! object moved in) is never moved into, out of or to staging, nor removed. A resume never
+//! object moved in) is never moved into, out of or to staging, nor removed. A folder
+//! delete's content folder is no node: its path comes from the record's ID, which no other
+//! folder has, and a resume removes it there by rmdir, which acts only when it is empty,
+//! after its backup, if there, is proven by its bytes; the first-level folder above it
+//! stays, emptied or not, as every Larsal write leaves it (F-1264). A resume never
 //! moves a move's nodes: the record ends Done when the target holds its proven object and
 //! no node is at the source; Aborted when the target place holds no node at all and the
 //! source still holds the proven object (the move never ran; a one-step file move, which
@@ -83,9 +87,18 @@
 //! move cut after its object moved included (its emptied old node stays in the tree). After
 //! a Done, an emptied old node in the staging folder stays too (Uncertain). A three-step
 //! file move (a shortened name at either end) proves its file by the digest its record
-//! holds. Only a crash leaves a record unfinished, and a lock that stops an unlock's resume
-//! leaves the crash records it had not ended; the next unlock ends them (FIL-06.7). These
-//! loops under one turn ask before each step: each store
+//! holds. A crash, or a stop whose Aborted seal fails (that stop puts nothing back and
+//! answers Uncertain), leaves a record unfinished; the next unlock ends it (FIL-06.7). An
+//! unlock's record resume runs inside the unlock, before the folder is returned, and asks
+//! the unlock's control before each record and after each block of 1 MiB it reads: a lock or
+//! a Cancel ends it there, the folder's keys go at once, and the record in hand and those
+//! after it wait for the next unlock (C2-11). Only the key derivation before it, one scrypt
+//! call, runs to its end. Storage decides how long a file is and can let it grow while it is
+//! read, so no loop here ends only at a file's end (C2-01): a whole-file hash, comparison or
+//! copy stops as soon as more came than the length the file had when it was opened, and a
+//! resume reads only an object with the length of one of the record's own copies, or, to
+//! order a stopped Keep Both, the version at the user's name up to 1 GiB. These loops under
+//! one turn ask before each step: each store
 //! call; each chunk of a write; each block of 1 MiB of a whole-file hash or comparison;
 //! each entry of a folder's names (the collision scan of a create, a new folder, a rename or a
 //! move; the add's preflight and Keep Both); each name of the add's preflight batch, as many as
@@ -101,12 +114,10 @@
 //! resume's look at what a record's staging folder holds), 9 (an entry's own marker names,
 //! a record's own files), 3 (the backup checks, and a cleanup step's proof of a folder's
 //! whole listing: one past the at most 2 inner names it recorded) or 1 (a new folder's
-//! emptiness check); and the record resume of an unlock, which asks before each record, so
-//! a stop leaves the records after it for the next unlock (one record's resume, a 4 MiB
-//! create stopped after its stage, measured 2026-12-05 14:19:45 to 14:19:46 +03, load 12.11
-//! 8.55 7.29, on the charger at 100% and charged, powermode 0: 14.49, 13.18 and 12.81 ms),
-//! and which runs only inside `Vault::unlock`, before the folder is returned, so no lock of
-//! the app can reach it. What a call collects under its turn as the user chose it or as
+//! emptiness check). One record's resume, a 4 MiB create stopped after its stage, took
+//! 14.49, 13.18 and 12.81 ms (measured 2026-12-05 14:19:45 to 14:19:46 +03, load 12.11 8.55
+//! 7.29, on the charger at 100% and charged, powermode 0). What a call collects under its
+//! turn as the user chose it or as
 //! large as the vault is, is held from before the turn and freed after the turn ends, so a
 //! wipe never waits for that free: the add preflight's folded names (the folder's, then
 //! each free chosen name) and its answers; the ID walk's IDs found and folders still to
@@ -196,8 +207,8 @@
 //! job ends, so until the keys it made or is making and its password copy are gone,
 //! whatever its end (MSG-FOLDER-CANCELLED, a failure, or a folder that opened and was then
 //! locked, whose own wipe counts as well), and the end of a job no lock counted gives up no
-//! count; a revoked job's key derivation (one scrypt call) and its record resume run to
-//! their end first. Quit (MainWindowModel.quit, macos/Larsal/MainWindowModel.swift:323-326)
+//! count; a revoked job's key derivation (one scrypt call) runs to its end first, and its
+//! record resume to its next block. Quit (MainWindowModel.quit, macos/Larsal/MainWindowModel.swift:323-326)
 //! runs Lock All, then waits on the screen thread for every counted wipe and pending job,
 //! at most 2 s (`foldersWaitWiped(ms: 2_000)`), then goes on. Measured through the bridge
 //! this round (printed, not asserted): with the preflight of a big drop on another thread
@@ -220,7 +231,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -228,7 +238,12 @@ use std::time::{Duration, Instant};
 
 use larsal_crypto::secret::SecretString;
 use larsal_folders::{Entry, Error, Kind, MAX_RANGE, Node, Opened, Phase, Stores, Vault};
-use larsal_platform::macos::{create_in, info_in, info_of, open_dir, remove_in};
+use larsal_platform::macos::{create_in, info_in, open_dir, remove_in};
+#[cfg(not(test))]
+use larsal_platform::macos::{info_of, is_file_in, rename_new_in};
+use std::io::ErrorKind;
+#[cfg(test)]
+use tests::volume::{info_of, is_file_in, rename_new_in};
 
 use crate::session::{LarsalError, Session};
 use crate::views::{find, parse_id};
@@ -248,6 +263,11 @@ const MAX_ROWS: u32 = 256;
 const PAGE: usize = 256;
 /// The bytes the kind of an opened file is read from.
 const SNIFF: usize = 4096;
+/// How the staged name of a Save Out begins (FIL-05.10): it says what a kill left.
+const INCOMPLETE: &str = ".larsal-incomplete-";
+/// macOS's ENOTSUP (sys/errno.h): exFAT's answer to the rename that never replaces
+/// (C1R2-01). The standard library gives it no kind of its own.
+const ENOTSUP: i32 = 45;
 
 /// MSG-FOLDER-REPEAT.
 pub const REPEAT: &str = "The passwords do not match.";
@@ -384,7 +404,7 @@ pub struct FolderProgress {
     pub done: u64,
     /// Bytes of this phase, 0 when unknown.
     pub total: u64,
-    /// Files of a batch already added.
+    /// Files of a batch already added, or items a delete already removed.
     pub completed: u32,
     /// The end, once there is one.
     pub end: Option<FolderEnd>,
@@ -528,6 +548,12 @@ impl FolderJob {
     pub fn view(&self) -> Option<u64> {
         *lock(&self.job.view)
     }
+
+    /// C2R2-05: a Save Out that ended MSG-FOLDER-UNCERTAIN left its file under its staged
+    /// name, as its open handle found it at the end; the window names that place only then.
+    pub fn left_staged(&self) -> bool {
+        self.job.left.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -541,6 +567,7 @@ struct Job {
     end: Mutex<Option<FolderEnd>>,
     folder: Mutex<Option<Arc<FolderSession>>>,
     view: Mutex<Option<u64>>,
+    left: AtomicBool,
 }
 
 impl Job {
@@ -566,7 +593,8 @@ impl Job {
     /// The crate's progress call after each chunk: false stops at that safe point.
     fn control(&self, phase: Phase, bytes: u64) -> bool {
         let step = match phase {
-            Phase::Kdf => FolderStep::of(self.step.load(Ordering::SeqCst)),
+            Phase::Kdf | Phase::Resume => FolderStep::of(self.step.load(Ordering::SeqCst)),
+            Phase::Delete => FolderStep::Deleting,
             Phase::Capture => FolderStep::Preparing,
             Phase::Validate => FolderStep::Checking,
             Phase::Write => FolderStep::SavingCopy,
@@ -575,7 +603,12 @@ impl Job {
         if self.step.load(Ordering::SeqCst) != step.code() {
             self.step.store(step.code(), Ordering::SeqCst);
         }
-        self.done.store(bytes, Ordering::SeqCst);
+        match phase {
+            // Counts, not bytes: the records asked about, the items already gone.
+            Phase::Resume => {}
+            Phase::Delete => self.completed.store(bytes, Ordering::SeqCst),
+            _ => self.done.store(bytes, Ordering::SeqCst),
+        }
         #[cfg(test)]
         if bytes > 0 {
             let hook = lock(&AT_CHUNK).take();
@@ -609,7 +642,8 @@ struct Pending {
     counted: bool,
 }
 
-/// Test-only: runs once in an add, after a file of the batch is in.
+/// Test-only: runs once in an add, after a file of the batch is in, or in a Save Out, once
+/// its copy has the chosen name.
 #[cfg(test)]
 type Hook = Box<dyn FnOnce(&Job) + Send>;
 #[cfg(test)]
@@ -639,6 +673,13 @@ static BEFORE_VIEW: Mutex<Option<Hook>> = Mutex::new(None);
 /// (C2R3-B).
 #[cfg(test)]
 static BEFORE_WRITE: Mutex<Option<Hook>> = Mutex::new(None);
+/// Test-only: a Save Out's next write ends with this error, as on a disk that filled.
+#[cfg(test)]
+static WRITE_ENDS: Mutex<Option<Error>> = Mutex::new(None);
+/// Test-only: runs once in a stopped Save Out, between its look at the copy's name before
+/// the emptying and its look after (C1R3-06).
+#[cfg(test)]
+static BETWEEN_LOOKS: Mutex<Option<Hook>> = Mutex::new(None);
 /// Test-only: runs once in any job, at the first chunk that reports bytes, inside the
 /// crate's call and so inside its turn on the keys (C1R4-03).
 #[cfg(test)]
@@ -647,6 +688,10 @@ static AT_CHUNK: Mutex<Option<Hook>> = Mutex::new(None);
 /// one; C1R2-08).
 #[cfg(test)]
 static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Test-only: an unlock reads that a record waits because the folder's disk has no real
+/// swap (R3-4; the crate's own tests prove when).
+#[cfg(test)]
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -675,7 +720,9 @@ fn error_id(e: Error) -> &'static str {
         Error::Locked => "MSG-FOLDER-LOCKED",
         Error::Budget => "MSG-FOLDER-BUDGET",
         Error::Cancelled => "MSG-FOLDER-CANCELLED",
+        Error::DeleteCancelled => "MSG-FOLDER-DELETE-CANCELLED",
         Error::Inside => "MSG-FOLDER-INSIDE",
+        Error::ReadOnly => "MSG-FOLDER-READ-ONLY",
     }
 }
 
@@ -1085,11 +1132,18 @@ fn opening(
         if let Some(hook) = lock(&AFTER_OPEN).take() {
             hook(job);
         }
-        // C1R2-08: a record resume stopped is said at each unlock; the folder opens.
+        // C1R2-08: a record resume stopped is said at each unlock; the folder opens. R3-4:
+        // so is a record that waits because the folder's disk takes no change.
+        let read_only = inner.vault.read_only();
+        #[cfg(test)]
+        let read_only = read_only || READ_ONLY.load(Ordering::SeqCst);
         let stopped = inner.vault.records_stopped();
         #[cfg(test)]
         let stopped = stopped || STOPPED.load(Ordering::SeqCst);
         *lock(&job.folder) = Some(Arc::new(FolderSession { inner }));
+        if read_only {
+            return failed(Error::ReadOnly);
+        }
         if stopped {
             return failed(Error::Uncertain);
         }
@@ -1310,22 +1364,22 @@ impl FolderSession {
     }
 
     /// FIL-05.11: deletes `item`: a file at the version read now, an empty folder, or,
-    /// with `tree`, a folder and all it holds, after the user reviewed the count.
+    /// with `tree`, a folder and all it holds, after the user reviewed the count. A Cancel
+    /// ends it at the next block or item (FIL-05.12); what a tree delete already removed
+    /// stays deleted, with its recovery copies, and MSG-FOLDER-DELETE-CANCELLED says so.
     pub fn delete(&self, item: u64, tree: bool) -> FolderStart {
         self.run(FolderStep::Deleting, 0, move |inner, job| {
             let node = inner.node(item)?;
+            let control = &mut |p, b| job.control(p, b);
             if node.kind() == Kind::Dir {
                 return if tree {
-                    inner.vault.delete_tree(&node)
+                    inner.vault.delete_tree(&node, control)
                 } else {
-                    inner.vault.delete_dir(&node)
+                    inner.vault.delete_dir(&node, control)
                 };
             }
-            let base = inner
-                .vault
-                .capture(&node, &mut |p, b| job.control(p, b))?
-                .digest();
-            inner.vault.delete_file(&node, &base)
+            let base = inner.vault.capture(&node, control)?.digest();
+            inner.vault.delete_file(&node, &base, control)
         })
     }
 
@@ -1427,7 +1481,13 @@ impl FolderSession {
     /// whole file is proven. Never over an existing file; a copy that fails goes, and a
     /// copy whose removal is not proven is MSG-FOLDER-UNCERTAIN (C2R3-B); its sync is its
     /// commit, asked under the job's turn: a lock before it removes the copy, and a lock
-    /// after it keeps the complete copy (FIL-02.13) and the job ends Done (C1R8-09).
+    /// after it keeps the complete copy (FIL-02.13) and the job ends Done (C1R8-09). It is
+    /// written beside `name` under a staged name of its own ([`INCOMPLETE`]) and gets
+    /// `name` only once it is whole and durable, by a rename that never replaces (C2-08):
+    /// a kill leaves at most the staged file. A volume without that rename (exFAT) gets the
+    /// copy at `name` made new instead, so a kill there can leave part of it at `name`
+    /// (C1R2-01). A stop empties the copy through its handle first, wherever it is, and
+    /// removes a name only while its handle finds the copy there (C2R2-01).
     pub fn save_out(&self, item: u64, folder: String, name: String) -> FolderStart {
         if folder.len() > MAX_PATH || name.is_empty() || name.contains('/') {
             return refused(Error::Name);
@@ -1439,28 +1499,93 @@ impl FolderSession {
             job.set_step(FolderStep::SavingCopy, proven.plain_len());
             let dir = open_dir(Path::new(&folder)).map_err(|_| Error::Io)?;
             let name = OsStr::new(&name);
-            let mut out = create_in(&dir, name, 0o600).map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => Error::Exists,
-                _ => Error::Io,
-            })?;
-            let mine = info_of(&out).map_err(|_| Error::Io)?;
+            // Refused before a byte is written; the rename below refuses a later one.
+            if info_in(&dir, name).is_ok() {
+                return Err(Error::Exists);
+            }
+            // C1R2-01: the copy is judged by its open handle at each look, as larsal-files'
+            // finish does, never by an identity taken while it was empty: FAT32 and exFAT
+            // give an empty file a placeholder inode until its first byte.
+            let holds =
+                |at: &OsStr, out: &std::fs::File| is_file_in(&dir, at, out).is_ok_and(|b| b);
+            let (first, staged) = (staged_name()?, staged_name()?);
+            let (first, staged) = (OsStr::new(&first), OsStr::new(&staged));
+            let mut out = create_in(&dir, first, 0o600).map_err(|_| Error::Io)?;
+            // The volume is asked for the rename that never replaces, with the empty staged
+            // file. Where it has none (exFAT answers 45), the copy is made at `name` itself,
+            // made new as round 1 did, so a file there is never replaced; a kill there can
+            // leave part of the copy at `name`, that volume's limit (FIL-05.10).
+            let asked = rename_new_in(&dir, first, &dir, staged);
+            if asked.is_err() && holds(first, &out) {
+                let _ = remove_in(&dir, first);
+            }
+            let (at, direct) = match asked {
+                Ok(()) => (staged, false),
+                Err(e)
+                    if e.raw_os_error() == Some(ENOTSUP) || e.kind() == ErrorKind::Unsupported =>
+                {
+                    out = create_in(&dir, name, 0o600).map_err(|e| match e.kind() {
+                        ErrorKind::AlreadyExists => Error::Exists,
+                        _ => Error::Io,
+                    })?;
+                    (name, true)
+                }
+                Err(_) => return Err(Error::Io),
+            };
             #[cfg(test)]
             if let Some(hook) = lock(&BEFORE_WRITE).take() {
                 hook(job);
             }
             // C1R8-09: the copy's sync is its commit, asked under the job's turn.
-            let written = proven.save_to(&mut out, control).map(drop);
-            if let Err(cause) = written {
-                // Only the file this call made goes, by its identity.
-                if info_in(&dir, name).is_ok_and(|i| i.dev == mine.dev && i.ino == mine.ino) {
-                    let _ = remove_in(&dir, name);
+            let written = proven.save_to(&mut out, control);
+            #[cfg(test)]
+            let written = lock(&WRITE_ENDS).take().map_or(written, Err);
+            let saved = written.and_then(|_| {
+                if direct {
+                    return Ok(());
                 }
-                // C2R3-B: gone only when the file this call made has no name left; any
-                // other end of a stop (Cancel, space, a write error, a lock) is uncertain.
-                let gone = out.metadata().is_ok_and(|m| m.nlink() == 0);
-                return Err(if gone { cause } else { Error::Uncertain });
+                rename_new_in(&dir, at, &dir, name).map_err(|e| match e.kind() {
+                    ErrorKind::AlreadyExists => Error::Exists,
+                    _ => Error::Io,
+                })
+            });
+            if let Err(cause) = saved {
+                // C2R2-01: emptied first through its own handle, whatever name holds it now
+                // (FIL-03.9), so one that cannot go holds no readable byte; its name goes
+                // only while that name still holds it, by a look before the emptying and one
+                // after: on FAT32 and exFAT every empty file has one placeholder identity,
+                // so only the look while the copy has its bytes tells it from another
+                // program's empty file at that name.
+                let held = holds(at, &out);
+                let emptied = out.set_len(0).is_ok();
+                #[cfg(test)]
+                if let Some(hook) = lock(&BETWEEN_LOOKS).take() {
+                    hook(job);
+                }
+                let removed = held && holds(at, &out) && remove_in(&dir, at).is_ok();
+                // C2R3-B: gone only when that file has no name left, or was emptied and its
+                // name went (FAT32 and exFAT go on counting one link); any other end of a
+                // stop (Cancel, space, a write error, a lock) is uncertain.
+                if emptied && removed || info_of(&out).is_ok_and(|i| i.nlink == 0) {
+                    return Err(cause);
+                }
+                // C2R2-05: the window names the staged file only where its handle finds it.
+                job.left
+                    .store(!direct && held && holds(at, &out), Ordering::SeqCst);
+                return Err(Error::Uncertain);
             }
-            written
+            #[cfg(test)]
+            if let Some(hook) = lock(&AFTER_FILE).take() {
+                hook(job);
+            }
+            // As FIL-03.9: the name made durable, judged by no one, as the copy is whole;
+            // then the name still the copy's, or the save is not proven.
+            let _ = dir.sync_all();
+            if holds(name, &out) {
+                Ok(())
+            } else {
+                Err(Error::Uncertain)
+            }
         })
     }
 
@@ -1671,6 +1796,13 @@ pub struct FolderAddItem {
     pub size: u64,
     /// An item of the target folder has this name, as the disk may see it.
     pub taken: bool,
+}
+
+/// A Save Out's staged name: [`INCOMPLETE`] and 32 random hex digits, nothing of the file's.
+fn staged_name() -> Result<String, Error> {
+    let mut id = [0u8; 16];
+    larsal_crypto::random::fill(&mut id).map_err(|_| Error::Io)?;
+    Ok(format!("{INCOMPLETE}{:032x}", u128::from_be_bytes(id)))
 }
 
 /// How an opened file is shown, from its first bytes: a PDF, PNG, JPEG or GIF by its

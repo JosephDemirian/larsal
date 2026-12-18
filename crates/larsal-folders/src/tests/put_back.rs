@@ -6,7 +6,7 @@
 //! bytes.
 
 use super::common::{ENC, MAC, deflated, demo_bytes, dir_path, raw_name, raw_tree};
-use super::{Fx, fx};
+use super::{Fx, fx, tree_but_new_firsts};
 use crate::seam::{self, Point};
 use crate::store::Op;
 use crate::{Error, Kind, OpKind, OpState};
@@ -108,10 +108,18 @@ fn fil06_t07_c1r8_01_c1_deletes_end_done_with_no_staging_left() {
         .vault
         .make_dir(&root, &format!("{}d", "f".repeat(226)))
         .unwrap();
-    assert_eq!(fx.vault.delete_file(&plain, &fx.digest(&plain)), Ok(()));
-    assert_eq!(fx.vault.delete_file(&short, &fx.digest(&short)), Ok(()));
-    assert_eq!(fx.vault.delete_dir(&folder), Ok(()));
-    assert_eq!(fx.vault.delete_dir(&short_folder), Ok(()));
+    assert_eq!(
+        fx.vault
+            .delete_file(&plain, &fx.digest(&plain), &mut |_, _| true),
+        Ok(())
+    );
+    assert_eq!(
+        fx.vault
+            .delete_file(&short, &fx.digest(&short), &mut |_, _| true),
+        Ok(())
+    );
+    assert_eq!(fx.vault.delete_dir(&folder, &mut |_, _| true), Ok(()));
+    assert_eq!(fx.vault.delete_dir(&short_folder, &mut |_, _| true), Ok(()));
     assert!(fx.names(&root).is_empty(), "all four gone");
     assert!(fx.no_staging_left(), "nothing left in staging");
 }
@@ -150,8 +158,8 @@ fn fil06_t07_c1r8_01_c1_a_planted_inner_node_stays_after_done() {
             }
         });
         let got = match base {
-            Some(base) => fx.vault.delete_file(&node, &base),
-            None => fx.vault.delete_dir(&node),
+            Some(base) => fx.vault.delete_file(&node, &base, &mut |_, _| true),
+            None => fx.vault.delete_dir(&node, &mut |_, _| true),
         };
         seam::clear();
         assert!(done.get(), "{what}: the plant was made");
@@ -267,7 +275,7 @@ fn fil06_t12_c1r8_01_c2_a_replaced_content_folder_goes_back() {
             std::fs::write(c.join("dirid.c9r"), b"another writer's backup").unwrap();
         }
     });
-    let got = fx.vault.delete_dir(&folder);
+    let got = fx.vault.delete_dir(&folder, &mut |_, _| true);
     seam::clear();
     assert_eq!(got, Err(Error::DeleteConflict), "the answer");
     assert_eq!(
@@ -381,7 +389,8 @@ fn fil06_t07_c1r8_01_c5_s2_a_failed_swap_back_keeps_the_old_version_in_staging()
 
 /// FIL-06.7 (C1R8-01, C10): a new folder whose call fails after its publish for any
 /// reason, not only a lock, puts its node back and removes the content folder it made:
-/// the vault folder is as before.
+/// the vault folder is as before, but for the first-level folder its mkdir made, which
+/// stays, empty, as a reader treats it as nothing (F-1264, FIL-04.9).
 #[test]
 fn fil06_t07_c1r8_01_c10_a_new_folder_failing_after_its_publish_leaves_nothing() {
     let fx = fx("c10-mkdir");
@@ -391,5 +400,6 @@ fn fil06_t07_c1r8_01_c10_a_new_folder_failing_after_its_publish_leaves_nothing()
     let got = fx.vault.make_dir(&root, "d").map(drop);
     seam::clear();
     assert_eq!(got, Err(Error::Io), "the cause");
-    assert_eq!(raw_tree(&fx.path), before, "the folder as before");
+    let now = tree_but_new_firsts(raw_tree(&fx.path), &before, "d/");
+    assert_eq!(now, before, "the folder as before");
 }

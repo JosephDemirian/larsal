@@ -61,9 +61,15 @@ pub enum Error {
     Budget,
     /// Proposed, E23-S3: cancelled at a safe point, and owned cleanup succeeded.
     Cancelled,
+    /// Proposed, E23-S6: a delete of a folder and all it holds, cancelled after its first
+    /// item went. What went is in recovery; nothing more goes.
+    DeleteCancelled,
     /// Proposed, E23-S3: a folder cannot move into itself or below itself (POSIX
     /// `rename` refuses the same move with `EINVAL`). Nothing changed.
     Inside,
+    /// Proposed, E23-S6 round 3 (LD-1323): the folder's disk cannot swap two names in one
+    /// step, so no change goes to it; its files can still be read.
+    ReadOnly,
 }
 
 impl std::fmt::Display for Error {
@@ -95,7 +101,13 @@ impl std::fmt::Display for Error {
                 "This folder has reached the safe limit for new encrypted data on this Mac. Your files can still be read."
             }
             Self::Cancelled => "Cancelled. Nothing was changed.",
+            Self::DeleteCancelled => {
+                "Cancelled. Some items were already deleted. Their recovery copies are kept."
+            }
             Self::Inside => "A folder cannot be moved into itself or into a folder inside it.",
+            Self::ReadOnly => {
+                "This disk cannot replace a file in one safe step, so Larsal does not change this encrypted folder here. Its files can still be read."
+            }
         })
     }
 }

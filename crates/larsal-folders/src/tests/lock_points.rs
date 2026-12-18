@@ -443,7 +443,7 @@ fn fil05_t14_fil06_t12_a_lock_stops_the_id_walk_at_the_next_folder() {
         let top = vault.root_dir().unwrap();
         let node = vault.lookup(&top, "gone").unwrap().unwrap().node;
         let count = lock_in_work(&vault, "ids.folder", at);
-        let got = vault.delete_tree(&node);
+        let got = vault.delete_tree(&node, &mut |_, _| true);
         seam::clear();
         stopped(&format!("at {at}"), &count, got.err());
         assert_eq!(raw_tree(&fx.path), before, "at {at}: nothing changed");
@@ -452,7 +452,7 @@ fn fil05_t14_fil06_t12_a_lock_stops_the_id_walk_at_the_next_folder() {
     assert_eq!(fx.names(&fx.root()), names, "every item, same names");
     let node = fx.vault.lookup(&fx.root(), "gone").unwrap().unwrap().node;
     assert_eq!(
-        fx.vault.delete_tree(&node),
+        fx.vault.delete_tree(&node, &mut |_, _| true),
         Ok(()),
         "the delete works after unlock"
     );
@@ -549,8 +549,8 @@ fn fil05_t14_fil06_t12_the_id_walk_is_freed_after_its_turn() {
         let top = v.root_dir()?;
         let at = |name: &str| v.lookup(&top, name).map(|e| e.expect("there").node);
         match case {
-            "delete_tree" => v.delete_tree(&at("gone-tree")?),
-            "delete_dir" => v.delete_dir(&at("gone-dir")?),
+            "delete_tree" => v.delete_tree(&at("gone-tree")?, &mut |_, _| true),
+            "delete_dir" => v.delete_dir(&at("gone-dir")?, &mut |_, _| true),
             _ => v.rename(&at("mover")?, &at("into")?, "mover").map(|_| ()),
         }
     };
@@ -578,17 +578,34 @@ fn fil05_t14_fil06_t12_the_id_walk_is_freed_after_its_turn() {
             &[("walk.found", NODES), ("walk.todo", least)],
         );
     }
+    // FIL-06.7 (C2-02): the move's second walk, after its switch. A lock at its 100th folder
+    // puts the move back, and its collections are freed after the turn too.
+    const AGAIN: &[&str] = &["walk.again.found", "walk.again.todo"];
+    const BOTH: &[&str] = &["walk.found", "walk.todo", AGAIN[0], AGAIN[1]];
+    let vault = Rc::new(session(&fx));
+    let first = u32::try_from(NODES).unwrap() + 1;
+    let frees = watch_frees(&vault, AGAIN, "ids.folder", Some(first + AT));
+    let got = call(&vault, "rename");
+    seam::clear();
+    assert_eq!(got, Err(Error::Locked), "the second walk stopped");
+    assert_eq!(raw_tree(&fx.path), before, "the move is put back");
+    let least = NODES - AT as usize;
+    freed_after_turn(
+        "the second walk stopped",
+        &frees,
+        &[(AGAIN[0], NODES), (AGAIN[1], least)],
+    );
     for case in cases {
         let vault = Rc::new(session(&fx));
-        let frees = watch_frees(&vault, &["walk.found", "walk.todo"], "ids.folder", None);
+        let frees = watch_frees(&vault, BOTH, "ids.folder", None);
         let got = call(&vault, case);
         seam::clear();
         assert_eq!(got, Ok(()), "{case} whole");
-        freed_after_turn(
-            &format!("{case} whole"),
-            &frees,
-            &[("walk.found", found(case)), ("walk.todo", 0)],
-        );
+        let mut want = vec![("walk.found", found(case)), ("walk.todo", 0)];
+        if case == "rename" {
+            want.extend([(AGAIN[0], NODES), (AGAIN[1], 0)]);
+        }
+        freed_after_turn(&format!("{case} whole"), &frees, &want);
     }
 }
 
@@ -618,7 +635,7 @@ fn fil05_t14_fil06_t12_the_survey_is_freed_after_its_turn() {
     let top = vault.root_dir().unwrap();
     let node = vault.lookup(&top, "gone").unwrap().unwrap().node;
     let frees = watch_frees(&vault, points, "survey.entry", Some(AT));
-    let got = vault.delete_tree(&node);
+    let got = vault.delete_tree(&node, &mut |_, _| true);
     seam::clear();
     assert_eq!(got, Err(Error::Locked), "stopped: MSG-FOLDER-LOCKED");
     assert_eq!(raw_tree(&fx.path), before, "stopped: nothing changed");
@@ -639,7 +656,7 @@ fn fil05_t14_fil06_t12_the_survey_is_freed_after_its_turn() {
     let top = vault.root_dir().unwrap();
     let node = vault.lookup(&top, "small").unwrap().unwrap().node;
     let frees = watch_frees(&vault, points, "survey.entry", None);
-    let got = vault.delete_tree(&node);
+    let got = vault.delete_tree(&node, &mut |_, _| true);
     seam::clear();
     assert_eq!(got, Ok(()), "whole");
     // Whole: 20 files, "below" and "small" in removal order; every level closed.
@@ -1129,7 +1146,7 @@ fn fil05_t14_fil06_t12_a_lock_in_the_aside_look_puts_the_file_back_and_aborts_th
     let top = vault.root_dir().unwrap();
     let node = vault.lookup(&top, "a.bin").unwrap().unwrap().node;
     let blocks = lock_at_block(&vault, Some("delete.after_aside"), 1);
-    let got = vault.delete_file(&node, &base);
+    let got = vault.delete_file(&node, &base, &mut |_, _| true);
     seam::clear();
     assert!(blocks.asked.get(), "the lock came during the look");
     assert_eq!(got, Err(Error::Locked));

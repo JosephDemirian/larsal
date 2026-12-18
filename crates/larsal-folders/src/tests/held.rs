@@ -234,13 +234,18 @@ fn folder_delete_crashed(tag: &str) -> (Fx, Vec<u8>) {
         let fx = fx(&format!("{tag}n"));
         let root = fx.root();
         let e = fx.vault.make_dir(&root, "e").unwrap();
-        count_asks(|| fx.vault.delete_dir(&e))
+        count_asks(|| fx.vault.delete_dir(&e, &mut |_, _| true))
     };
     let fx = fx(tag);
     let root = fx.root();
     let e = fx.vault.make_dir(&root, "e").unwrap();
     let id = e.dir_id.clone().expect("a folder's ID");
-    let (_, crashed) = stop_run(asks, Some(0), || {}, || fx.vault.delete_dir(&e));
+    let (_, crashed) = stop_run(
+        asks,
+        Some(0),
+        || {},
+        || fx.vault.delete_dir(&e, &mut |_, _| true),
+    );
     assert!(crashed, "the crash right after the seal");
     let s = staging(&fx);
     assert!(
@@ -525,7 +530,7 @@ fn fil06_t07_u3_a_forward_done_keeps_an_aside_home_whose_name_file_is_not_the_re
     let node = fx.write(&root, &long_name(), &demo_bytes(5_000, 61));
     let base = fx.digest(&node);
     seam::crash_at("delete.after_aside");
-    let got = fx.vault.delete_file(&node, &base);
+    let got = fx.vault.delete_file(&node, &base, &mut |_, _| true);
     let crashed = seam::crashed();
     seam::clear();
     assert!(crashed, "the crash after the aside ({got:?})");
@@ -555,7 +560,7 @@ fn fil06_t07_u3_a_forward_done_keeps_an_aside_folder_node_with_a_name_file_not_t
     let root = fx.root();
     let e = fx.vault.make_dir(&root, "e").unwrap();
     seam::crash_at("rmdir.after_aside");
-    let got = fx.vault.delete_dir(&e);
+    let got = fx.vault.delete_dir(&e, &mut |_, _| true);
     let crashed = seam::crashed();
     seam::clear();
     assert!(crashed, "the crash after the aside ({got:?})");

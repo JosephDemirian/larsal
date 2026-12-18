@@ -58,6 +58,8 @@ const CLEANUP_FNS: &[&str] = &[
     "remove_own",
     "clear_journal_scratch",
     "scratch_copy",
+    // RT-6: a killed session's scratch copy, at the next unlock.
+    "sweep_scratch",
     "put_off",
     "tidy",
     "tidy_now",
@@ -368,6 +370,11 @@ const FORWARD: &[(&str, &str, &str)] = &[
     ),
     ("recovery.rs", "save", "FIL-06.7 the journal record"),
     (
+        "stores.rs",
+        "private_child",
+        "FIL-06.13 a private local store",
+    ),
+    (
         "vault.rs",
         "fill_new_folder",
         "FIL-04.10 a new folder's first parts",
@@ -392,6 +399,11 @@ const FORWARD: &[(&str, &str, &str)] = &[
         "write.rs",
         "swap_unsupported",
         "FIL-06.6 the swap call's probe",
+    ),
+    (
+        "write.rs",
+        "swap_probe_call",
+        "FIL-06.6 the swap probe (R3-4)",
     ),
     ("write.rs", "keep_base", "FIL-06.13 the base copy"),
     (
@@ -439,40 +451,72 @@ fn word_before(text: &str, end: usize) -> &str {
     &text[start..end]
 }
 
-/// The names `text` binds to a `Fwd`: `name: Fwd<`, `let name = self.fwd()`, `let name =
-/// Fwd::`, and (W4, round 14; C1R13-06, mutant N8) `let name = Vault::fwd(` or
-/// `Self::fwd(`.
-fn fwd_names(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for (at, _) in text.match_indices(": Fwd<") {
-        names.push(word_before(text, at).to_owned());
+/// What stands before each `Fwd` with `after` behind it, its path left out however it is
+/// written: `fwd:` of `fwd: crate::store::Fwd<` (C1-10, mutant G2).
+fn before_fwd<'a>(text: &'a str, after: &'a str) -> impl Iterator<Item = &'a str> {
+    let path = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':');
+    text.match_indices(after)
+        .filter_map(|(at, _)| text[..at].strip_suffix("Fwd"))
+        .map(move |head| head.trim_end_matches(path).trim_end())
+}
+
+/// The methods of `files` that give a `Fwd`: `fwd` itself and any wrapper of it, however short,
+/// by the last word of its return type (C1R14-05, mutant N8b; C1-10).
+fn fwd_givers(files: &[(&str, &str)]) -> Vec<String> {
+    let mut givers: Vec<String> = Vec::new();
+    for (_, text) in files {
+        for head in before_fwd(text, "<").filter(|head| head.ends_with("->")) {
+            let Some(f) = head.rfind("fn ") else {
+                continue;
+            };
+            let word = |c: &char| c.is_alphanumeric() || *c == '_';
+            givers.push(head[f + 3..].chars().take_while(word).collect());
+        }
     }
-    for pat in [
-        " = self.fwd()",
-        " = Fwd::",
-        " = Vault::fwd(",
-        " = Self::fwd(",
-    ] {
-        for (at, _) in text.match_indices(pat) {
-            let name = word_before(text, at);
-            if text[..at - name.len()].trim_end().ends_with("let") {
-                names.push(name.to_owned());
-            }
+    givers.sort();
+    givers.dedup();
+    givers
+}
+
+/// The names `text` binds to a `Fwd`: `name: Fwd<`, `let name = Fwd::`, and (W4, round 14;
+/// C1R13-06, mutant N8) `let name =` a call of a method of `givers`.
+fn fwd_names(text: &str, givers: &[String]) -> Vec<String> {
+    let mut names: Vec<&str> = Vec::new();
+    let typed = before_fwd(text, "<").filter_map(|head| head.strip_suffix(':'));
+    names.extend(typed.map(|head| word_before(head, head.len())));
+    let mut given: Vec<&str> = before_fwd(text, "::").collect();
+    for giver in givers {
+        for form in ["self.", "Self::", "Vault::"] {
+            let call = format!("{form}{giver}(");
+            given.extend(
+                text.match_indices(&call)
+                    .map(|(at, _)| text[..at].trim_end()),
+            );
+        }
+    }
+    for head in given {
+        let Some(head) = head.strip_suffix('=').map(str::trim_end) else {
+            continue;
+        };
+        let name = word_before(head, head.len());
+        if head[..head.len() - name.len()].trim_end().ends_with("let") {
+            names.push(name);
         }
     }
     names.retain(|n| !n.is_empty());
-    names
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// U8: each store call through `Fwd` that changes the store, by file, line and function.
 fn fwd_calls(files: &[(&str, &str)]) -> Vec<(String, usize, String, String)> {
     let mut found = Vec::new();
+    let givers = fwd_givers(files);
     for (file, text) in files {
         if matches!(*file, "custody.rs" | "store.rs") {
             continue;
         }
         let text = text.split("#[cfg(test)]\nmod ").next().unwrap_or(text);
-        let bound = fwd_names(text);
+        let bound = fwd_names(text, &givers);
         let names = functions(text);
         let lines: Vec<&str> = text.lines().collect();
         for (n, line) in code_lines(text) {
@@ -481,8 +525,9 @@ fn fwd_calls(files: &[(&str, &str)]) -> Vec<(String, usize, String, String)> {
                 for (at, _) in line.match_indices(&format!(".{call}(")) {
                     let by = receiver(line, above, at);
                     let last = by.rsplit(['.', ' ', '(', '&', '!']).next().unwrap_or("");
-                    let direct = by.ends_with("fwd()") || by.ends_with("fwd(self)");
-                    if direct || bound.iter().any(|b| b == last) {
+                    let given = by.strip_suffix("()").or(by.strip_suffix("(self)"));
+                    let giver = given.map_or("", |g| word_before(g, g.len()));
+                    if givers.iter().any(|g| g == giver) || bound.iter().any(|b| b == last) {
                         found.push((file.to_string(), n, names[n - 1].clone(), call.to_string()));
                     }
                 }
@@ -532,6 +577,27 @@ fn fil06_t07_u8_every_fwd_store_change_is_on_the_forward_list() {
     );
 }
 
+/// U8 (C1-10): a method gives a `Fwd` by the last word of its return type, however its path is
+/// written, also from another file, and what it gives is bound whether a `let` names it or the
+/// call is made on it at once. Each helper below removes a node outside the FORWARD list.
+#[test]
+fn fil06_t07_u8_a_fwd_is_bound_however_its_path_is_written() {
+    let wrapper = "fn quiet(&self) -> crate::store::Fwd<'_> {\n    self.fwd()\n}\n";
+    for body in [
+        "fn helper(&self) {\n    let by = self.quiet();\n    by.remove(dir, name);\n}\n",
+        "fn helper(&self) {\n    self.quiet().remove(dir, name);\n}\n",
+        "fn helper(by: crate::store::Fwd<'_>) {\n    by.remove(dir, name);\n}\n",
+        "fn helper() {\n    let by = crate::store::Fwd::of(flag);\n    by.remove(dir, name);\n}\n",
+    ] {
+        let calls = fwd_calls(&[("read.rs", wrapper), ("write.rs", body)]);
+        let found: Vec<_> = calls
+            .iter()
+            .map(|(f, _, func, call)| (&f[..], &func[..], &call[..]))
+            .collect();
+        assert_eq!(found, [("write.rs", "helper", "remove")], "{body}");
+    }
+}
+
 /// V6 (round 13; C1R12-07, mutant V9g): the `Steps` trait is named only in custody.rs and
 /// store.rs, so no helper elsewhere is generic over it (`impl Steps`, `S: Steps`, `dyn
 /// Steps`, an alias): a store change outside them goes through `custody::step`, `Undo` (S6)
@@ -567,6 +633,28 @@ fn fil06_t07_v6_no_helper_elsewhere_is_generic_over_steps() {
             let sub = l.contains("trait ") && l.contains("Steps") && !l.contains("trait Steps");
             if alias || sub {
                 found.push(format!("{file}:{n}: {}", line.trim()));
+            }
+        }
+        // C1R14-05 (mutants N21b, N21c): each `use` and each trait's head whole, however
+        // many lines it takes: a public `use` that names Steps, a trait built on it.
+        let code: String = code_lines(text)
+            .into_iter()
+            .map(|(_, l)| format!("{l}\n"))
+            .collect();
+        let one = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (at, _) in code.match_indices("use ") {
+            let before = code[..at].trim_end();
+            let item = &code[at..];
+            let item = one(&item[..item.find(';').unwrap_or(item.len())]);
+            if (before.ends_with("pub") || before.ends_with(')')) && item.contains("Steps") {
+                found.push(format!("{file}: pub {item}"));
+            }
+        }
+        for (at, _) in code.match_indices("trait ") {
+            let item = &code[at..];
+            let item = one(&item[..item.find(['{', ';']).unwrap_or(item.len())]);
+            if item.contains("Steps") && !item.starts_with("trait Steps") {
+                found.push(format!("{file}: {item}"));
             }
         }
     }
@@ -1145,7 +1233,7 @@ fn fil06_t12_c1r9_07_pl_a_child_planted_after_the_content_moved_stays_in_the_tre
             plant_child(&content, &i, "child.bin", b"another writer's child");
         }
     });
-    let got = fx.vault.delete_dir(&folder);
+    let got = fx.vault.delete_dir(&folder, &mut |_, _| true);
     seam::clear();
     assert_eq!(got, Err(Error::DeleteConflict), "the answer");
     assert_eq!(fx.names(&root), vec![("empty".to_owned(), Kind::Dir)]);
@@ -1170,7 +1258,7 @@ fn fil06_t12_c1r9_07_pf_a_failure_after_published_gives_the_file_back() {
     let raw = std::fs::read(top_node(&fx, "a.bin", false)).unwrap();
     let base = fx.digest(&node);
     seam::fail_at("delete.after_published", Error::Io);
-    let got = fx.vault.delete_file(&node, &base);
+    let got = fx.vault.delete_file(&node, &base, &mut |_, _| true);
     seam::clear();
     assert_eq!(got, Err(Error::Io), "the cause");
     assert_eq!(std::fs::read(top_node(&fx, "a.bin", false)).unwrap(), raw);
@@ -1472,9 +1560,9 @@ fn fil06_t07_c1r9_07_r9c_a_stop_before_done_puts_the_old_home_back() {
     assert!(fx.no_staging_left(), "nothing in staging");
 }
 
-/// FIL-06.7 (C1R9-07 G8; the lead's decision 8 of round 9): a stopped new folder removes
-/// its content folder, and the first-level folder above it only when this call made it.
-/// With every first-level folder there before the call, a stop at its Done record leaves
+/// FIL-06.7 (C1R9-07 G8; the lead's decision 8 of round 9; F-1264): a stopped new folder
+/// removes its content folder and leaves the first-level folder above it, made by this call
+/// or not. With every first-level folder there before the call, a stop at its Done record leaves
 /// each of them, and the folder is byte for byte as before.
 #[test]
 fn fil06_t07_c1r9_07_g8_a_stopped_new_folder_keeps_the_first_level_it_found() {
@@ -1519,7 +1607,7 @@ fn fil06_t07_c1r9_07_pg_an_inner_file_replaced_after_the_listing_proof_stays() {
     let node = fx.write(&root, &long_name(), &demo_bytes(5_000, 16));
     let base = fx.digest(&node);
     seam::crash_at("delete.after_aside");
-    let got = fx.vault.delete_file(&node, &base);
+    let got = fx.vault.delete_file(&node, &base, &mut |_, _| true);
     let crashed = seam::crashed();
     seam::clear();
     assert!(crashed, "the crash came ({got:?})");
@@ -2064,7 +2152,7 @@ fn fil06_t07_fil06_t13_c1r10_03_s2_a_shortened_delete_whose_name_is_taken_keeps_
         }
     });
     stop_at_next_journal(&armed, || {});
-    let got = fx.vault.delete_file(&node, &base);
+    let got = fx.vault.delete_file(&node, &base, &mut |_, _| true);
     seam::clear();
     assert!(armed.get(), "the stop came at the Done record");
     assert_eq!(got, Err(Error::Uncertain), "S2: the put back cannot run");
@@ -2222,4 +2310,97 @@ fn fil06_t07_cn15_a_resume_step_that_fails_says_uncertain() {
         "the other writer's node stays"
     );
     assert_eq!(states(&fx, OpKind::Create), vec![Some(OpState::Aborted)]);
+}
+
+/// The first-level folder above the content folder of the folder at `node`.
+fn first_level(fx: &Fx, node: &crate::Node) -> PathBuf {
+    let id = node.dir_id.as_ref().unwrap();
+    let content = fx.path.join(dir_path(&ENC, &MAC, id));
+    content.parent().unwrap().to_path_buf()
+}
+
+/// F-1264, FIL-06.12 (the lead's ruling (7) (a); C1R14-01's first-level half): a folder
+/// delete cut by a crash once its node is aside is finished at the next unlock: its content
+/// folder goes, and the first-level folder above it stays, emptied, as the live delete
+/// leaves it (LD-1312). The mutant that puts the resume's first-level rmdir back is red.
+#[test]
+fn fil06_t12_f1264_a_resumed_folder_delete_leaves_its_emptied_first_level() {
+    let mut fx = fx("f1264-resume");
+    let root = fx.root();
+    let mut found = None;
+    for n in 0..64 {
+        let e = fx.vault.make_dir(&root, &format!("e{n}")).unwrap();
+        let first = first_level(&fx, &e);
+        // A first level its content folder alone holds: not the top folder's, nor another's.
+        if first != first_level(&fx, &root) && std::fs::read_dir(&first).unwrap().count() == 1 {
+            found = Some((e, first));
+            break;
+        }
+    }
+    let (e, first) = found.expect("a folder with a first level of its own");
+    let content = fx
+        .path
+        .join(dir_path(&ENC, &MAC, e.dir_id.as_ref().unwrap()));
+    seam::crash_at("rmdir.after_aside");
+    let _ = fx.vault.delete_dir(&e, &mut |_, _| true);
+    assert!(seam::crashed());
+    seam::clear();
+    assert!(content.is_dir(), "the content folder waits for the resume");
+    fx.reopen();
+    assert!(!content.exists(), "the resume finished the delete");
+    assert!(first.is_dir(), "F-1264: the first-level folder stays");
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0, "emptied");
+    assert_eq!(states(&fx, OpKind::Rmdir), vec![Some(OpState::Done)]);
+    assert!(!fx.vault.records_stopped());
+}
+
+/// F-1264, FIL-06.7 (the lead's ruling (7) (b), amending LD-1312's "only when its own mkdir
+/// made it"): a new folder stopped by a lock at its Done record, whose own mkdir made the
+/// first-level folder of its content folder's path: its content folder and its node go, and
+/// that first-level folder stays, empty. The mutant that puts the stop's rmdir back is red.
+#[test]
+fn fil06_t07_f1264_a_stopped_new_folder_leaves_the_first_level_it_made() {
+    for _attempt in 0..8 {
+        let fx = fx("f1264-stop");
+        let root = fx.root();
+        let node_at = top_node(&fx, "d", false);
+        let had: std::collections::BTreeSet<PathBuf> = std::fs::read_dir(fx.path.join("d"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        let first: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let armed = Rc::new(Cell::new(false));
+        let (a, f, n, p) = (
+            Rc::clone(&armed),
+            Rc::clone(&first),
+            node_at.clone(),
+            fx.path.clone(),
+        );
+        seam::at_every_point(move |now| {
+            if now == "mkdir.after_link" && !a.get() {
+                let id = std::fs::read(n.join(crate::names::DIR_FILE)).unwrap();
+                let at = p.join(dir_path(&ENC, &MAC, &id));
+                *f.borrow_mut() = Some(at.parent().unwrap().to_path_buf());
+                a.set(true);
+            }
+        });
+        stop_at_next_journal(&armed, || {});
+        let got = fx.vault.make_dir(&root, "d").map(drop);
+        seam::clear();
+        let first = first.borrow().clone().expect("armed after the link");
+        if had.contains(&first) {
+            continue;
+        }
+        assert_eq!(got, Err(Error::Locked), "every put back ran");
+        assert!(!node_at.exists(), "the node went");
+        assert!(
+            first.is_dir(),
+            "F-1264: the first level this call made stays"
+        );
+        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0, "empty");
+        assert!(fx.no_staging_left(), "nothing in staging");
+        return;
+    }
+    panic!("no attempt made its own first level");
 }

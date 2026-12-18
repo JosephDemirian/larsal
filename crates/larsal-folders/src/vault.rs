@@ -30,7 +30,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Gives every session its own number, so a node of another session is refused.
@@ -140,6 +140,9 @@ impl Drop for Vault {
     }
 }
 
+/// A version at its place: its parent's ID, its stored name and its digest.
+type Placed = (Vec<u8>, String, Digest);
+
 /// One unlocked folder. See the module docs for how a lock works.
 pub struct Vault {
     pub(crate) root: File,
@@ -163,6 +166,11 @@ pub struct Vault {
     pub(crate) unproven: AtomicBool,
     /// Resume stopped a record it cannot prove (C1R2-08).
     pub(crate) stopped: AtomicBool,
+    /// R3-4: whether this folder's disk swaps two names for real, once asked.
+    pub(crate) swap: AtomicU8,
+    /// FIL-06.9: what this Mac's own committed updates replaced, by parent ID, stored name
+    /// and digest, known older while a record that keeps both copies is there: how many do.
+    pub(crate) known_older: Mutex<std::collections::BTreeMap<Placed, usize>>,
     workers: AtomicUsize,
     weak: bool,
     #[cfg(test)]
@@ -298,7 +306,6 @@ pub(crate) fn write_new(
 /// stopped new folder's cleanup proves before it removes it (R1, round 10).
 #[derive(Debug, Default)]
 pub(crate) struct MadeContent {
-    pub(crate) first: Option<(u64, u64)>,
     pub(crate) content: Option<(u64, u64)>,
     pub(crate) backup: Option<(u64, u64)>,
 }
@@ -351,6 +358,8 @@ impl Vault {
             leftovers: Mutex::new(Vec::new()),
             unproven: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            swap: AtomicU8::new(0),
+            known_older: Mutex::new(std::collections::BTreeMap::new()),
             workers: AtomicUsize::new(
                 std::thread::available_parallelism()
                     .map_or(1, usize::from)
@@ -474,7 +483,9 @@ impl Vault {
     /// Opens a folder: every check in the order FIL-04.2 and FIL-04.3 ask, with no key
     /// derivation until every bound holds, and no session until the wrapping, the version
     /// MAC and the configuration's signature all hold. Records a crash left are finished
-    /// or marked here, by their exact names only.
+    /// or marked here, by their exact names only. `control` is asked around the key
+    /// derivation, before each record and after each block a record's resume reads: false
+    /// there ends the unlock, the keys go with it, and the records left wait (FIL-05.14).
     ///
     /// # Errors
     /// [`Error::Open`] for every credential, authenticity and hostile structure failure;
@@ -525,7 +536,16 @@ impl Vault {
         }
         let weak = file.log_n < CREATE_LOG_N;
         let vault = Self::start(root, path.to_path_buf(), keys, threshold, stores, weak)?;
-        vault.resume_records()?;
+        let mut going = true;
+        let resumed = vault.resume_records(&mut |phase, asked| {
+            going = going && control(phase, asked);
+            going
+        });
+        if !going {
+            return Err(Error::Cancelled);
+        }
+        resumed?;
+        vault.sweep_scratch();
         Ok(vault)
     }
 
@@ -732,12 +752,12 @@ impl Vault {
         let (first, second) = names::dir_path(keys, id)?;
         let fwd = self.fwd();
         let d = self.child_dir(&self.root, "d")?;
-        // Decision 8: whether this call's own mkdir made the first-level folder, so a
-        // stopped new folder removes it only then (an emptied one stays, holding nothing).
-        match fwd.mkdir(&d, OsStr::new(&first), 0o700) {
-            Ok(()) => made.first = Some(node_id(&self.child_dir(&d, &first)?)?),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io(&e)),
+        // F-1264: a first-level folder already there is used as it is, and none is ever
+        // removed, so nothing of it is recorded.
+        if let Err(e) = fwd.mkdir(&d, OsStr::new(&first), 0o700)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(io(&e));
         }
         let first_dir = self.child_dir(&d, &first)?;
         fwd.mkdir(&first_dir, OsStr::new(&second), 0o700)

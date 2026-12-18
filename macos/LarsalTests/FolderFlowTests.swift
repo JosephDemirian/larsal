@@ -32,10 +32,18 @@ enum FolderDemo {
         return { FolderFlow.choose = real }
     }
 
-    /// Waits until the flow's job ended (a key derivation under load included).
+    /// Waits until the flow's job ended (a key derivation under load included), and the
+    /// list it asked for answered (C1R2-03).
     static func settled(_ flow: FolderFlow) async throws {
         for _ in 0..<12_000 where flow.job != nil { try await Task.sleep(for: .milliseconds(10)) }
         #expect(flow.job == nil)
+        try await listed(flow)
+    }
+
+    /// Waits until the lists asked, off the screen thread, answered (C1R2-03).
+    static func listed(_ flow: FolderFlow) async throws {
+        for _ in 0..<12_000 where flow.listing != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(flow.listing == nil)
     }
 
     /// A new folder "Trips" in `top`, made and unlocked by a new flow.
@@ -78,6 +86,13 @@ enum FolderDemo {
     static func checked(_ flow: FolderFlow) async throws {
         for _ in 0..<12_000 where flow.checkingAdd { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!flow.checkingAdd)
+    }
+
+    /// Waits until New Folder's or Rename's call, off the screen thread, answered (C2-01),
+    /// and the list it asked for (C1R2-03).
+    static func changed(_ flow: FolderFlow) async throws {
+        for _ in 0..<12_000 where flow.changing || flow.listing != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!flow.changing && flow.listing == nil)
     }
 
     /// Lock Folder, then waits until Rust's lock, off the screen thread, ended.

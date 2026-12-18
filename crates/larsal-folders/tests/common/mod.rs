@@ -9,6 +9,7 @@ use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_crypto::{gcm, hash, kdf, keywrap, mac, siv};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::BufRead;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,16 +237,33 @@ pub fn raw_tree(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// True when `hay` holds `needle`: looked for at each place of its first byte, found by the
+/// standard library's own search. A test build does not optimise this crate, and a walk
+/// over all windows took nearly all of the Red team's kill test, which reads a recovery
+/// store of over 1 GB after each kill (E23-S6).
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    let mut rest = hay;
+    loop {
+        let from = rest;
+        let n = rest.skip_until(needle[0]).unwrap();
+        if n == 0 || from[n - 1] != needle[0] {
+            return false;
+        }
+        if from[n - 1..].starts_with(needle) {
+            return true;
+        }
+    }
+}
+
 /// True when any file below `root` holds `marker`, or any name does.
 pub fn tree_holds(root: &Path, marker: &[u8]) -> bool {
-    raw_tree(root).keys().any(|name| {
-        let path = root.join(name.trim_end_matches('/'));
-        name.as_bytes().windows(marker.len()).any(|w| w == marker)
-            || fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-                && fs::read(&path)
-                    .unwrap()
-                    .windows(marker.len())
-                    .any(|w| w == marker)
+    fs::read_dir(root).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path).unwrap().file_type();
+        holds(entry.file_name().as_encoded_bytes(), marker)
+            || kind.is_dir() && tree_holds(&path, marker)
+            || kind.is_file() && holds(&fs::read(&path).unwrap(), marker)
     })
 }
 

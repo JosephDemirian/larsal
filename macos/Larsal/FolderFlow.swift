@@ -49,6 +49,13 @@ final class FolderFlow {
     var addItems: [FolderAddItem] = []
     /// True while the add's preflight runs off the screen thread (FIL-05.12, C1R2-04).
     var checkingAdd = false
+    /// True while a New Folder or a Rename runs off the screen thread (C2-01).
+    @ObservationIgnored var changing = false
+    /// The folder whose list Rust reads off the screen thread, nil when none; lists asked
+    /// meanwhile wait their turn, in order (C1R2-03). Observed: the window shows no empty
+    /// folder's words while the list of the folder it shows is on its way (C1R3-03).
+    var listing: UInt64?
+    @ObservationIgnored var waiting: [(dir: UInt64, use: @MainActor (FolderFlow, [FolderRow]) -> Void)] = []
     /// Why an add stopped on an error, in FIL-06's words; nil for a cancel (C1R2-01).
     var stopWords: String?
     /// What a cancelled add left: nil until its cleanup has a result, then whether the
@@ -171,32 +178,17 @@ final class FolderFlow {
 
     // MARK: The list (FIL-05.5)
 
-    /// The rows of the folder shown: folders first, then by name.
+    /// The rows of the folder shown: folders first, then by name, read off the screen
+    /// thread (C1R2-03); an answer for a folder the window no longer shows is dropped.
     func refresh() {
-        guard let folder, let here else { return }
-        do {
-            rows = try folder.list(dir: here).sorted {
+        guard let here else { return }
+        list(here) { flow, rows in
+            guard flow.here == here else { return }
+            flow.rows = rows.sorted {
                 ($0.kind == .folder ? 0 : 1, $0.name) < ($1.kind == .folder ? 0 : 1, $1.name)
             }
-            if !rows.contains(where: { $0.item == selected }) { selected = nil }
-        } catch {
-            notice = Self.words(error)
+            if !flow.rows.contains(where: { $0.item == flow.selected }) { flow.selected = nil }
         }
-    }
-
-    /// A double click: into a folder, or Open's question for a file.
-    func enter(_ row: FolderRow) {
-        guard row.kind == .folder else { return askOpen(row) }
-        crumbs.append(Crumb(item: row.item, name: row.name))
-        selected = nil
-        refresh()
-    }
-
-    func up() {
-        guard crumbs.count > 1 else { return }
-        crumbs.removeLast()
-        selected = nil
-        refresh()
     }
 
     // MARK: Lock (FIL-05.14)
@@ -216,6 +208,9 @@ final class FolderFlow {
         addURLs = []
         addItems = []
         checkingAdd = false
+        changing = false
+        listing = nil
+        waiting = []
         stopWords = nil
         tidied = nil
         olderUncertain = false
@@ -242,8 +237,8 @@ final class FolderFlow {
         if let folder, folder.locked() { lock() }
     }
 
-    /// Cancel and Escape: a running job is revoked and ends in its own time;
-    /// a question goes back; before an unlock, the window closes.
+    /// Cancel and Escape: a running job is revoked and ends in its own time; a running
+    /// New Folder or Rename ends first; a question goes back; before an unlock, the window closes.
     func cancel() {
         if let job {
             job.revoke()
@@ -252,6 +247,7 @@ final class FolderFlow {
             notice = Self.stopping
             return
         }
+        guard idle() else { return }
         notice = nil
         switch screen {
         case .weak:
@@ -389,4 +385,12 @@ extension FolderFlow {
     /// C1R3-03: the neutral line from Cancel until the cleanup has a result, as the
     /// system's own file copy says while it stops.
     static let stopping = "Stopping…"
+
+    /// Enter and Up: the folder `path` ends in, nothing selected, no rows until its list comes.
+    func show(_ path: [Crumb]) {
+        crumbs = path
+        selected = nil
+        rows = []
+        refresh()
+    }
 }

@@ -60,6 +60,7 @@ extension FolderSuites {
             #expect(flow.partialWarnings == [FolderFlow.input], "why it stopped, in the card's words")
             #expect(flow.partialNote == "Originals stay where they are. Completed items remain in Trips.")
             flow.donePartial()
+            try await FolderDemo.listed(flow)
             #expect(flow.screen == .list && flow.notice == nil)
             #expect(flow.rows.map(\.name) == ["Travel notes.txt"])
             flow.lock()

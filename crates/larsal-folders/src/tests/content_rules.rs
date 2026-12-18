@@ -1,11 +1,11 @@
 //! FIL-04-T05 to T08, T12 and FIL-06-T04, T05, T16: content, custody and budgets.
 
 use super::common::*;
-use super::{fx, hold_first};
+use super::{fx, hold_first, tree_but_new_firsts};
 use crate::content::{self, Gate, Plan};
 use crate::error::Error;
 use crate::keys::MasterKeys;
-use crate::limits::{GCM_INVOCATIONS, QUEUE, RESERVE_BLOCK};
+use crate::limits::{GCM_INVOCATIONS, MAX_KNOWN, QUEUE, RESERVE_BLOCK};
 use crate::seam;
 use crate::{Phase, Vault};
 use larsal_crypto::secret::SecretBytes;
@@ -657,7 +657,9 @@ fn fil04_t07_authentic_trailing_chunk_removal_is_a_disclosed_limit() {
 
 /// FIL-04.8: a whole other authentic file in a name's place, and an older version, open
 /// as if nothing happened: names bind to a parent, not content to a name. S6's disclosure
-/// limits. The local known-history check that stops automatic use is E23-S4 with S6.
+/// limits. FIL-06.9 (E23-S6): on the Mac whose committed update replaced it, the older
+/// version is known older and answered Changed; a Mac without that record (first use, or
+/// its pins lost) still opens it with no signal.
 #[test]
 fn fil04_t08_authentic_swap_and_replay_pass_and_are_disclosed() {
     let fx = fx("swap");
@@ -679,7 +681,21 @@ fn fil04_t08_authentic_swap_and_replay_pass_and_are_disclosed() {
         .unwrap();
     assert_eq!(saved.outcome, crate::Outcome::Replaced);
     fs::write(&pa, &ra).unwrap();
-    assert_eq!(fx.read(&a), b"content of a", "S6 limit: replay, no signal");
+    let mut out = Vec::new();
+    let here = fx.vault.read_to(&a, &mut out, &mut |_, _| true);
+    assert_eq!(
+        here.err(),
+        Some(Error::Changed),
+        "FIL-06.9: known older here"
+    );
+    assert!(out.is_empty());
+    let stores = crate::Stores::open(&fx.top.join("pins-lost")).unwrap();
+    let other = Vault::unlock(&fx.path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
+    let row = other.lookup(&other.root_dir().unwrap(), "a.txt").unwrap();
+    other
+        .read_to(&row.unwrap().node, &mut out, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(out, b"content of a", "S6 limit: replay, no signal");
 }
 
 /// FIL-06.4: only a stable source is captured: a change while copying, by size or by time,
@@ -872,7 +888,13 @@ fn fil06_t16_the_shared_budget_counts_every_header_and_stops_at_the_end() {
     );
     // A folder's backup is an invocation like any other.
     assert_eq!(fx.vault.make_dir(&root, "sub").err(), Some(Error::Budget));
-    assert_eq!(raw_tree(&fx.path), before, "nothing changed");
+    // F-1264 (FIL-04.9): but the first-level folder the new folder's own mkdir made, which
+    // stays, empty.
+    assert_eq!(
+        tree_but_new_firsts(raw_tree(&fx.path), &before, "d/"),
+        before,
+        "nothing changed"
+    );
     assert!(fx.no_staging_left());
     // An update of an old file: a fresh content key does not reset the header budget.
     let one = fx.find(&root, "one.bin").node;
@@ -1058,4 +1080,317 @@ fn fil06_t10_a_version_digest_is_the_sha256_of_all_its_ciphertext() {
     let node = fx.write(&root, "d.bin", &demo_bytes(70_000, 2));
     let raw = fs::read(raw_path(&fx, "d.bin")).unwrap();
     assert_eq!(fx.digest(&node).hex(), hex(hash::sha256(&[&raw]).expose()));
+}
+
+/// FIL-06.9 (RT-1, F-1199): the known older versions are rebuilt from the recovery store at
+/// each unlock on this Mac: the newer version opens, and the older one put back after a
+/// lock and an unlock is still Changed, unrepaired.
+#[test]
+fn fil06_t09_a_known_older_version_stays_known_across_an_unlock() {
+    let mut fx = fx("known-unlock");
+    let root = fx.root();
+    let a = fx.write(&root, "a.txt", b"version one");
+    let path = raw_path(&fx, "a.txt");
+    let old = fs::read(&path).unwrap();
+    let base = fx.digest(&a);
+    fx.vault
+        .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true)
+        .unwrap();
+    let newer = fs::read(&path).unwrap();
+    fx.reopen();
+    let a = fx.find(&fx.root(), "a.txt").node;
+    assert_eq!(fx.read(&a), b"version two", "the new valid version opens");
+    fs::write(&path, &old).unwrap();
+    let got = fx.vault.read_to(&a, &mut Vec::new(), &mut |_, _| true);
+    assert_eq!(
+        got.err(),
+        Some(Error::Changed),
+        "known older after the unlock"
+    );
+    assert_eq!(fs::read(&path).unwrap(), old, "nothing repaired");
+    fs::write(&path, &newer).unwrap();
+    assert_eq!(fx.read(&a), b"version two");
+}
+
+/// FIL-06.9's bound (RT-1): the history is the recovery store's committed updates. Once the
+/// user discards that record (both its copies go), its older version is known no more and
+/// opens with no signal, as on a Mac without the record.
+#[test]
+fn fil06_t09_a_discarded_record_is_known_no_more() {
+    let fx = fx("known-discard");
+    let root = fx.root();
+    let a = fx.write(&root, "a.txt", b"version one");
+    let path = raw_path(&fx, "a.txt");
+    let old = fs::read(&path).unwrap();
+    let base = fx.digest(&a);
+    fx.vault
+        .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true)
+        .unwrap();
+    let item = fx
+        .vault
+        .recovery_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == Some(crate::OpKind::Update))
+        .unwrap();
+    fx.vault
+        .recovery_discard(&item.id, item.base, item.new)
+        .unwrap();
+    fs::write(&path, &old).unwrap();
+    assert_eq!(
+        fx.read(&a),
+        b"version one",
+        "the bound: no record, no signal"
+    );
+}
+
+/// FIL-06.9 with FIL-06.11 (RT-1): an edit kept beside another writer's version replaced
+/// nothing, so it makes nothing older: both versions are kept (which one keeps the name
+/// follows the two digests, FIL-06.10), and the version the edit was based on, put back at
+/// the name, opens.
+#[test]
+fn fil06_t09_an_edit_kept_as_a_conflict_makes_nothing_older() {
+    let fx = fx("known-admit");
+    let root = fx.root();
+    let a = fx.write(&root, "a.txt", b"version one");
+    let one = fs::read(raw_path(&fx, "a.txt")).unwrap();
+    let base = fx.digest(&a);
+    fx.write(&root, "b.txt", b"their version");
+    let theirs = fs::read(raw_path(&fx, "b.txt")).unwrap();
+    fs::write(raw_path(&fx, "a.txt"), &theirs).unwrap();
+    let saved = fx
+        .vault
+        .update_file(&a, &base, &mut &b"my edit"[..], 7, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(
+        saved.outcome,
+        crate::Outcome::KeptBoth,
+        "kept as a conflict"
+    );
+    let mut versions: Vec<Vec<u8>> = fx.rows(&root).iter().map(|r| fx.read(&r.node)).collect();
+    versions.sort();
+    assert_eq!(
+        versions,
+        [&b"my edit"[..], b"their version", b"their version"],
+        "both versions kept, beside b.txt"
+    );
+    fs::write(raw_path(&fx, "a.txt"), &one).unwrap();
+    assert_eq!(fx.read(&a), b"version one", "its base is not known older");
+}
+
+/// FIL-06.9 (RT-1): an update a crash cut after its swap is finished by the next unlock,
+/// and its base is known older in that session at once, not only from the unlock after.
+#[test]
+fn fil06_t09_an_update_the_resume_finishes_makes_its_base_known_older() {
+    let mut fx = fx("known-resume");
+    let root = fx.root();
+    let a = fx.write(&root, "a.txt", b"version one");
+    let path = raw_path(&fx, "a.txt");
+    let old = fs::read(&path).unwrap();
+    let base = fx.digest(&a);
+    seam::crash_at("update.after_swap");
+    let _ = fx
+        .vault
+        .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true);
+    assert!(seam::crashed(), "the crash after the swap");
+    seam::clear();
+    fx.reopen();
+    let a = fx.find(&fx.root(), "a.txt").node;
+    assert_eq!(fx.read(&a), b"version two", "the resume finished it");
+    fs::write(&path, &old).unwrap();
+    let got = fx.vault.read_to(&a, &mut Vec::new(), &mut |_, _| true);
+    assert_eq!(
+        got.err(),
+        Some(Error::Changed),
+        "known older in this session"
+    );
+}
+
+/// FIL-06.9 (C1-04): an update that is committed, but whose staging folder cannot go because
+/// another writer put a file in it, answers Uncertain, and its base is known older in that
+/// session at once all the same.
+#[test]
+fn fil06_t09_c1_04_an_update_whose_cleanup_fails_makes_its_base_known_older() {
+    let fx = fx("known-uncertain");
+    let a = fx.write(&fx.root(), "a.txt", b"version one");
+    let path = raw_path(&fx, "a.txt");
+    let old = fs::read(&path).unwrap();
+    let base = fx.digest(&a);
+    let folder = fx.path.clone();
+    seam::at_every_point(move |now| {
+        if now == "update.after_old_removed" {
+            let staging = super::custody::stagings(&folder).remove(0);
+            fs::write(staging.join("theirs"), b"x").unwrap();
+        }
+    });
+    let got = fx
+        .vault
+        .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true);
+    seam::clear();
+    assert_eq!(got.err(), Some(Error::Uncertain));
+    let items = fx.vault.recovery_items().unwrap();
+    let update = items.iter().find(|i| i.kind == Some(crate::OpKind::Update));
+    assert_eq!(update.unwrap().state, Some(crate::OpState::Done));
+    fs::write(&path, &old).unwrap();
+    let got = fx.vault.read_to(&a, &mut Vec::new(), &mut |_, _| true);
+    assert_eq!(got.err(), Some(Error::Changed));
+}
+
+/// FIL-06.9 (C1-05): two kept records say that one version is older at one name. Discarding
+/// one of them forgets nothing; the version opens again only when both are gone.
+#[test]
+fn fil06_t09_c1_05_a_discard_forgets_only_what_no_other_record_says() {
+    let fx = fx("known-twice");
+    let a = fx.write(&fx.root(), "a.txt", b"version one");
+    let path = raw_path(&fx, "a.txt");
+    let old = fs::read(&path).unwrap();
+    let base = fx.digest(&a);
+    for _ in 0..2 {
+        fs::write(&path, &old).unwrap();
+        fx.vault
+            .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true)
+            .unwrap();
+    }
+    fs::write(&path, &old).unwrap();
+    let items = fx.vault.recovery_items().unwrap();
+    let updates = items
+        .iter()
+        .filter(|i| i.kind == Some(crate::OpKind::Update));
+    let want = [Err(Error::Changed), Ok(11)];
+    for (item, want) in updates.zip(want) {
+        assert_eq!(item.base, Some(base));
+        fx.vault
+            .recovery_discard(&item.id, item.base, item.new)
+            .unwrap();
+        let got = fx.vault.read_to(&a, &mut Vec::new(), &mut |_, _| true);
+        assert_eq!(got, want);
+    }
+    assert_eq!(fx.vault.recovery_items().unwrap().len(), items.len() - 2);
+}
+
+/// FIL-06.9's other bound (RT-1): a session knows at most `MAX_KNOWN` older versions. Past
+/// them an update still ends Done, and its base is not noted.
+#[test]
+fn fil06_t09_a_session_knows_so_many_older_versions_and_no_more() {
+    let fx = fx("known-most");
+    let a = fx.write(&fx.root(), "a.txt", b"version one");
+    let base = fx.digest(&a);
+    let known = || fx.vault.known_older.lock().unwrap();
+    known().extend((0..MAX_KNOWN).map(|i| ((Vec::new(), i.to_string(), base), 1)));
+    fx.vault
+        .update_file(&a, &base, &mut &b"version two"[..], 11, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(known().len(), MAX_KNOWN);
+    assert_eq!(fx.read(&a), b"version two");
+}
+
+/// RT-6 (FIL-06.4, FIL-06.14): the unlock's sweep takes a folder of this crate's own form
+/// with its one copy, and nothing else in scratch: a folder by any other name stays, also
+/// with a file in it that is named as a copy is, and one of that form that holds more keeps
+/// it, which the next tidy says. An empty one of that form stays too, and nothing is said of
+/// it: it may be a live capture's (C1-03).
+#[test]
+fn fil06_t04_rt6_the_sweep_takes_only_what_a_capture_left() {
+    let mut fx = fx("scratch-others");
+    let scratch = fx.stores_path.join("scratch");
+    let op = |h: &str| scratch.join(format!("op-{}", h.repeat(16)));
+    let others = [scratch.join("notes"), scratch.join("op-notes"), op("0B")];
+    let (left, more, empty) = (op("0a"), op("0c"), op("0d"));
+    fs::create_dir(&empty).unwrap();
+    for dir in others.iter().chain([&left, &more]) {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("ciphertext"), b"demo").unwrap();
+    }
+    fs::write(more.join("note.txt"), b"theirs").unwrap();
+    fx.reopen();
+    assert!(!left.exists(), "what a capture left goes");
+    assert!(empty.is_dir(), "an empty one stays");
+    for dir in &others {
+        assert!(dir.join("ciphertext").is_file(), "{dir:?} stays");
+    }
+    assert_eq!(fs::read(more.join("note.txt")).unwrap(), b"theirs");
+    assert_eq!(fx.vault.tidy(), Err(Error::Uncertain), "said once");
+    assert_eq!(fx.vault.tidy(), Ok(()));
+}
+
+/// RT-6 (FIL-06.4, FIL-06.14): a capture in progress holds its scratch folder's lock, so
+/// another session's unlock on the same stores leaves it and the capture ends whole; the
+/// unlock's sweep takes only what a killed session left (tests/rt_two_macs.rs). Without the
+/// lock, that unlock removes the live copy and the read fails.
+#[test]
+fn fil06_t04_rt6_another_sessions_unlock_leaves_a_live_capture() {
+    let fx = fx("scratch-live");
+    let root = fx.root();
+    let plain = demo_bytes(3 << 20, 9);
+    let node = fx.write(&root, "big.bin", &plain);
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    let (vault, node) = (&fx.vault, &node);
+    std::thread::scope(|s| {
+        let reader = s.spawn(move || {
+            let mut out = Vec::new();
+            let mut first = true;
+            let got = vault.read_to(node, &mut out, &mut |phase, _| {
+                if phase == Phase::Capture && first {
+                    first = false;
+                    held.send(()).unwrap();
+                    wait_go.recv().unwrap();
+                }
+                true
+            });
+            (got, out)
+        });
+        wait_held.recv().unwrap();
+        let other =
+            Vault::unlock(&fx.path, &secret(PASSWORD), &fx.stores, &mut |_, _| true).unwrap();
+        let live = fs::read_dir(fx.stores_path.join("scratch"))
+            .unwrap()
+            .count();
+        go.send(()).unwrap();
+        let (got, out) = reader.join().unwrap();
+        assert_eq!(live, 1, "the live copy's folder stayed");
+        assert_eq!(got, Ok(plain.len() as u64), "the capture ended whole");
+        assert!(out == plain);
+        other.lock();
+    });
+}
+
+/// FIL-06.14 (C1-03, C2-05): one session reads while two others unlock and lock on the same
+/// stores, as a second copy of the app can. No unlock's sweep gets in the way of a capture,
+/// at its first step or its last: every read opens, no session has anything uncertain to
+/// say, and scratch is empty at the end. Red when the sweep tries a folder with no copy in it.
+#[test]
+fn fil06_t14_c2_05_unlocks_beside_a_reader_fail_no_read() {
+    const READS: usize = 2_000;
+    let fx = fx("scratch-beside");
+    let node = fx.write(&fx.root(), "a.bin", b"demo");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    let mut failed = Vec::new();
+    let unlocks: usize = std::thread::scope(|s| {
+        let other = || {
+            let mut unlocks = 0;
+            while !done.load(order) {
+                let password = secret(PASSWORD);
+                let other =
+                    Vault::unlock(&fx.path, &password, &fx.stores, &mut |_, _| true).unwrap();
+                assert_eq!(other.tidy(), Ok(()));
+                other.lock();
+                unlocks += 1;
+            }
+            unlocks
+        };
+        let others = [s.spawn(other), s.spawn(other)];
+        for _ in 0..READS {
+            let got = fx.vault.read_to(&node, &mut Vec::new(), &mut |_, _| true);
+            failed.extend(got.err());
+        }
+        done.store(true, order);
+        others.map(|o| o.join().unwrap()).iter().sum()
+    });
+    println!("{READS} reads beside {unlocks} unlocks");
+    assert_eq!(failed, []);
+    assert_eq!(fx.vault.tidy(), Ok(()));
+    let scratch = fs::read_dir(fx.stores_path.join("scratch")).unwrap();
+    assert_eq!(scratch.count(), 0);
 }

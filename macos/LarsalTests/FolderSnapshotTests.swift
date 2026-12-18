@@ -29,6 +29,7 @@ extension FolderSuites {
             flow.askNewFolder()
             flow.newName = "Photos"
             flow.makeFolder()
+            try await FolderDemo.changed(flow)
             let notes = try #require(flow.rows.first { $0.name == "Travel notes.txt" })
             flow.selected = notes.item
             try await shoot(FolderWindowView(flow: flow), "list", window: true)
@@ -36,6 +37,7 @@ extension FolderSuites {
             flow.askNewFolder()
             flow.newName = "Photos"
             flow.makeFolder()
+            try await FolderDemo.changed(flow)
             try await shoot(FolderDialog(flow: flow), "newfolder")
             flow.cancel()
             flow.selected = notes.item

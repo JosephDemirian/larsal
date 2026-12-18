@@ -30,8 +30,8 @@ pub(crate) fn rng_fails() -> bool {
 pub(crate) use on::{
     Ev, Mode, NoFlush, OFF_THREAD, Point, answer, at_every_point, at_ledger_step, at_points, clear,
     count_kdf, crash_at, crashed, event, fail_at, fail_rng, freed, freed_items, hit, in_worker,
-    kdf_calls, ledger_step, ledger_without_sleep, lock_seen, point, record, rng_fails,
-    take_answers, take_events, take_ledger_steps, take_ticket, ticket, tickets,
+    kdf_calls, ledger_step, ledger_without_sleep, lock_seen, most_read, note_read, point, record,
+    rng_fails, take_answers, take_events, take_ledger_steps, take_ticket, ticket, tickets,
 };
 
 #[cfg(test)]
@@ -82,8 +82,11 @@ mod on {
 
     /// A handle whose sync does not flush the device (round 15, T1). In this crate's own
     /// test build only, store.rs puts each handle it syncs in one, just before its
-    /// `sync_all` and after the sync was asked and recorded, so every sync is still asked,
-    /// recorded and failed at the seam's points as before. A flush (`F_FULLFSYNC`) costs
+    /// `sync_all`, so each sync keeps its place: under the same ask, recorded and failed at
+    /// the seam's points as before. Two of the five (`Fwd::sync`, `Undo::sync`) come right
+    /// after their own Sync was asked or recorded; the record drop's comes under its Remove
+    /// ask, and the two in `commit` under the Journal that `Fwd::journal` asks or `seal`
+    /// records (C2R15-01, guarded by tests/rt_attacks.rs). A flush (`F_FULLFSYNC`) costs
     /// about 5 ms on this Mac and the lib's tests make tens of thousands; no test can see
     /// one, as a crash here is the seam's (`crash_at`), never a power cut. The
     /// integration programs (tests/) and larsal-ffi's tests build this crate as a
@@ -136,6 +139,18 @@ mod on {
         static LEDGER_HOOK: RefCell<Option<LedgerHook>> = const { RefCell::new(None) };
         static LEDGER_RECORD_ONLY: Cell<bool> = const { Cell::new(false) };
         static TICKET: Cell<Option<u64>> = const { Cell::new(None) };
+        static MOST_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One whole read of a small file took `bytes` on this thread.
+    pub(crate) fn note_read(bytes: usize) {
+        MOST_READ.with(|m| m.set(m.get().max(bytes)));
+    }
+
+    /// The most one such read took since the last look: what proves its bound, whatever
+    /// length storage gives the file (C2-10).
+    pub(crate) fn most_read() -> usize {
+        MOST_READ.with(Cell::take)
     }
 
     /// What a test runs at each step of the ledger's wait, with every step so far.

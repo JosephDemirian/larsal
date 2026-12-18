@@ -12,7 +12,7 @@ use crate::store::{self, Fwd, Made, Undo};
 use crate::vault::Digest;
 use larsal_crypto::mac;
 use larsal_crypto::secret::SecretString;
-use larsal_platform::macos::open_regular_in;
+use larsal_platform::macos::{info_in, open_regular_in};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -129,6 +129,8 @@ pub(crate) struct Journal {
     /// V2 (round 13): for a three-step file move, the digest of the file it moves, read
     /// before the record: what a resume proves the file by, where it is now.
     pub(crate) moved: Option<Digest>,
+    /// The length of that file (C2-01). An earlier build's record has the digest alone.
+    pub(crate) moved_size: Option<u64>,
 }
 
 fn kind_text(k: OpKind) -> &'static str {
@@ -194,6 +196,9 @@ fn body_of(j: &Journal) -> String {
     let _ = writeln!(out, "staging={}", j.staging.as_deref().unwrap_or("-"));
     if let Some(moved) = &j.moved {
         let _ = writeln!(out, "moved={}", moved.hex());
+    }
+    if let Some(size) = j.moved_size {
+        let _ = writeln!(out, "moved_size={size}");
     }
     out
 }
@@ -296,6 +301,10 @@ fn parse_body(body: &str, id: &str) -> Option<Journal> {
             Some(text) => digest_of(text)?,
             None => None,
         },
+        moved_size: match get("moved_size") {
+            Some(text) => Some(text.parse().ok()?),
+            None => None,
+        },
     })
 }
 
@@ -326,6 +335,22 @@ impl Record {
             saved: Made::default(),
             copies: Default::default(),
         }
+    }
+
+    /// The lengths a version of this record's can have (C2-01): those of its own copies and
+    /// of the file a move took. `None` for one it cannot say (a copy that is missing, a move
+    /// an earlier build recorded): then any length may be that version's.
+    pub(crate) fn lengths(&self) -> Vec<Option<u64>> {
+        let copy = |name: &str| info_in(&self.dir, OsStr::new(name)).ok().map(|i| i.size);
+        let journal = &self.journal;
+        [
+            journal.base.map(|_| copy(BASE)),
+            journal.new.map(|_| copy(NEW)),
+            journal.moved.map(|_| journal.moved_size),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// The identity this call recorded for its copy or journal file `name`.

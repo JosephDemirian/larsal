@@ -243,7 +243,10 @@ impl<'a> Fwd<'a> {
     #[track_caller]
     pub(crate) fn read_all(self, src: &mut dyn Read, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.ask(Op::Read)?;
-        src.read_to_end(buf)
+        let got = src.read_to_end(buf);
+        #[cfg(test)]
+        crate::seam::note_read(buf.len());
+        got
     }
 
     /// One journal save, asked once: `text` to `scratch`, durable, then at once to `name`,

@@ -354,6 +354,7 @@ fn fx_for(case: &Case, tag: &str) -> Fx {
     let stores = crate::Stores::open(&stores_path).unwrap();
     let vault = Vault::unlock(&path, &secret(PASSWORD), &stores, &mut go()).unwrap();
     Fx {
+        _guard: super::TopGuard(top.clone()),
         top,
         path,
         stores_path,
@@ -654,7 +655,7 @@ fn sealed_folder_delete(fx: &mut Fx) -> Ctx {
             seam::crash_at("stop.after_seal");
         }
     });
-    let _ = fx.vault.delete_dir(&d);
+    let _ = fx.vault.delete_dir(&d, &mut |_, _| true);
     seam::clear();
     Ctx {
         paths: Some((fx.path.clone(), fx.stores_path.clone())),
@@ -907,12 +908,12 @@ fn cases() -> Vec<Case> {
             |v, c| v.rename(&c.nodes[1], &c.nodes[2], "a").map(drop),
         ),
         case("delete a file", one_file, |v, c| {
-            v.delete_file(&c.nodes[1], &c.base.unwrap())
+            v.delete_file(&c.nodes[1], &c.base.unwrap(), &mut |_, _| true)
         }),
         case(
             "delete a shortened file",
             |fx| named_file(fx, &long_name()),
-            |v, c| v.delete_file(&c.nodes[1], &c.base.unwrap()),
+            |v, c| v.delete_file(&c.nodes[1], &c.base.unwrap(), &mut |_, _| true),
         ),
         // C1R8-01 (d): the CONTENT rename, its check and its re-read.
         case(
@@ -925,7 +926,7 @@ fn cases() -> Vec<Case> {
                     ..Ctx::default()
                 }
             },
-            |v, c| v.delete_dir(&c.nodes[1]),
+            |v, c| v.delete_dir(&c.nodes[1], &mut |_, _| true),
         ),
         case(
             "delete a shortened folder",
@@ -937,7 +938,7 @@ fn cases() -> Vec<Case> {
                     ..Ctx::default()
                 }
             },
-            |v, c| v.delete_dir(&c.nodes[1]),
+            |v, c| v.delete_dir(&c.nodes[1], &mut |_, _| true),
         ),
         // C1R8-05: the sites no case ran in the first round 9 sweep, each by behaviour.
         // An update whose name holds another version than its base: kept as a conflict
@@ -953,7 +954,7 @@ fn cases() -> Vec<Case> {
             ..case(
                 "delete a file over another writer's version",
                 changed_file,
-                |v, c| v.delete_file(&c.nodes[1], &c.base.unwrap()),
+                |v, c| v.delete_file(&c.nodes[1], &c.base.unwrap(), &mut |_, _| true),
             )
         },
         // Another writer replaces the file after its base is kept: what went aside is not
@@ -964,7 +965,7 @@ fn cases() -> Vec<Case> {
             })),
             whole: Err(Error::DeleteConflict),
             ..case("delete a file another writer changes", one_file, |v, c| {
-                v.delete_file(&c.nodes[1], &c.base.unwrap())
+                v.delete_file(&c.nodes[1], &c.base.unwrap(), &mut |_, _| true)
             })
         },
         // An item arrives in the folder's content before its node goes aside: the node
@@ -986,7 +987,7 @@ fn cases() -> Vec<Case> {
                         ..Ctx::default()
                     }
                 },
-                |v, c| v.delete_dir(&c.nodes[1]),
+                |v, c| v.delete_dir(&c.nodes[1], &mut |_, _| true),
             )
         },
         // A folder node whose ID another folder uses: only the node goes, then Done.
@@ -1004,7 +1005,7 @@ fn cases() -> Vec<Case> {
                     ..Ctx::default()
                 }
             },
-            |v, c| v.delete_dir(&c.nodes[1]),
+            |v, c| v.delete_dir(&c.nodes[1], &mut |_, _| true),
         ),
         // A three-step move of a folder to a plain name whose source goes before its
         // second step: the plain home it made is removed (its put back, run_back), Changed.
@@ -1046,7 +1047,7 @@ fn cases() -> Vec<Case> {
                         ..Ctx::default()
                     }
                 },
-                |v, c| v.delete_tree(&c.nodes[1]),
+                |v, c| v.delete_tree(&c.nodes[1], &mut |_, _| true),
             )
         },
         case("names free", three_files, |v, c| {
@@ -1122,7 +1123,9 @@ fn cases() -> Vec<Case> {
         resume("unlock: a delete's resume", |fx| {
             crashed_in(fx, "delete.after_aside", |fx| {
                 let ctx = one_file(fx);
-                let _ = fx.vault.delete_file(&ctx.nodes[1], &ctx.base.unwrap());
+                let _ = fx
+                    .vault
+                    .delete_file(&ctx.nodes[1], &ctx.base.unwrap(), &mut |_, _| true);
             })
         }),
         // U3 (round 12): a shortened file's node aside, resumed to Done: its name file and
@@ -1130,7 +1133,9 @@ fn cases() -> Vec<Case> {
         resume("unlock: a shortened file delete's resume", |fx| {
             crashed_in(fx, "delete.after_aside", |fx| {
                 let ctx = named_file(fx, &long_name());
-                let _ = fx.vault.delete_file(&ctx.nodes[1], &ctx.base.unwrap());
+                let _ = fx
+                    .vault
+                    .delete_file(&ctx.nodes[1], &ctx.base.unwrap(), &mut |_, _| true);
             })
         }),
         resume("unlock: a new folder's resume", |fx| {
@@ -1158,13 +1163,13 @@ fn cases() -> Vec<Case> {
         resume("unlock: a folder delete's resume", |fx| {
             crashed_in(fx, "rmdir.after_aside", |fx| {
                 let d = fx.vault.make_dir(&fx.root(), "empty").unwrap();
-                let _ = fx.vault.delete_dir(&d);
+                let _ = fx.vault.delete_dir(&d, &mut |_, _| true);
             })
         }),
         resume("unlock: a folder delete's resume after its content", |fx| {
             crashed_in(fx, "rmdir.after_content", |fx| {
                 let d = fx.vault.make_dir(&fx.root(), "empty").unwrap();
-                let _ = fx.vault.delete_dir(&d);
+                let _ = fx.vault.delete_dir(&d, &mut |_, _| true);
             })
         }),
         resume("unlock: a move's resume", |fx| {
@@ -1243,7 +1248,9 @@ fn cases() -> Vec<Case> {
             |fx| {
                 let ctx = crashed_in(fx, "delete.after_aside", |fx| {
                     let ctx = one_file(fx);
-                    let _ = fx.vault.delete_file(&ctx.nodes[1], &ctx.base.unwrap());
+                    let _ = fx
+                        .vault
+                        .delete_file(&ctx.nodes[1], &ctx.base.unwrap(), &mut |_, _| true);
                 });
                 std::fs::write(staging_of(fx).join("node"), seal_plain(&ENC, &plain(8))).unwrap();
                 ctx
@@ -1257,7 +1264,7 @@ fn cases() -> Vec<Case> {
                 let other = fx.vault.make_dir(&fx.root(), "other").unwrap();
                 let ctx = crashed_in(fx, "rmdir.after_aside", |fx| {
                     let d = fx.vault.make_dir(&fx.root(), "empty").unwrap();
-                    let _ = fx.vault.delete_dir(&d);
+                    let _ = fx.vault.delete_dir(&d, &mut |_, _| true);
                 });
                 std::fs::write(
                     staging_of(fx).join("node").join("dir.c9r"),
@@ -1384,6 +1391,30 @@ fn part<'a>(map: &'a BTreeMap<String, String>, prefix: &str) -> BTreeMap<&'a str
         .filter(|(k, _)| k.starts_with(prefix))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect()
+}
+
+/// `after` without each first-level folder (`v/d/XX`) that `before` lacks and that holds
+/// nothing: a stopped new folder leaves the one its own mkdir made (F-1264, FIL-04.9).
+fn but_new_firsts(
+    after: BTreeMap<String, String>,
+    before: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let empty_new_first = |k: &String| {
+        k.len() == "v/d/XX".len()
+            && k.starts_with("v/d/")
+            && !before.contains_key(k)
+            && !after.keys().any(|o| o.starts_with(&format!("{k}/")))
+    };
+    let gone: Vec<String> = after
+        .keys()
+        .filter(|k| empty_new_first(k))
+        .cloned()
+        .collect();
+    let mut after = after;
+    for k in gone {
+        after.remove(&k);
+    }
+    after
 }
 
 /// A case's call on this thread, with its seams and its hook: the answer, the events,
@@ -1515,7 +1546,7 @@ fn stop_at(
     );
     // Right after the call, before any unlock: the end state, by bytes.
     let made: Vec<String> = records(&fx).difference(&had).cloned().collect();
-    let after = raw(&p);
+    let after = but_new_firsts(raw(&p), &before);
     match case.class {
         Class::U => {
             let want = with_changes(&before, changes.as_ref());
@@ -1744,8 +1775,9 @@ const LOCK_CALLS: &[(&str, &str, usize)] = &[
     ("write.rs", "block_done()", 4),
     ("write.rs", ".gate(", 4),
     ("write.rs", ".pass(", 1),
-    // The fifth: a three-step file move's digest, read before its record (V2, round 13).
-    ("write.rs", ".digest_of(", 5),
+    // One for every look at a version (`found_at`); the last: a three-step file move's
+    // digest, read before its record (V2, round 13).
+    ("write.rs", ".digest_of(", 4),
     ("vault.rs", "entry_allowed()", 1),
     ("read.rs", ".gate(", 4),
     ("read.rs", ".pass(", 1),
@@ -1881,22 +1913,22 @@ fn forward_sites() -> BTreeSet<String> {
 /// named.
 const NOT_SWEPT: &[(&str, &str, &str)] = &[
     (
-        "vault.rs:466",
+        "vault.rs:475",
         "fill_new_folder",
         "runs inside creating a folder, before the vault is handed out; no lock can reach it",
     ),
     (
-        "vault.rs:469",
+        "vault.rs:478",
         "fill_new_folder",
         "runs inside creating a folder, before the vault is handed out; no lock can reach it",
     ),
     (
-        "vault.rs:470",
+        "vault.rs:479",
         "fill_new_folder",
         "runs inside creating a folder, before the vault is handed out; no lock can reach it",
     ),
     (
-        "vault.rs:471",
+        "vault.rs:480",
         "fill_new_folder",
         "runs inside creating a folder, before the vault is handed out; no lock can reach it",
     ),
@@ -2479,7 +2511,7 @@ fn checker_stop(
     seam::clear();
     assert!(fired.get(), "{what}: the point came");
     assert_eq!(got, Err(Error::Locked), "{what}: the answer");
-    let after = raw(&p);
+    let after = but_new_firsts(raw(&p), &before);
     assert_eq!(
         part(&after, "v/"),
         part(&before, "v/"),
@@ -2595,7 +2627,7 @@ fn fil06_t07_c1r8_01_checker_stops_leave_the_folder_as_before() {
         fx,
         "a folder delete, at its content's move into staging",
         nth(Point::Ask(Op::Rename), "delete_dir_steps", 2),
-        |v| v.delete_dir(&d),
+        |v| v.delete_dir(&d, &mut |_, _| true),
         |fx| {
             assert_eq!(
                 fx.names(&fx.root()),
@@ -2756,4 +2788,53 @@ fn fil05_t14_c1r8_10_a_revoke_in_the_ledger_wait_stops_it_at_the_next_check() {
     assert_eq!(got, Err(Error::Locked), "the answer");
     assert_eq!(steps.len(), at, "no step, and so no try, after the revoke");
     assert_eq!(checks.get(), 1, "the next check saw it");
+}
+
+/// FIL-06.13 (E23-S6): a capture no longer flushes its scratch copy (read.rs,
+/// `copy_verified`), so the base copy an update keeps is made durable by `keep_base`
+/// itself: from the copy's making to the record save that names it, `keep_base` syncs
+/// the copy after its last byte, then the record's folder.
+#[test]
+fn fil06_t13_e23s6_an_update_syncs_its_base_copy_before_its_record_names_it() {
+    let mut fx = fx("base-sync");
+    let ctx = one_file(&mut fx);
+    seam::record();
+    let got = update_call(&fx.vault, &ctx);
+    let events = seam::take_events();
+    seam::clear();
+    assert_eq!(got, Ok(()), "the update");
+    let forward: Vec<(Op, String)> = events
+        .iter()
+        .filter(|e| e.mode == Mode::Forward)
+        .filter_map(|e| Some((e.op?, enclosing(e.at))))
+        .collect();
+    let made = forward
+        .iter()
+        .position(|(op, f)| *op == Op::Create && f == "keep_base")
+        .expect("the base copy made");
+    let named = made
+        + forward[made..]
+            .iter()
+            .position(|(op, _)| *op == Op::Journal)
+            .expect("the record saved after the copy");
+    let between = &forward[made..named];
+    let syncs: Vec<usize> = (0..between.len())
+        .filter(|&i| between[i].0 == Op::Sync)
+        .collect();
+    let last_byte = between
+        .iter()
+        .rposition(|(op, f)| *op == Op::Write && f == "copy_verified")
+        .expect("the copy's bytes");
+    assert_eq!(
+        syncs
+            .iter()
+            .map(|&i| between[i].1.as_str())
+            .collect::<Vec<_>>(),
+        ["keep_base", "keep_base"],
+        "the copy, then the record's folder"
+    );
+    assert!(
+        syncs[0] > last_byte,
+        "the copy is synced after its last byte"
+    );
 }

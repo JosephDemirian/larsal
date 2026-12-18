@@ -2,11 +2,11 @@
 //! a change can stop.
 
 use super::common::*;
-use super::{Fx, SWAP_UNSUPPORTED, fx};
+use super::{Fx, PROBING, SWAP_PROBE, SWAP_UNSUPPORTED, fx};
 use crate::error::{Error, io};
 use crate::limits::RECOVERY_CEILING;
 use crate::recovery::{OpKind, OpState};
-use crate::seam;
+use crate::seam::{self, Point};
 use crate::{Kept, Node, Outcome};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -679,6 +679,7 @@ fn fil06_t11_a_candidate_version_must_prove_itself() {
 #[test]
 fn fil06_t11_two_offline_macs_keep_both() {
     let top = fresh("two-macs");
+    let _top = super::TopGuard(top.clone());
     let path_a = top.join("mac-a");
     make_folder(&path_a, PASSWORD);
     let stores_a = crate::Stores::open(&top.join("stores-a")).unwrap();
@@ -807,7 +808,7 @@ fn fil06_t12_delete_meets_edit() {
     let edited = seal_plain(&ENC, b"edited elsewhere");
     fs::write(&path, &edited).unwrap();
     assert_eq!(
-        fx.vault.delete_file(&node, &base).err(),
+        fx.vault.delete_file(&node, &base, &mut |_, _| true).err(),
         Some(Error::DeleteConflict)
     );
     assert_eq!(fs::read(&path).unwrap(), edited);
@@ -837,7 +838,7 @@ fn fil06_t12_delete_meets_edit() {
         }
     });
     assert_eq!(
-        fx.vault.delete_file(&node, &base).err(),
+        fx.vault.delete_file(&node, &base, &mut |_, _| true).err(),
         Some(Error::DeleteConflict)
     );
     seam::clear();
@@ -846,7 +847,9 @@ fn fil06_t12_delete_meets_edit() {
 
     // A true delete: the file is gone from storage, and durable here.
     let base = fx.digest(&node);
-    fx.vault.delete_file(&node, &base).unwrap();
+    fx.vault
+        .delete_file(&node, &base, &mut |_, _| true)
+        .unwrap();
     assert!(fx.vault.lookup(&root, "file.txt").unwrap().is_none());
     let item = fx
         .vault
@@ -866,7 +869,7 @@ fn fil06_t12_delete_meets_edit() {
     assert_eq!(back, b"edited at the worst moment");
     // Already gone: said, not a success.
     assert_eq!(
-        fx.vault.delete_file(&node, &base).err(),
+        fx.vault.delete_file(&node, &base, &mut |_, _| true).err(),
         Some(Error::Changed)
     );
     assert!(fx.no_staging_left());
@@ -929,7 +932,10 @@ fn fil06_t12_tree_delete_and_a_change_on_the_way() {
     fx.write(&sub, &long, b"three");
     fx.vault.make_dir(&sub, "empty").unwrap();
     // A non-empty folder alone is refused.
-    assert_eq!(fx.vault.delete_dir(&top).err(), Some(Error::DeleteConflict));
+    assert_eq!(
+        fx.vault.delete_dir(&top, &mut |_, _| true).err(),
+        Some(Error::DeleteConflict)
+    );
     assert_eq!(fx.read(&two), b"two");
 
     // The version of `two` changes after the look: the walk stops at it.
@@ -946,7 +952,7 @@ fn fil06_t12_tree_delete_and_a_change_on_the_way() {
             fs::rename(&next, &at).unwrap();
         }
     });
-    let got = fx.vault.delete_tree(&top);
+    let got = fx.vault.delete_tree(&top, &mut |_, _| true);
     seam::clear();
     // Whichever file the walk reached first, the edited one stays and the folder too.
     assert!(matches!(got, Err(Error::DeleteConflict)), "{got:?}");
@@ -956,7 +962,7 @@ fn fil06_t12_tree_delete_and_a_change_on_the_way() {
 
     // Now whole: everything goes, and everything is durable here.
     let top = fx.find(&root, "top").node;
-    fx.vault.delete_tree(&top).unwrap();
+    fx.vault.delete_tree(&top, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&root, "top").unwrap().is_none());
     let content = raw_tree(&fx.path);
     assert_eq!(
@@ -1033,7 +1039,7 @@ fn fil06_t12_a_tree_delete_never_follows_an_id_another_folder_uses() {
     assert_eq!(fx.names(&y), fx.names(&qx), "both renames kept");
     let shared = fx.path.join(dir_path(&ENC, &MAC, &x_id));
     let shared_before = raw_tree(&shared);
-    fx.vault.delete_tree(&y).unwrap();
+    fx.vault.delete_tree(&y, &mut |_, _| true).unwrap();
     assert!(
         fx.vault.lookup(&p, "y").unwrap().is_none(),
         "this node goes"
@@ -1048,7 +1054,7 @@ fn fil06_t12_a_tree_delete_never_follows_an_id_another_folder_uses() {
     fs::write(again.join("dir.c9r"), &x_id).unwrap();
     let z = fx.find(&p, "z").node;
     seam::crash_at("rmdir.after_aside");
-    assert!(fx.vault.delete_tree(&z).is_err());
+    assert!(fx.vault.delete_tree(&z, &mut |_, _| true).is_err());
     seam::clear();
     fx.reopen();
     let root = fx.root();
@@ -1072,7 +1078,7 @@ fn fil06_t12_a_tree_delete_never_follows_an_id_another_folder_uses() {
     fs::write(twin.join("dir.c9r"), &s_id).unwrap();
     let inner = fx.path.join(dir_path(&ENC, &MAC, &s_id));
     let inner_before = raw_tree(&inner);
-    fx.vault.delete_tree(&top).unwrap();
+    fx.vault.delete_tree(&top, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&p, "top").unwrap().is_none());
     let top_content = fx
         .path
@@ -1107,13 +1113,16 @@ fn fil06_t12_an_item_arriving_during_rmdir_keeps_the_folder() {
             fs::write(&at, &raw).unwrap();
         }
     });
-    assert_eq!(fx.vault.delete_dir(&dir).err(), Some(Error::DeleteConflict));
+    assert_eq!(
+        fx.vault.delete_dir(&dir, &mut |_, _| true).err(),
+        Some(Error::DeleteConflict)
+    );
     seam::clear();
     assert_eq!(fx.read(&fx.find(&dir, "late.txt").node), b"late");
     assert_eq!(fx.find(&root, "dir").kind, crate::Kind::Dir);
     assert!(fx.no_staging_left());
     fs::remove_file(late).unwrap();
-    fx.vault.delete_dir(&dir).unwrap();
+    fx.vault.delete_dir(&dir, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&root, "dir").unwrap().is_none());
     assert!(fx.no_staging_left());
 }
@@ -1147,7 +1156,7 @@ fn fil06_t08_a_stale_folder_handle_changes_nothing() {
     // p/a deleted and made again with a child: the old handle moved into that child would
     // take the new a below itself.
     let a = fx.vault.make_dir(&p, "a").unwrap();
-    fx.vault.delete_dir(&a).unwrap();
+    fx.vault.delete_dir(&a, &mut |_, _| true).unwrap();
     let a2 = fx.vault.make_dir(&p, "a").unwrap();
     let c = fx.vault.make_dir(&a2, "c").unwrap();
     fx.write(&c, "f.txt", b"inside the new a");
@@ -1164,13 +1173,19 @@ fn fil06_t08_a_stale_folder_handle_changes_nothing() {
     // p/g.txt deleted, and a folder made at its name.
     let g = fx.write(&p, "g.txt", b"gone");
     let g_base = fx.digest(&g);
-    fx.vault.delete_file(&g, &g_base).unwrap();
+    fx.vault.delete_file(&g, &g_base, &mut |_, _| true).unwrap();
     fx.vault.make_dir(&p, "g.txt").unwrap();
     let before = raw_tree(&fx.path);
     let records = record_dirs(&fx).len();
     assert_eq!(fx.vault.rename(&a, &c, "moved").err(), Some(Error::Changed));
-    assert_eq!(fx.vault.delete_dir(&e).err(), Some(Error::Changed));
-    assert_eq!(fx.vault.delete_tree(&t).err(), Some(Error::Changed));
+    assert_eq!(
+        fx.vault.delete_dir(&e, &mut |_, _| true).err(),
+        Some(Error::Changed)
+    );
+    assert_eq!(
+        fx.vault.delete_tree(&t, &mut |_, _| true).err(),
+        Some(Error::Changed)
+    );
     // As a parent too: nothing lands in the moved folder through its old place.
     assert_eq!(fx.vault.make_dir(&e, "x").err(), Some(Error::Changed));
     assert_eq!(
@@ -1194,7 +1209,7 @@ fn fil06_t08_a_stale_folder_handle_changes_nothing() {
         Some(Error::Changed)
     );
     assert_eq!(
-        fx.vault.delete_file(&g, &g_base).err(),
+        fx.vault.delete_file(&g, &g_base, &mut |_, _| true).err(),
         Some(Error::Changed)
     );
     assert_eq!(fx.vault.rename(&g, &q, "g.txt").err(), Some(Error::Changed));
@@ -1218,7 +1233,7 @@ fn fil06_t08_a_stale_folder_handle_changes_nothing() {
             fs::write(at.join("dir.c9r"), &other).unwrap();
         }
     });
-    let got = fx.vault.delete_dir(&s);
+    let got = fx.vault.delete_dir(&s, &mut |_, _| true);
     seam::clear();
     assert_eq!(got.err(), Some(Error::Changed));
     assert_eq!(
@@ -1245,8 +1260,14 @@ fn fil06_t12_a_tree_delete_of_the_top_folder_is_refused() {
     let deep = fx.write(&x, "f.txt", b"two levels down");
     let before = raw_tree(&fx.path);
     let records = record_dirs(&fx).len();
-    assert_eq!(fx.vault.delete_tree(&root).err(), Some(Error::Open));
-    assert_eq!(fx.vault.delete_dir(&root).err(), Some(Error::Open));
+    assert_eq!(
+        fx.vault.delete_tree(&root, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
+    assert_eq!(
+        fx.vault.delete_dir(&root, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
     assert_eq!(raw_tree(&fx.path), before);
     assert_eq!(record_dirs(&fx).len(), records);
     assert!(fx.no_staging_left());
@@ -1284,8 +1305,14 @@ fn fil06_t03_a_walk_limit_anywhere_refuses_deletes_and_moves() {
     let q = fx.vault.make_dir(&root, "q").unwrap();
     let refused_whole = |fx: &Fx| {
         let before = raw_tree(&fx.path);
-        assert_eq!(fx.vault.delete_tree(&x).err(), Some(Error::Open));
-        assert_eq!(fx.vault.delete_dir(&e).err(), Some(Error::Open));
+        assert_eq!(
+            fx.vault.delete_tree(&x, &mut |_, _| true).err(),
+            Some(Error::Open)
+        );
+        assert_eq!(
+            fx.vault.delete_dir(&e, &mut |_, _| true).err(),
+            Some(Error::Open)
+        );
         assert_eq!(fx.vault.rename(&a, &q, "a").err(), Some(Error::Open));
         assert_eq!(raw_tree(&fx.path), before);
         assert!(fx.no_staging_left());
@@ -1303,8 +1330,8 @@ fn fil06_t03_a_walk_limit_anywhere_refuses_deletes_and_moves() {
     // At the limit everything works.
     let one = content_of(&fx, &id_of(&big)).join(raw_name(&ENC, &MAC, &id_of(&big), "f0"));
     fs::remove_file(one).unwrap();
-    fx.vault.delete_tree(&x).unwrap();
-    fx.vault.delete_dir(&e).unwrap();
+    fx.vault.delete_tree(&x, &mut |_, _| true).unwrap();
+    fx.vault.delete_dir(&e, &mut |_, _| true).unwrap();
     fx.vault.rename(&a, &q, "a").unwrap();
     assert!(fx.vault.lookup(&p, "x").unwrap().is_none());
     assert!(fx.vault.lookup(&p, "e").unwrap().is_none());
@@ -1327,7 +1354,7 @@ fn fil06_t12_the_outside_walk_sees_every_twin_and_skips_only_the_deleted_node() 
     fx.write(&sub, "inner.txt", b"inner");
     plant_node(&fx, &id_of(&p), "s2", &id_of(&sub));
     let inner = raw_tree(&content_of(&fx, &id_of(&sub)));
-    fx.vault.delete_tree(&top).unwrap();
+    fx.vault.delete_tree(&top, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&p, "top").unwrap().is_none());
     assert_eq!(raw_tree(&content_of(&fx, &id_of(&sub))), inner);
     let s2 = fx.find(&p, "s2").node;
@@ -1340,7 +1367,10 @@ fn fil06_t12_the_outside_walk_sees_every_twin_and_skips_only_the_deleted_node() 
     plant_node(&fx, &id_of(&t), "b", &id_of(&ta));
     plant_node(&fx, &id_of(&q), "x", &id_of(&ta));
     let before = raw_tree(&fx.path);
-    assert_eq!(fx.vault.delete_tree(&t).err(), Some(Error::Open));
+    assert_eq!(
+        fx.vault.delete_tree(&t, &mut |_, _| true).err(),
+        Some(Error::Open)
+    );
     assert_eq!(raw_tree(&fx.path), before);
 
     // Folder nodes whose ID has no content folder: one at the top, one in a moved folder.
@@ -1350,8 +1380,8 @@ fn fil06_t12_the_outside_walk_sees_every_twin_and_skips_only_the_deleted_node() 
     let w = fx.vault.make_dir(&p, "w").unwrap();
     fx.write(&w, "g.txt", b"goes");
     let v = fx.vault.make_dir(&p, "v").unwrap();
-    fx.vault.delete_tree(&w).unwrap();
-    fx.vault.delete_dir(&v).unwrap();
+    fx.vault.delete_tree(&w, &mut |_, _| true).unwrap();
+    fx.vault.delete_dir(&v, &mut |_, _| true).unwrap();
     fx.vault.rename(&m, &q, "m").unwrap();
     assert!(fx.vault.lookup(&p, "w").unwrap().is_none());
     assert!(fx.vault.lookup(&p, "v").unwrap().is_none());
@@ -1371,7 +1401,7 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
     let e = fx.vault.make_dir(&root, "e").unwrap();
     let e_id = id_of(&e);
     seam::crash_at("rmdir.after_aside");
-    assert!(fx.vault.delete_dir(&e).is_err());
+    assert!(fx.vault.delete_dir(&e, &mut |_, _| true).is_err());
     seam::clear();
     assert!(
         fx.vault.lookup(&root, "e").unwrap().is_none(),
@@ -1406,7 +1436,7 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
     let f = fx.vault.make_dir(&root, "f").unwrap();
     let f_id = id_of(&f);
     seam::crash_at("rmdir.after_aside");
-    assert!(fx.vault.delete_dir(&f).is_err());
+    assert!(fx.vault.delete_dir(&f, &mut |_, _| true).is_err());
     seam::clear();
     fx.reopen();
     let root = fx.root();
@@ -1427,7 +1457,7 @@ fn fil06_t07_an_rmdir_resume_keeps_an_item_that_arrived() {
     let g_id = id_of(&g);
     let other = id_of(&fx.vault.make_dir(&root, "other").unwrap());
     seam::crash_at("rmdir.after_aside");
-    assert!(fx.vault.delete_dir(&g).is_err());
+    assert!(fx.vault.delete_dir(&g, &mut |_, _| true).is_err());
     seam::clear();
     // g's staging folder: the one that is not e's held one.
     let staging = staging_dirs(&fx.path)
@@ -1472,13 +1502,13 @@ fn fil06_t12_delete_dir_of_a_shared_empty_folder_removes_only_its_node() {
     let y = fx.find(&p, "y").node;
     let shared = content_of(&fx, &id_of(&x));
     let before = raw_tree(&shared);
-    fx.vault.delete_dir(&y).unwrap();
+    fx.vault.delete_dir(&y, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&p, "y").unwrap().is_none());
     assert_eq!(raw_tree(&shared), before, "the shared content stays");
     assert!(fx.rows(&x).is_empty(), "the other still lists");
     let child = fx.vault.make_dir(&x, "child").unwrap();
-    fx.vault.delete_dir(&child).unwrap();
-    fx.vault.delete_dir(&x).unwrap();
+    fx.vault.delete_dir(&child, &mut |_, _| true).unwrap();
+    fx.vault.delete_dir(&x, &mut |_, _| true).unwrap();
     assert!(fx.vault.lookup(&q, "x").unwrap().is_none());
     assert!(!shared.exists(), "alone now: its content goes");
     assert!(fx.no_staging_left());
@@ -1625,7 +1655,7 @@ fn do_delete(
     base: &crate::Digest,
     _: &[u8],
 ) -> Result<(), Error> {
-    fx.vault.delete_file(top, base)
+    fx.vault.delete_file(top, base, &mut |_, _| true)
 }
 fn do_rmdir(
     fx: &Fx,
@@ -1635,7 +1665,7 @@ fn do_rmdir(
     _: &crate::Digest,
     _: &[u8],
 ) -> Result<(), Error> {
-    fx.vault.delete_dir(dir)
+    fx.vault.delete_dir(dir, &mut |_, _| true)
 }
 
 fn crash_cases() -> Vec<Case> {
@@ -2103,7 +2133,7 @@ fn fil06_t10_no_clear_marker_in_raw_objects_and_it_comes_back_after_unlock() {
         .vault
         .make_dir(&root, "DEMO-UNIQUE-NAME-MARKER-dir")
         .unwrap();
-    fx.vault.delete_dir(&dir).unwrap();
+    fx.vault.delete_dir(&dir, &mut |_, _| true).unwrap();
     let current = fx.digest(&node);
     seam::crash_at("update.after_stage");
     let _ = fx.vault.update_file(
@@ -2158,6 +2188,28 @@ fn fil06_t10_no_clear_marker_in_raw_objects_and_it_comes_back_after_unlock() {
     assert_eq!(fx.vault.recovery_items().err(), Some(Error::Locked));
 }
 
+/// FIL-06.10 (E23-S6): the search the no-clear-marker tests rest on finds a marker wherever
+/// it lies in a file or a name, after a false start too, and nothing else.
+#[test]
+fn fil06_t10_e23s6_the_marker_search_finds_a_marker_wherever_it_lies() {
+    let top = fresh("marker-search");
+    let _top = super::TopGuard(top.clone());
+    fs::create_dir_all(top.join("a/b")).unwrap();
+    for (bytes, there) in [
+        (&b"MARK first"[..], true),
+        (b"at the end MARK", true),
+        (b"MMARK, MAMARK", true),
+        (b"MAR", false),
+        (b"MARk and M", false),
+        (b"", false),
+    ] {
+        fs::write(top.join("a/b/file"), bytes).unwrap();
+        assert_eq!(tree_holds(&top, b"MARK"), there, "{bytes:?}");
+    }
+    fs::create_dir(top.join("a/in-a-MARK-name")).unwrap();
+    assert!(tree_holds(&top, b"MARK"), "in a name");
+}
+
 /// FIL-06.13: the ceiling, and what one change needs, before anything changes. Nothing is
 /// pruned to fit. A read is never stopped by it.
 #[test]
@@ -2207,7 +2259,7 @@ fn fil06_t13_recovery_ceiling_below_at_and_over() {
         .ceiling
         .store(used(&fx) + journal + stored_old - 1, Ordering::SeqCst);
     assert_eq!(
-        fx.vault.delete_file(&node, &base).err(),
+        fx.vault.delete_file(&node, &base, &mut |_, _| true).err(),
         Some(Error::Recovery)
     );
     assert_eq!(raw_tree(&fx.path), before, "stopped before any change");
@@ -2567,7 +2619,7 @@ fn fil06_t12_a_resumed_delete_reads_the_node_it_set_aside() {
     let w = fx.vault.make_dir(&root, "w").unwrap();
     let (z_id, w_id) = (id_of(&z), id_of(&w));
     seam::crash_at("rmdir.after_aside");
-    assert!(fx.vault.delete_dir(&z).is_err());
+    assert!(fx.vault.delete_dir(&z, &mut |_, _| true).is_err());
     seam::clear();
     fs::write(
         raw_path(&fx, &z_id, "late.txt"),
@@ -2621,7 +2673,10 @@ fn fil06_t12_delete_dir_of_a_shared_folder_that_holds_items_is_refused() {
     plant_node(&fx, &id_of(&p), "y", &id_of(&x));
     let y = fx.find(&p, "y").node;
     let before = raw_tree(&fx.path);
-    assert_eq!(fx.vault.delete_dir(&y).err(), Some(Error::DeleteConflict));
+    assert_eq!(
+        fx.vault.delete_dir(&y, &mut |_, _| true).err(),
+        Some(Error::DeleteConflict)
+    );
     assert_eq!(raw_tree(&fx.path), before);
     assert_eq!(fx.read(&fx.find(&y, "kept.txt").node), b"kept");
 }
@@ -3214,4 +3269,473 @@ fn fil06_t08_an_unproven_removal_by_another_caller_is_said_by_the_next_tidy() {
         "the next tidy says it"
     );
     assert_eq!(fx.vault.tidy(), Ok(()), "once");
+}
+
+/// FIL-06.12, F-441 (C1R3-F3's Y07): a tree delete of a folder whose twin is its sibling
+/// takes only its node and no file, and its one Rmdir record says Done, not Published,
+/// when the call returns.
+#[test]
+fn fil06_t12_f441_y07_a_shared_node_delete_ends_its_one_record_done() {
+    let fx = fx("y07-shared-done");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let x = fx.vault.make_dir(&p, "x").unwrap();
+    fx.write(&x, "f.txt", b"the twin's file");
+    plant_node(&fx, &id_of(&p), "y", &id_of(&x));
+    let y = fx.find(&p, "y").node;
+    let shared = content_of(&fx, &id_of(&x));
+    let before = raw_tree(&shared);
+    fx.vault.delete_tree(&y, &mut |_, _| true).unwrap();
+    assert!(fx.vault.lookup(&p, "y").unwrap().is_none(), "its node goes");
+    assert_eq!(raw_tree(&shared), before, "no file is taken");
+    let items = fx.vault.recovery_items().unwrap();
+    let rmdir: Vec<_> = items
+        .iter()
+        .filter(|i| i.kind == Some(OpKind::Rmdir))
+        .collect();
+    assert_eq!(rmdir.len(), 1, "one Rmdir record");
+    assert_eq!(rmdir[0].state, Some(OpState::Done), "it says Done");
+    assert!(
+        !items.iter().any(|i| i.kind == Some(OpKind::Delete)),
+        "no file record"
+    );
+    assert!(fx.no_staging_left());
+}
+
+/// FIL-06.12, F-441 (C1R3-F3's Z12): an empty folder's delete cut once its node is aside,
+/// and the same node put back at its name before the restart (as a sync would): the resume
+/// finds the name taken and nothing aside, so the record ends Aborted and nothing goes; the
+/// folder keeps its content folder and still lists.
+#[test]
+fn fil06_t12_f441_z12_an_rmdir_resume_with_its_node_back_at_its_name_removes_nothing() {
+    let mut fx = fx("z12-node-back");
+    let root = fx.root();
+    let e = fx.vault.make_dir(&root, "e").unwrap();
+    let e_id = id_of(&e);
+    seam::crash_at("rmdir.after_aside");
+    assert!(fx.vault.delete_dir(&e, &mut |_, _| true).is_err());
+    seam::clear();
+    let staged = staging_dirs(&fx.path);
+    assert_eq!(staged.len(), 1);
+    fs::rename(staged[0].join("node"), top_raw(&fx, "e")).unwrap();
+    fx.reopen();
+    let root = fx.root();
+    let e = fx.find(&root, "e").node;
+    assert_eq!(e.dir_id.as_deref(), Some(&e_id[..]), "the same node");
+    assert!(content_of(&fx, &e_id).is_dir(), "its content folder stays");
+    assert!(fx.rows(&e).is_empty(), "it still lists");
+    assert!(
+        fx.vault
+            .recovery_items()
+            .unwrap()
+            .iter()
+            .any(|i| { i.kind == Some(OpKind::Rmdir) && i.state == Some(OpState::Aborted) }),
+        "the record ends Aborted"
+    );
+}
+
+/// R3-3 (C1R2-02): a folder delete whose resume was cut right after it moved its node from
+/// aside (its content already gone, its record not yet Done) ends Done at the next unlock,
+/// the folder gone, the node proven by its ID and removed; the content folder the call took
+/// into staging stays for review, as after any crash past `rmdir.after_content` (U3). Red
+/// when a node no longer aside answers Aborted before the content look (round 2).
+#[test]
+fn r3_3_a_resume_cut_after_its_node_left_aside_ends_done() {
+    let mut fx = fx("rmdir-cut-after-aside");
+    let root = fx.root();
+    let e = fx.vault.make_dir(&root, "e").unwrap();
+    let e_id = id_of(&e);
+    seam::crash_at("rmdir.after_content");
+    assert!(fx.vault.delete_dir(&e, &mut |_, _| true).is_err());
+    seam::clear();
+    assert!(
+        !content_of(&fx, &e_id).exists(),
+        "the content went before the crash"
+    );
+    // The resume's Done arm moved the node from aside (clear_aside), and the cut came
+    // before its Done record.
+    let staging = staging_dirs(&fx.path);
+    assert_eq!(staging.len(), 1);
+    fs::rename(staging[0].join("node"), staging[0].join("gone")).unwrap();
+    fx.reopen();
+    let root = fx.root();
+    assert!(
+        fx.vault.lookup(&root, "e").unwrap().is_none(),
+        "the folder stays deleted"
+    );
+    let ends: Vec<_> = fx
+        .vault
+        .recovery_items()
+        .unwrap()
+        .iter()
+        .filter(|i| i.kind == Some(OpKind::Rmdir))
+        .map(|i| i.state)
+        .collect();
+    assert_eq!(ends, [Some(OpState::Done)]);
+    let left = staging_dirs(&fx.path);
+    assert!(
+        left.iter()
+            .all(|s| !s.join("gone").exists() && !s.join("node").exists()),
+        "the node went"
+    );
+    assert_eq!(
+        !left.is_empty(),
+        fx.vault.records_stopped(),
+        "staging left exactly when the unlock says Uncertain"
+    );
+}
+
+/// R3-4 (C1R2-05, LD-1323): a folder whose disk has no real swap takes no change. The
+/// probe's call answers, at its seam, as exFAT and HFS+ do (45) or as FAT32 does (the first
+/// name renamed over the second, and 0): the folder opens and reads, every change is
+/// refused with MSG-FOLDER-READ-ONLY's error before it touches the folder, and every byte
+/// stays, the probe's own staging folder gone. Red when the probe swaps a name with itself
+/// (round 2 never found a disk without the swap) or takes an answer of 0 as a swap.
+#[test]
+fn r3_4_a_disk_without_a_real_swap_takes_no_change() {
+    for answer in [45, 1] {
+        let mut fx = fx("no-swap");
+        let root = fx.root();
+        fx.vault.make_dir(&root, "dir").unwrap();
+        fx.write(&root, "a.txt", b"kept");
+        fx.reopen();
+        SWAP_PROBE.with(|s| s.set(answer));
+        let before = raw_tree(&fx.path);
+        let root = fx.root();
+        let dir = fx.find(&root, "dir").node;
+        let file = fx.find(&root, "a.txt").node;
+        assert_eq!(fx.read(&file), b"kept", "{answer}: it reads");
+        let base = fx.digest(&file);
+        let go: crate::Control<'_> = &mut |_, _| true;
+        let v = &fx.vault;
+        let refused = [
+            v.create_file(&root, "b.txt", &mut &b"new"[..], 3, &mut *go)
+                .map(drop),
+            v.update_file(&file, &base, &mut &b"new"[..], 3, &mut *go)
+                .map(drop),
+            v.admit_version(&root, "a.txt", &mut &b"sealed"[..], 6, &mut *go)
+                .map(drop),
+            v.make_dir(&root, "new").map(drop),
+            v.rename(&file, &root, "c.txt").map(drop),
+            v.rename(&file, &dir, "a.txt").map(drop),
+            v.delete_file(&file, &base, &mut *go),
+            v.delete_dir(&dir, &mut *go),
+            v.delete_tree(&dir, &mut *go),
+        ];
+        for (i, end) in refused.into_iter().enumerate() {
+            assert_eq!(end, Err(Error::ReadOnly), "{answer}: change {i}");
+        }
+        assert!(fx.vault.read_only());
+        assert_eq!(raw_tree(&fx.path), before, "{answer}: every byte stays");
+        let names = ["a.txt", "dir"].map(|n| fx.vault.lookup(&root, n).unwrap().is_some());
+        assert_eq!(names, [true, true], "{answer}: it still finds both");
+        SWAP_PROBE.with(|s| s.set(0));
+        fx.reopen();
+        let root = fx.root();
+        fx.vault.make_dir(&root, "after").unwrap();
+        assert!(!fx.vault.read_only(), "{answer}: a real swap takes changes");
+    }
+}
+
+/// R3-4: an unlock whose resume would write to a disk without a real swap opens the folder,
+/// leaves the record and every byte as they are, and says so (`read_only`, which the bridge
+/// answers MSG-FOLDER-READ-ONLY); on a disk whose swap is real the next unlock ends it. Red
+/// when the resume writes there.
+#[test]
+fn r3_4_a_resume_waits_on_a_disk_without_a_real_swap() {
+    let mut fx = fx("no-swap-resume");
+    let root = fx.root();
+    let node = fx.write(&root, "a.txt", b"old");
+    let base = fx.digest(&node);
+    seam::crash_at("update.after_swap");
+    assert!(
+        fx.vault
+            .update_file(&node, &base, &mut &b"new"[..], 3, &mut |_, _| true)
+            .is_err()
+    );
+    seam::clear();
+    let update = |fx: &Fx| -> Vec<_> {
+        let items = fx.vault.recovery_items().unwrap();
+        items
+            .iter()
+            .filter(|i| i.kind == Some(OpKind::Update))
+            .map(|i| i.state)
+            .collect()
+    };
+    let (before, cut) = (raw_tree(&fx.path), update(&fx));
+    assert_ne!(cut, [Some(OpState::Done)], "the crash left it to resume");
+    SWAP_PROBE.with(|s| s.set(45));
+    fx.reopen();
+    SWAP_PROBE.with(|s| s.set(0));
+    assert!(fx.vault.read_only(), "the unlock says it");
+    assert_eq!(raw_tree(&fx.path), before, "every byte stays");
+    assert_eq!(update(&fx), cut, "the record waits as it is");
+    fx.reopen();
+    assert!(!fx.vault.read_only());
+    assert_eq!(
+        update(&fx),
+        [Some(OpState::Done)],
+        "resumed where the swap is real"
+    );
+}
+
+/// R3-4, FIL-06.7: a kill during the swap probe leaves no node in a staging folder. The
+/// probe works in a hidden folder of its own (`.larsal-probe-`), never a change's staging
+/// folder, so the rule that a staging folder no record names holds no node stays whole
+/// (tests/rt_two_macs.rs kills writers whose first update runs the probe); the next unlock
+/// takes changes. The kill: a panic at the probe's swap, so no cleanup runs. Red when the
+/// probe makes a staging folder.
+#[test]
+fn r3_4_a_kill_in_the_swap_probe_leaves_no_staging_folder() {
+    let mut fx = fx("probe-kill");
+    fx.reopen();
+    let root = fx.root();
+    seam::at_points(|point, _| {
+        if point == Point::Ask(crate::store::Op::Rename) {
+            panic!("killed at the probe's swap");
+        }
+        false
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fx.vault.make_dir(&root, "a")
+    }));
+    seam::clear();
+    assert!(killed.is_err(), "the probe runs before the change");
+    let left: Vec<String> = fs::read_dir(&fx.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".larsal-"))
+        .collect();
+    assert!(fx.no_staging_left(), "a staging folder left: {left:?}");
+    assert!(
+        left.len() == 1 && left[0].starts_with(".larsal-probe-"),
+        "{left:?}"
+    );
+    fx.reopen();
+    let root = fx.root();
+    fx.vault.make_dir(&root, "a").unwrap();
+    assert!(fx.no_staging_left() && !fx.vault.read_only());
+}
+
+/// The bytes of `name` in the top folder of `v`.
+fn reads(v: &crate::Vault, name: &str) -> Result<Vec<u8>, Error> {
+    let root = v.root_dir()?;
+    let entry = v.lookup(&root, name)?.ok_or(Error::Open)?;
+    let mut out = Vec::new();
+    v.read_to(&entry.node, &mut out, &mut |_, _| true)?;
+    Ok(out)
+}
+
+/// How far each record of `v`'s store got.
+fn ends(v: &crate::Vault) -> Vec<Option<OpState>> {
+    v.recovery_items()
+        .unwrap()
+        .iter()
+        .map(|i| i.state)
+        .collect()
+}
+
+/// R4-1 (C1R3-01): a record a crash left (an update cut after its swap, a create after its
+/// publish), on a folder whose top takes no new name, so the swap probe cannot make its
+/// folder, as on a read-only disk, a top without write rights or a full disk (here the top
+/// at 0555): the unlock opens the folder with the Uncertain end, as before the probe; the
+/// record and every byte stay, and the folder reads. A lock while the resume's probe runs
+/// ends that unlock Locked (the cut's record alone in the store, so no later record's look
+/// says it instead). With the top writable again the next unlock resumes the record. Red
+/// when a probe that cannot run fails the unlock (round 3: Io). R5-2 (C1R4-01): a third
+/// pass, the update's record on a full disk (the probe's swap answers ENOSPC at its seam,
+/// so Space): the same, and with the seam cleared the next unlock resumes it. Red when
+/// only Io waits (Q4).
+#[test]
+fn r4_1_a_record_waits_where_the_swap_probe_cannot_run() {
+    for (at, now, full) in [
+        ("update.after_swap", b"new", false),
+        ("create.after_publish", b"old", false),
+        ("update.after_swap", b"new", true),
+    ] {
+        let cut = if full {
+            format!("{at}, a full disk")
+        } else {
+            at.to_owned()
+        };
+        let mut fx = fx("probe-cannot-run");
+        let root = fx.root();
+        let node = fx.write(&root, "a.txt", b"old");
+        let base = fx.digest(&node);
+        for item in fx.vault.recovery_items().unwrap() {
+            fx.vault
+                .recovery_discard(&item.id, item.base, item.new)
+                .unwrap();
+        }
+        seam::crash_at(at);
+        let go: crate::Control<'_> = &mut |_, _| true;
+        let left = if at.starts_with("update") {
+            fx.vault
+                .update_file(&node, &base, &mut &b"new"[..], 3, go)
+                .map(drop)
+        } else {
+            fx.vault
+                .create_file(&root, "b.txt", &mut &b"bbb"[..], 3, go)
+                .map(drop)
+        };
+        seam::clear();
+        assert!(left.is_err(), "{cut}");
+        let (before, waiting) = (raw_tree(&fx.path), ends(&fx.vault));
+        assert_eq!(waiting.len(), 1, "{cut}");
+        assert_ne!(waiting[0], Some(OpState::Done), "{cut}: a record to resume");
+        fx.vault.lock();
+        if full {
+            SWAP_PROBE.with(|s| s.set(28));
+        } else {
+            fs::set_permissions(&fx.path, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let unlock =
+            || crate::Vault::unlock(&fx.path, &secret(PASSWORD), &fx.stores, &mut |_, _| true);
+        let opened = unlock();
+        let seen = opened.as_ref().map(|v| {
+            let said = (v.records_stopped(), v.read_only());
+            (said, reads(v, "a.txt"), ends(v))
+        });
+        if let Ok(v) = &opened {
+            v.lock();
+        }
+        let after = raw_tree(&fx.path);
+        // Read with the top at 0555 or the seam set, asserted once the top is writable and
+        // the seam cleared again, so a red run leaves nothing its fixture cannot remove.
+        fs::set_permissions(&fx.path, fs::Permissions::from_mode(0o755)).unwrap();
+        SWAP_PROBE.with(|s| s.set(0));
+        assert_eq!(
+            seen,
+            Ok(((true, false), Ok(now.to_vec()), waiting.clone())),
+            "{cut}: it opens, Uncertain, and reads; the record waits"
+        );
+        assert_eq!(after, before, "{cut}: every byte stays");
+        seam::at_points(|_, _| PROBING.get());
+        let locked = unlock();
+        seam::clear();
+        assert_eq!(
+            locked.err(),
+            Some(Error::Locked),
+            "{cut}: a lock in the probe"
+        );
+        fx.vault = unlock().unwrap();
+        assert!(
+            !fx.vault.records_stopped() && !fx.vault.read_only(),
+            "{cut}"
+        );
+        assert_eq!(ends(&fx.vault), [Some(OpState::Done)], "{cut}: it resumed");
+        assert_eq!(reads(&fx.vault, "a.txt"), Ok(now.to_vec()), "{cut}");
+    }
+}
+
+/// R4-1 on a real read-only disk. `LARSAL_TEST_VOLUMES` holds `apfs-ro`, the mount point of
+/// a private APFS disk image, and the folder's stores beside it; the steps run in order, the
+/// image attached read-write for a, read-only for b (`hdiutil attach -readonly -nobrowse`)
+/// and read-write again for c, by a script outside the tree. `fresh` starts both anew.
+fn on_the_disk(fresh: bool) -> (PathBuf, crate::Stores) {
+    let base = PathBuf::from(
+        std::env::var_os("LARSAL_TEST_VOLUMES").expect("LARSAL_TEST_VOLUMES is not set"),
+    );
+    let (path, stores) = (
+        base.join("apfs-ro").join("folder"),
+        base.join("apfs-ro-stores"),
+    );
+    if fresh {
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&stores);
+    }
+    (path, crate::Stores::open(&stores).unwrap())
+}
+
+/// R4-1, step a: the disk still writable, an update cut by a crash after its swap.
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES with apfs-ro, a private disk image attached read-write; step a of three"]
+fn r4_1_ro_a_a_record_left_on_a_disk_still_writable() {
+    let (path, stores) = on_the_disk(true);
+    make_folder(&path, PASSWORD);
+    let v = crate::Vault::unlock(&path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
+    let root = v.root_dir().unwrap();
+    let node = v
+        .create_file(&root, "a.txt", &mut &b"old"[..], 3, &mut |_, _| true)
+        .unwrap();
+    let base = v.capture(&node, &mut |_, _| true).unwrap().digest();
+    seam::crash_at("update.after_swap");
+    let cut = v.update_file(&node, &base, &mut &b"new"[..], 3, &mut |_, _| true);
+    seam::clear();
+    assert!(cut.is_err());
+    v.lock();
+}
+
+/// R4-1, step b: the disk read-only (a new name in it is refused, EROFS): the unlock opens
+/// the folder with the Uncertain end, the record waits, and the folder reads. Red when a
+/// probe that cannot run fails the unlock (round 3: Io).
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES with apfs-ro, step a's disk attached read-only; step b of three"]
+fn r4_1_ro_b_the_disk_read_only_the_folder_opens_and_reads() {
+    let (path, stores) = on_the_disk(false);
+    let refused = fs::create_dir(path.join("new")).map_err(|e| e.raw_os_error());
+    assert_eq!(refused, Err(Some(30)), "the disk is read-only");
+    let v = crate::Vault::unlock(&path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
+    assert!(
+        v.records_stopped() && !v.read_only(),
+        "Uncertain, as before the probe"
+    );
+    assert!(
+        ends(&v).iter().any(|s| *s != Some(OpState::Done)),
+        "the record waits"
+    );
+    assert_eq!(reads(&v, "a.txt"), Ok(b"new".to_vec()));
+    v.lock();
+}
+
+/// R4-1, step c: the disk writable again: the next unlock resumes the record.
+#[test]
+#[ignore = "needs LARSAL_TEST_VOLUMES with apfs-ro, step a's disk attached read-write again; step c of three"]
+fn r4_1_ro_c_writable_again_the_record_resumes() {
+    let (path, stores) = on_the_disk(false);
+    let v = crate::Vault::unlock(&path, &secret(PASSWORD), &stores, &mut |_, _| true).unwrap();
+    assert!(!v.records_stopped() && !v.read_only());
+    assert!(
+        ends(&v).iter().all(|s| *s == Some(OpState::Done)),
+        "it resumed"
+    );
+    assert_eq!(reads(&v, "a.txt"), Ok(b"new".to_vec()));
+    v.lock();
+}
+
+/// R4-7 (C1R3-07): a delete of a folder whose ID another live folder uses, cut by a crash
+/// before its node went aside (`rmdir.before_aside`): the resume finds nothing aside and
+/// the node in its place, so the record ends Aborted, and the node and the shared content
+/// stay. Red without round 1's guard in the resume (B3): the shared record then ends Done
+/// for a node that never went.
+#[test]
+fn r4_7_a_shared_folder_delete_cut_before_its_node_went_aside_ends_aborted() {
+    let mut fx = fx("shared-cut-before-aside");
+    let root = fx.root();
+    let p = fx.vault.make_dir(&root, "p").unwrap();
+    let q = fx.vault.make_dir(&root, "q").unwrap();
+    let x = fx.vault.make_dir(&q, "x").unwrap();
+    plant_node(&fx, &id_of(&p), "y", &id_of(&x));
+    let y = fx.find(&p, "y").node;
+    let shared = content_of(&fx, &id_of(&x));
+    let before = raw_tree(&shared);
+    seam::crash_at("rmdir.before_aside");
+    assert!(fx.vault.delete_dir(&y, &mut |_, _| true).is_err());
+    seam::clear();
+    fx.reopen();
+    let rmdir: Vec<_> = fx
+        .vault
+        .recovery_items()
+        .unwrap()
+        .iter()
+        .filter(|i| i.kind == Some(OpKind::Rmdir))
+        .map(|i| i.state)
+        .collect();
+    assert_eq!(rmdir, [Some(OpState::Aborted)]);
+    let p = fx.find(&fx.root(), "p").node;
+    assert!(
+        fx.vault.lookup(&p, "y").unwrap().is_some(),
+        "its node stays"
+    );
+    assert_eq!(raw_tree(&shared), before, "the shared content stays");
 }

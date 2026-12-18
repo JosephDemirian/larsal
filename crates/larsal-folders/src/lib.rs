@@ -100,6 +100,10 @@ pub enum Phase {
     Write,
     /// Encrypting and storing new content.
     Encrypt,
+    /// Finishing what a crash left, at the end of an unlock. The number counts the calls.
+    Resume,
+    /// Deleting. The number counts the items already gone.
+    Delete,
 }
 
 /// Called after each chunk with the step and the bytes done so far, never with any

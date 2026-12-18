@@ -534,9 +534,9 @@ fn peer_export_a_larsal_vault_for_the_later_peer_run() {
         .create_file(&root, "deleted.txt", &mut &b"gone"[..], 4, &mut |_, _| true)
         .unwrap();
     let base = vault.capture(&gone, &mut |_, _| true).unwrap().digest();
-    vault.delete_file(&gone, &base).unwrap();
+    vault.delete_file(&gone, &base, &mut |_, _| true).unwrap();
     let gone_dir = vault.make_dir(&root, "deleted folder").unwrap();
-    vault.delete_dir(&gone_dir).unwrap();
+    vault.delete_dir(&gone_dir, &mut |_, _| true).unwrap();
     let mut want_nfc = BTreeMap::new();
     for (k, v) in want {
         want_nfc.insert(

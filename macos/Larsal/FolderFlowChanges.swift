@@ -11,7 +11,7 @@ extension FolderFlow {
     /// thread while the frame says it is checking (C1R2-04); a lock or a
     /// Cancel meanwhile drops its answer.
     func add(_ urls: [URL]) {
-        guard let folder, let here, !urls.isEmpty else { return }
+        guard let folder, let here, !urls.isEmpty, idle() else { return }
         // FIL-05.6 (C1R2-10): local files only; any other address fails visibly.
         guard let files = Self.fileURLs(urls) else {
             notice = Self.input
@@ -130,8 +130,9 @@ extension FolderFlow {
     }
 
     func makeFolder() {
-        guard let folder, let here else { return }
-        answer(folder.makeFolder(parent: here, name: newName))
+        guard let here else { return }
+        let name = newName
+        change { $0.makeFolder(parent: here, name: name) }
     }
 
     func askRename() {
@@ -142,32 +143,57 @@ extension FolderFlow {
     }
 
     func rename() {
-        guard let folder, let here, let selected else { return }
-        answer(folder.rename(item: selected, parent: here, name: newName))
+        guard let here, let selected else { return }
+        let name = newName
+        change { $0.rename(item: selected, parent: here, name: name) }
+    }
+
+    /// New Folder's and Rename's call, off the screen thread (C2-01): storage decides how
+    /// long one takes, and a lock must get through meanwhile (FIL-05.14). The question stays
+    /// until the answer; a lock or a closed window drops a late one.
+    private func change(_ call: @escaping @Sendable (FolderSession) -> FolderOutcome) {
+        guard let folder, idle() else { return }
+        changing = true
+        let run = Self.changeCall
+        Task { @MainActor in
+            let outcome = await Task.detached { run { call(folder) } }.value
+            guard self.folder === folder else { return }
+            self.changing = false
+            self.answer(outcome)
+        }
+    }
+
+    /// False, in MSG-FOLDER-BUSY's words, while such a call runs: one change at a time.
+    func idle() -> Bool {
+        if changing { notice = Self.running }
+        return !changing
     }
 
     /// Delete…: the review names the item and its scope; an unsupported item
     /// is never deleted from here (FIL-05.11).
     func askDelete() {
-        guard let folder, let row = selectedRow, row.kind != .other else { return }
+        guard folder != nil, let row = selectedRow, row.kind != .other else { return }
         deleteItems = nil
-        if row.kind == .folder {
-            // No review without its count: a folder that cannot be read is not deleted from here.
-            do {
-                deleteItems = try folder.list(dir: row.item).count
-            } catch {
-                notice = Self.words(error)
-                return
-            }
+        guard row.kind == .folder else {
+            notice = nil
+            screen = .delete
+            return
         }
-        notice = nil
-        screen = .delete
+        // No review without its count, read off the screen thread (C1R2-03): a folder that
+        // cannot be read is not deleted from here, and a count that comes after the window
+        // moved on shows nothing.
+        list(row.item) { flow, items in
+            guard flow.selected == row.item, flow.screen == .list else { return }
+            flow.deleteItems = items.count
+            flow.notice = nil
+            flow.screen = .delete
+        }
     }
 
     /// Delete: an empty folder alone, or a folder with all it holds, after
     /// the review (FIL-05.11).
     func delete() {
-        guard let folder, let row = selectedRow, row.kind != .other else { return }
+        guard let folder, let row = selectedRow, row.kind != .other, idle() else { return }
         run(folder.delete(item: row.item, tree: row.kind == .folder && deleteItems != 0))
     }
 
@@ -246,7 +272,7 @@ extension FolderFlow {
     /// a cancel; after it, the words, and what an add left (C1R2-01, F-436).
     func failedEnd(_ id: String, _ text: String) {
         notice = text
-        let cancelled = id == "MSG-FOLDER-CANCELLED"
+        let cancelled = id == "MSG-FOLDER-CANCELLED" || id == "MSG-FOLDER-DELETE-CANCELLED"
         guard let folder else {
             // Before an unlock nothing of the folder was kept: the end is the result.
             screen = cancelled ? .unlock : .error
@@ -271,12 +297,19 @@ extension FolderFlow {
         if cancelled { Self.cleanup(self, folder) }
     }
 
+    /// The words the cancelled job ended with, for its cleanup's result: a delete's say that
+    /// some items already went (C2-09).
+    var cancelWords: String {
+        if case .failed(_, let text) = end { text } else { Self.cancelled }
+    }
+
     /// C2R3-B: the copy's place when `job` is the running Save Out's; that Save Out
-    /// ends here.
+    /// ends here. Empty when Rust did not find the copy under its staged name at the end:
+    /// the words then name no place (C2R2-05).
     func savedOut(_ job: FolderJob) -> String? {
         guard let saveJob, saveJob.job === job else { return nil }
         self.saveJob = nil
-        return saveJob.place
+        return Self.leftCall(job) ? saveJob.place : ""
     }
 
     /// C2R3-B: a Save Out a lock stopped whose readable copy was not proven gone keeps
@@ -297,10 +330,14 @@ extension FolderFlow {
         if let words = Self.copiesLeft.removeValue(forKey: key) { notice = words }
     }
 
-    /// C2R3-B: a Save Out's end in words. MSG-FOLDER-UNCERTAIN names the readable
-    /// copy's place, as plain text under the words.
+    /// C2R3-B: a Save Out's end in words. MSG-FOLDER-UNCERTAIN names, as plain text under the
+    /// words, where a readable copy may be: the chosen folder and Rust's staged name (C2-08),
+    /// only when Rust found it there (C2R2-05).
     static func savedOutWords(_ id: String, _ text: String, at place: String) -> String {
-        id == "MSG-FOLDER-UNCERTAIN" ? text + "\n" + "A readable copy may remain at " + place + "." : text
+        guard id == "MSG-FOLDER-UNCERTAIN", !place.isEmpty else { return text }
+        let folder = URL(fileURLWithPath: place).deletingLastPathComponent().path(percentEncoded: false)
+        return text + "\n" + "A readable copy may remain in " + folder
+            + ", in a hidden file whose name starts with .larsal-incomplete-."
     }
 
     /// C2R3-B: the words of a Save Out a lock stopped, by the folder's path.
