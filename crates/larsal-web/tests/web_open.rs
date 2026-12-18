@@ -1849,6 +1849,7 @@ fn e20_s10_jsc_fixtures() {
     let text = |list: &[&str]| -> Vec<Part> { list.iter().map(|t| (*t).into()).collect() };
     let (ssh, names, binned, p1) = (id(SSH), id(NAMES), id(BINNED), id(P1));
     let (work, otp) = (id(2), id(OTP));
+    let hidden = id(browse_demo::HIDDEN);
     let typed = [
         "edit", &ssh, "Title", "Typed", "UserName", TYPED_USER, "Password", TYPED, "Tags", "b; a",
     ];
@@ -1881,6 +1882,7 @@ fn e20_s10_jsc_fixtures() {
         ("delete_ask", vec![]),
         ("new_draft", text(&["x"])),
         ("change_drop", text(&["x"])),
+        ("entry_draft", text(&[&hidden])),
         ("entry_draft", text(&[&ssh])),
         ("change_make", vec![]),
         ("change_make", text(&["edit", &ssh, "Host", "x"])),

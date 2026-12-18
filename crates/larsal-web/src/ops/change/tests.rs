@@ -931,6 +931,29 @@ fn c1_r3_a_plain_password_comes_back_from_the_pages_own_file() {
     );
 }
 
+/// Checker 1, round 4: the other half of the writer's rule. A Password that its
+/// own flag protects, in a vault whose ProtectPassword is off, is stored as it
+/// was typed, and the page's own file brings it back byte for byte.
+#[test]
+fn c1_r4_a_password_its_own_flag_protects_keeps_what_was_typed() {
+    let a = idtext(A);
+    let mut v = demo();
+    v.meta.memory_protection.password = false;
+    let mut s = session(&v);
+    said(entry_draft(&mut s, &input(&[&a]))).unwrap();
+    make(&mut s, &["edit", &a, "Password", "a\u{1}b"]).unwrap();
+    let copy = &s.change.made.as_ref().unwrap().vault;
+    assert_eq!(find(copy, of(A)).unwrap().0.value("Password"), "a\u{1}b");
+    let file = every(change_seal(&mut s, &[]).unwrap().unwrap().expose()).unwrap()[0].to_vec();
+    said(vault_update(&mut s, &served(2, &file), now())).unwrap();
+    let back = find(vault(&s), of(A))
+        .unwrap()
+        .0
+        .value("Password")
+        .to_owned();
+    assert_eq!(back, "a\u{1}b");
+}
+
 /// MOD-01.5, rule 4: a typed title, user name or website loses its line breaks
 /// as larsal-core's `screen_line` takes them, in one pass.
 #[test]
