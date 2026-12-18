@@ -1,7 +1,7 @@
 //! The rows of a browser (E20-S5; SYN-02.3, WEB-03): the web vault's two
 //! kinds of challenge, the passkey an open claim holds in its approval's
-//! row, the browser's device, and the recovery sessions of E20-S7
-//! (SYN-06.16).
+//! row, the browser's device, the recovery sessions of E20-S7 (SYN-06.16)
+//! and the PRF blob of E20-S9 (SYN-06.18).
 //!
 //! Guarantees: a passkey is kept as its public key, its credential id, its
 //! user handle, its sign count and its two backup flags, and nothing else
@@ -11,10 +11,12 @@
 //! and its end never moves.
 
 use super::{
-    Draw, Kind, Stage, at, failed, fresh_id, insert_device, minute, number, step, sweep_in,
+    Draw, Kind, NOT_PENDING, Stage, at, failed, fresh_id, insert_device, minute, number, step,
+    sweep_in,
 };
 use crate::Error;
 use larsal_proto::messages::{AccountId, BrowserProof, DeviceId, DeviceKind, Id};
+use larsal_proto::prf::PrfBlob;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params};
 
 /// The kind of a device that is a browser; a Mac's is 0 (SYN-02.3).
@@ -245,6 +247,37 @@ pub(crate) fn signed_in(
     )
     .map_err(failed)
     .map(drop)
+}
+
+/// SYN-06.18: keeps the PRF blob of `device`, in place of the one before.
+/// False when no such device is left. Only an active browser's row keeps
+/// one: a Mac's and a pending browser's are left as they are, whatever the
+/// routes let through.
+pub(crate) fn keep_prf(
+    db: &Connection,
+    device: &DeviceId,
+    record: &PrfBlob,
+) -> Result<bool, Error> {
+    db.execute(
+        &format!("UPDATE devices SET prf_blob = ?2 WHERE id = ?1 AND kind = ?3 AND {NOT_PENDING}"),
+        params![device.as_bytes(), record.blob, BROWSER],
+    )
+    .map(|rows| rows == 1)
+    .map_err(failed)
+}
+
+/// The PRF blob kept for `device`, if any, when it is an active browser's.
+pub(crate) fn prf(db: &Connection, device: &DeviceId) -> Result<Option<PrfBlob>, Error> {
+    db.query_row(
+        &format!(
+            "SELECT prf_blob FROM devices WHERE id = ?1 AND kind = ?2 AND {NOT_PENDING} \
+             AND prf_blob IS NOT NULL"
+        ),
+        params![device.as_bytes(), BROWSER],
+        |r| r.get(0).map(|blob| PrfBlob { blob }),
+    )
+    .optional()
+    .map_err(failed)
 }
 
 /// SYN-06.17: the claim of request `id` by a browser that has its `device`

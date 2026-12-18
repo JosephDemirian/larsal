@@ -1,9 +1,9 @@
-//! E20-S7: one demo account with all that the sign-in operations read, for
+//! E20-S7, E20-S9: one demo account with all the sign-in operations read, for
 //! their unit tests (src/ops/signin/tests.rs) and the `jsc` fixtures
 //! (tests/web_open.rs): its kit and its keys record, its Mac's side of a
-//! compare, the passkeys of WebAuthn Level 3's published vectors, and the
-//! records and seals an operation must refuse, each with its status. Demo
-//! data only.
+//! compare, the passkeys of WebAuthn Level 3's published vectors, a browser's
+//! PRF blob, and the records and seals an operation must refuse, each with its
+//! status. Demo data only.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -21,7 +21,7 @@ use larsal_proto::account::AccountKeys as KeysRecord;
 use larsal_proto::approval::{self as wire, CompareKeys, DEVICE_KEY};
 use larsal_proto::compare::Responder;
 use larsal_proto::messages::{AccountId, Id};
-use larsal_proto::{base32, kit, unlock, wrap};
+use larsal_proto::{base32, kit, prf, unlock, wrap};
 
 /// The page's origin, and the kit's line that names the same server.
 pub const ORIGIN: &str = "https://vault.example.org";
@@ -116,6 +116,16 @@ impl Demo {
         let ctx = wire::ctx(&self.id, approval).unwrap();
         let keys = wire::keys_r(self.keys.identity_public_key(), &MAC_DEVICE).unwrap();
         Responder::answer(ctx, keys, commit.try_into().unwrap()).unwrap()
+    }
+
+    /// This account's blob for the browser whose passkey has the id
+    /// `credential` and the PRF output `output`, and its `K_prf` (SYN-06.18).
+    pub fn prf(&self, output: &[u8], credential: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let output = SecretBytes::new(output.to_vec());
+        let blob = prf::seal(&output, &self.id, credential, self.keys.account_secret());
+        let info = input(&[b"sync-web-prf-key-v1", credential]);
+        let key = larsal_crypto::wrap::hkdf_sha256(self.id.as_bytes(), &output, &info);
+        (blob.unwrap().to_vec(), key.unwrap().expose().to_vec())
     }
 
     /// Every secret of the account an operation must never give back, by

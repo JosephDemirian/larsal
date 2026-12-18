@@ -34,7 +34,8 @@ use std::mem::MaybeUninit;
 /// frees without a wipe (zxcvbn's copies of a password it rates, F-048) do
 /// not stay in linear memory, where the page can read them. `realloc` is the
 /// trait's default on purpose: allocate, copy, free through `dealloc`, so
-/// the old block of a buffer that grew is zeroed too.
+/// the old block of a buffer that grew is zeroed too (the jsc build's
+/// `st_grow`).
 struct Zeroing<A>(A);
 
 #[global_allocator]
@@ -244,6 +245,9 @@ export_ops! {
     seal_open => ops::signin::seal_open,
     account_unlock => ops::signin::account_unlock,
     device_sign => ops::signin::device_sign,
+    prf_keep => ops::signin::prf::prf_keep,
+    prf_open => ops::signin::prf::prf_open,
+    prf_wrap => ops::signin::prf::prf_wrap,
     vault_open => ops::vault_open,
     vault_tree => |s, input| ops::vault_tree(s, input, host::clock()),
     vault_search => |s, input| ops::browse::vault_search(s, input, &host::clock, &host::WebZone),
@@ -286,4 +290,5 @@ export_ops! {
     st_drop_keys => st::drop_keys,
     st_stack_mark => st::stack_mark,
     st_bits => st::bits,
+    st_grow => st::grow,
 }

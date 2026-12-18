@@ -1,4 +1,5 @@
-//! E20-S7: the nine operations natively, on the demo account of tests/demo.
+//! E20-S7 and E20-S9: the twelve operations natively, on the demo account of
+//! tests/demo; what only E20-S9's three do is in [`kept_key`].
 //! The other side is its own code: the Mac's role of the compare and the
 //! server's checks are larsal-proto's. The same paths run on vault.wasm under
 //! `jsc` (tests/jsc/harness.js, mode `signin`).
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 #[path = "../../../tests/demo/mod.rs"]
 mod demo;
+mod kept_key;
 use demo::{Demo, MAC_DEVICE, ORIGIN, PASSWORD, SERVER, changed, input};
 
 /// The demo account and its keys record.
@@ -30,7 +32,7 @@ static DEMO: LazyLock<(Demo, Vec<u8>)> = LazyLock::new(|| {
 
 type Op = fn(&mut Session, &[u8]) -> Reply;
 
-const OPS: [(&str, Op); 9] = [
+const OPS: [(&str, Op); 12] = [
     ("kit_read", kit_read),
     ("recovery_sign", recovery_sign),
     ("passkey_key", passkey_key),
@@ -40,6 +42,9 @@ const OPS: [(&str, Op); 9] = [
     ("seal_open", seal_open),
     ("account_unlock", account_unlock),
     ("device_sign", device_sign),
+    ("prf_keep", prf::prf_keep),
+    ("prf_open", prf::prf_open),
+    ("prf_wrap", prf::prf_wrap),
 ];
 
 /// Every value `s` keeps, by name, with all its bytes. No `..` in a pattern:
@@ -63,6 +68,7 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
         locked,
         may_sign,
         secret,
+        prf,
     } = signin;
     let request = |r: &Request| {
         let Request {
@@ -125,6 +131,7 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
                 signed: true,
             } => ("kit-signed", server.as_bytes()),
             Source::Seal { identity } => ("seal", &identity[..]),
+            Source::Kept => ("blob", &[][..]),
         };
         out.push((name, [account.as_bytes(), secret.expose(), from].concat()));
     }
@@ -133,6 +140,10 @@ fn kept(s: &Session) -> Vec<(&'static str, Vec<u8>)> {
     }
     if let Some(secret) = secret {
         out.push(("account-secret", secret.expose().to_vec()));
+    }
+    if let Some(prf::Output { bytes, signed_in }) = prf {
+        let name = if *signed_in { "prf" } else { "prf-new" };
+        out.push((name, bytes.expose().to_vec()));
     }
     out
 }
@@ -150,6 +161,7 @@ fn twin(s: &Session) -> Session {
         locked,
         may_sign,
         secret,
+        prf,
     } = &s.signin;
     Session {
         account: s.account.as_ref().map(|a| Account {
@@ -181,10 +193,15 @@ fn twin(s: &Session) -> Session {
                     Source::Seal { identity } => Source::Seal {
                         identity: identity.clone(),
                     },
+                    Source::Kept => Source::Kept,
                 },
             }),
             may_sign: *may_sign,
             secret: secret.as_ref().map(copy),
+            prf: prf.as_ref().map(|o| prf::Output {
+                bytes: copy(&o.bytes),
+                signed_in: o.signed_in,
+            }),
         },
         ..Session::default()
     }
@@ -213,6 +230,9 @@ struct Page {
     one_request: Vec<u8>,
     /// Both screens' codes, N's first.
     codes: [String; 2],
+    /// The passkey's PRF output, and this browser's blob as the server has it.
+    output: Vec<u8>,
+    blob: Vec<u8>,
     replies: Vec<Vec<u8>>,
     seeds: Vec<Vec<u8>>,
 }
@@ -224,6 +244,7 @@ impl Page {
         let device = demo::passkey("16.2").1;
         let (_, one_request) = pq::xwing_keypair().unwrap();
         let message = demo.answer(&approval, &[0; 32]).1;
+        let output = random::bytes(32).unwrap().expose().to_vec();
         let mut page = Self {
             s: Session::default(),
             approval,
@@ -237,6 +258,8 @@ impl Page {
             seal: Vec::new(),
             one_request,
             codes: [String::new(), String::new()],
+            blob: demo.prf(&output, &demo::passkey("16.2").2).0,
+            output,
             replies: Vec::new(),
             seeds: Vec::new(),
         };
@@ -259,7 +282,7 @@ impl Page {
     fn input(&self, op: &str) -> Vec<u8> {
         let demo = &DEMO.0;
         let account = demo.id.to_string();
-        let (object, key, _) = demo::passkey(self.section);
+        let (object, key, passkey) = demo::passkey(self.section);
         let [data, client, signature] = demo::assertion(self.section);
         match op {
             "kit_read" => input(&[demo.kit().expose().as_bytes()]),
@@ -271,6 +294,9 @@ impl Page {
             "seal_open" => input(&[&self.seal]),
             "account_unlock" => input(&[self.password.as_bytes(), &self.record]),
             "device_sign" => input(&[account.as_bytes(), self.registration.to_string().as_bytes()]),
+            "prf_keep" => input(&[&self.output]),
+            "prf_open" => input(&[account.as_bytes(), &passkey, &self.blob]),
+            "prf_wrap" => input(&[account.as_bytes(), &passkey]),
             _ => panic!("no such operation: {op}"),
         }
     }
@@ -330,7 +356,7 @@ impl Page {
     }
 }
 
-/// tests/demo/paths.txt: after each step of WEB-03.10 to WEB-03.12 exactly the
+/// tests/demo/paths.txt: after each step of WEB-03.10 to WEB-03.13 exactly the
 /// named values are kept (WEB-01.3's last column, R6) and the named
 /// operations, and no other, are out of order (R5: every pair of a state and
 /// an operation is asked); after `lock` nothing is kept. No reply of any path
@@ -340,7 +366,7 @@ fn e20_s7_web01_3_order_and_kept_values_of_every_path() {
     let demo = &DEMO.0;
     let table = include_str!("../../../tests/demo/paths.txt");
     let paths: Vec<_> = table.split("\n== ").skip(1).collect();
-    assert_eq!(paths.len(), 5);
+    assert_eq!(paths.len(), 11);
     for path in paths {
         let (path, steps) = path.split_once('\n').unwrap();
         let steps = steps.lines().filter(|l| l.contains('|'));
@@ -352,6 +378,13 @@ fn e20_s7_web01_3_order_and_kept_values_of_every_path() {
             match op {
                 "start" => {}
                 "lock" => assert!(lock(&mut page.s, &[]).unwrap().is_none()),
+                // A blob that another passkey made.
+                "prf_open 2" => {
+                    let other = changed(&page.blob, 61);
+                    let good = std::mem::replace(&mut page.blob, other);
+                    assert_eq!(page.step("prf_open"), Err(2), "{path}");
+                    page.blob = good;
+                }
                 _ => drop(page.steps(&[op])),
             }
             let when = format!("{path}, after {op}");
@@ -371,6 +404,8 @@ fn e20_s7_web01_3_order_and_kept_values_of_every_path() {
 
         let mut secrets = demo.secrets();
         secrets.extend(page.seeds.iter().map(|s| ("one-request key", s.clone())));
+        let key = demo.prf(&page.output, &demo::passkey("16.2").2).1;
+        secrets.extend([("PRF output", page.output.clone()), ("PRF key", key)]);
         assert!(page.replies.len() >= 3);
         assert_eq!(demo::leak(&page.replies, &secrets), None, "{path}");
         // The control: the same search finds each secret in each form.
@@ -392,9 +427,9 @@ fn e20_s7_web01_3_lock_drops_every_value() {
     page.steps(&["kit_read", "recovery_sign", "account_unlock"]);
     page.steps(&["passkey_key", "compare_commit"]);
     let asked = page.s.signin.asked.take();
-    page.steps(&["compare_commit", "compare_code", "kit_read"]);
+    page.steps(&["compare_commit", "compare_code", "kit_read", "prf_keep"]);
     (page.s.signin.asked, page.s.ceiling) = (asked, 1);
-    let every = "account identity-key passkey asked compared kit may-sign account-secret";
+    let every = "account identity-key passkey asked compared kit may-sign account-secret prf-new";
     assert_eq!(names(&page.s).join(" "), every);
     assert!(lock(&mut page.s, &[]).unwrap().is_none());
     assert!(kept(&page.s) == kept(&Session::default()));
@@ -849,7 +884,7 @@ fn e20_s7_web03_7_published_webauthn_vectors() {
 #[test]
 fn e20_s7_web01_4_hostile_input_is_status_1_and_keeps_no_secret() {
     let kit: &[&str] = &["kit_read"];
-    let states: [(&str, &[&str]); 9] = [
+    let states: [(&str, &[&str]); 12] = [
         ("kit_read", kit),
         ("recovery_sign", kit),
         ("passkey_key", &[]),
@@ -870,6 +905,12 @@ fn e20_s7_web01_4_hostile_input_is_status_1_and_keeps_no_secret() {
         (
             "device_sign",
             &["kit_read", "recovery_sign", "account_unlock", "passkey_key"],
+        ),
+        ("prf_keep", &["kit_read", "recovery_sign", "account_unlock"]),
+        ("prf_open", &["prf_keep", "signin_key"]),
+        (
+            "prf_wrap",
+            &["prf_keep", "signin_key", "kit_read", "account_unlock"],
         ),
     ];
     for (op, steps) in states {
@@ -921,6 +962,9 @@ fn e20_s7_web01_4_hostile_input_is_status_1_and_keeps_no_secret() {
                 // The unlock of the kit's add is not what this call uses.
                 "signin_key" => &["kit", "account-secret"][..],
                 "device_sign" => &["may-sign"],
+                "prf_keep" | "prf_open" | "prf_wrap" => {
+                    &["blob", "account-secret", "prf", "prf-new"]
+                }
                 _ => &["kit", "kit-signed", "seal", "asked", "compared"],
             };
             assert!(!left.iter().any(|k| secret.contains(k)), "{op}: {left:?}");

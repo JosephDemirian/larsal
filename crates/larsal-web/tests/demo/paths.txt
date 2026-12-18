@@ -1,59 +1,130 @@
-# The order of the sign-in operations (E20-S7; WEB-01.3, WEB-03.10 to WEB-03.12).
-# One line a step: the operation | what wasm keeps after it | which operations
-# are then out of order: status 7, and nothing kept has changed. `start` is a
-# new instance. Read by src/ops/signin/tests.rs, and on vault.wasm by
-# tests/jsc/harness.js (mode signin).
+# The order of the sign-in operations (E20-S7, E20-S9; WEB-01.3, WEB-03.10 to
+# WEB-03.13). One line a step: the operation, and its status when that is not 0
+# | what wasm keeps after it | which operations are then out of order: status 7,
+# and nothing kept has changed. `start` is a new instance. Read by
+# src/ops/signin/tests.rs, and on vault.wasm by tests/jsc/harness.js (mode
+# signin).
 
 == the kit's add
-start          |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
-kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign
-recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign
-recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign
-account_unlock | account identity-key may-sign account-secret         | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
-passkey_key    | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock
-device_sign    | account identity-key passkey account-secret          | recovery_sign compare_code seal_open account_unlock device_sign
-signin_key     | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign
-lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
+start          |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key may-sign account-secret         | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+passkey_key    | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock prf_open prf_wrap
+device_sign    | account identity-key passkey account-secret          | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
 
 == the add by a code from a Mac
-start          |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
-passkey_key    | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign
-compare_commit | passkey asked                                        | recovery_sign seal_open account_unlock device_sign
-compare_code   | passkey compared                                     | recovery_sign compare_code account_unlock device_sign
-seal_open      | passkey seal                                         | recovery_sign compare_code seal_open device_sign
-signin_key     | passkey seal                                         | recovery_sign compare_code seal_open device_sign
-account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign
-lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
+start          |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+passkey_key    | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+compare_commit | passkey asked                                        | recovery_sign seal_open account_unlock device_sign prf_open prf_wrap
+compare_code   | passkey compared                                     | recovery_sign compare_code account_unlock device_sign prf_open prf_wrap
+seal_open      | passkey seal                                         | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+signin_key     | passkey seal                                         | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
 
 == a later visit by kit
-signin_key     | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign
-kit_read       | passkey kit                                          | compare_code seal_open device_sign
-account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign
-lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
+signin_key     | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+kit_read       | passkey kit                                          | compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
 
 == a later visit by a code
-signin_key     | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign
-compare_commit | passkey asked                                        | recovery_sign seal_open account_unlock device_sign
-compare_code   | passkey compared                                     | recovery_sign compare_code account_unlock device_sign
-seal_open      | passkey seal                                         | recovery_sign compare_code seal_open device_sign
-account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign
-lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
+signin_key     | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+compare_commit | passkey asked                                        | recovery_sign seal_open account_unlock device_sign prf_open prf_wrap
+compare_code   | passkey compared                                     | recovery_sign compare_code account_unlock device_sign prf_open prf_wrap
+seal_open      | passkey seal                                         | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
 
 # A second kit starts the kit's path over, so its unlock lets no device_sign
 # run; a second commitment ends the compare before it.
 == the calls of a script, in no path's order
-kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign
-recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign
-kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign
-passkey_key    | passkey kit                                          | compare_code seal_open device_sign
-compare_commit | passkey asked kit                                    | seal_open device_sign
-compare_code   | passkey compared kit                                 | compare_code device_sign
-compare_commit | passkey asked kit                                    | seal_open device_sign
-account_unlock | account identity-key passkey asked                   | recovery_sign seal_open account_unlock device_sign
-compare_code   | account identity-key passkey compared                | recovery_sign compare_code account_unlock device_sign
-seal_open      | account identity-key passkey seal                    | recovery_sign compare_code seal_open device_sign
-kit_read       | account identity-key passkey kit                     | compare_code seal_open device_sign
-recovery_sign  | account identity-key passkey kit-signed              | compare_code seal_open device_sign
-account_unlock | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock
-signin_key     | account identity-key passkey may-sign                | recovery_sign compare_code seal_open account_unlock
-lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign
+kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+passkey_key    | passkey kit                                          | compare_code seal_open device_sign prf_open prf_wrap
+compare_commit | passkey asked kit                                    | seal_open device_sign prf_open prf_wrap
+compare_code   | passkey compared kit                                 | compare_code device_sign prf_open prf_wrap
+compare_commit | passkey asked kit                                    | seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey asked                   | recovery_sign seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+compare_code   | account identity-key passkey compared                | recovery_sign compare_code account_unlock device_sign prf_keep prf_open prf_wrap
+seal_open      | account identity-key passkey seal                    | recovery_sign compare_code seal_open device_sign prf_keep prf_open prf_wrap
+kit_read       | account identity-key passkey kit                     | compare_code seal_open device_sign prf_keep prf_open prf_wrap
+recovery_sign  | account identity-key passkey kit-signed              | compare_code seal_open device_sign prf_keep prf_open prf_wrap
+account_unlock | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock prf_open prf_wrap
+signin_key     | account identity-key passkey may-sign                | recovery_sign compare_code seal_open account_unlock prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+== the kit's add with a PRF output
+kit_read       | kit                                                  | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+recovery_sign  | kit-signed                                           | compare_commit compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key may-sign account-secret         | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+passkey_key    | account identity-key passkey may-sign account-secret | recovery_sign compare_code seal_open account_unlock prf_open prf_wrap
+device_sign    | account identity-key passkey account-secret          | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+prf_keep       | account identity-key passkey account-secret prf-new  | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+prf_wrap       | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+== the add by a code with a PRF output
+passkey_key    | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+compare_commit | passkey asked                                        | recovery_sign seal_open account_unlock device_sign prf_open prf_wrap
+compare_code   | passkey compared                                     | recovery_sign compare_code account_unlock device_sign prf_open prf_wrap
+seal_open      | passkey seal                                         | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+prf_keep       | passkey seal prf-new                                 | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+signin_key     | passkey seal prf                                     | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+prf_wrap       | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+== a later visit by kit with a PRF output and no blob
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+kit_read       | passkey kit prf                                      | compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+prf_wrap       | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+== a later visit by a code after a blob that does not open
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+prf_open 2     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+compare_commit | passkey asked prf                                    | recovery_sign seal_open account_unlock device_sign prf_open prf_wrap
+compare_code   | passkey compared prf                                 | recovery_sign compare_code account_unlock device_sign prf_open prf_wrap
+seal_open      | passkey seal prf                                     | recovery_sign compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+prf_wrap       | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+== a later visit with a blob
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+prf_open       | passkey blob                                         | recovery_sign compare_code seal_open device_sign prf_keep prf_open prf_wrap
+account_unlock | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+
+# A PRF output serves one sign-in: a second one takes its place, and a sign-in
+# without one ends it and the account secret of an unlock. An unlock keeps the
+# account secret only beside a PRF output that signin_key checked.
+== a script's calls around a PRF output
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+signin_key     | passkey                                              | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+prf_keep       | passkey prf-new                                      | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+kit_read       | passkey kit prf-new                                  | compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey prf-new                 | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+signin_key     | account identity-key passkey prf                     | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+prf_keep       | prf-new                                              | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | passkey prf                                          | recovery_sign compare_code seal_open account_unlock device_sign prf_wrap
+kit_read       | passkey kit prf                                      | compare_code seal_open device_sign prf_open prf_wrap
+account_unlock | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+prf_keep       | account identity-key passkey account-secret prf-new  | recovery_sign compare_code seal_open account_unlock device_sign prf_open prf_wrap
+signin_key     | account identity-key passkey account-secret prf      | recovery_sign compare_code seal_open account_unlock device_sign prf_open
+signin_key     | account identity-key passkey                         | recovery_sign compare_code seal_open account_unlock device_sign prf_keep prf_open prf_wrap
+lock           |                                                      | recovery_sign compare_commit compare_code seal_open account_unlock device_sign prf_open prf_wrap

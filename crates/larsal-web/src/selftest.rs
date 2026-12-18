@@ -15,6 +15,8 @@
 //!   harness's scripted `random` (it knows the seeds) these are CRY-05
 //!   T27c's calls, and `stack_mark` gives the caller's stack for T27d.
 //! - `bits`: FEA-05's estimate of one password, which `is:weak` uses (T12).
+//! - `grow`: a buffer that grows past a block still in use, for LD-133's
+//!   `realloc` in `abi`'s allocator: the old block goes back wiped.
 #![forbid(unsafe_code)]
 
 use crate::host;
@@ -273,6 +275,27 @@ pub fn bits(_: &mut Session, input: &[u8]) -> Reply {
     let password = std::str::from_utf8(password).map_err(|_| Status::Unreadable)?;
     let bits = browse::bits(password, &[], browse::year(host::clock()));
     reply(bits.to_le_bytes().to_vec())
+}
+
+/// Field: a marker. Writes it 64 bytes into a buffer, past the pointers the
+/// allocator writes into a block it takes back, makes a block after the
+/// buffer and grows the buffer while that block is in use, so it must move
+/// (E20-S8b's C1R2-F1). Reply: one byte, 1 when it moved. The harness then
+/// counts the marker in memory: none, when the old block went back wiped.
+///
+/// # Errors
+/// 1 for fields that do not read.
+pub fn grow(_: &mut Session, input: &[u8]) -> Reply {
+    let [marker] = fields::<1>(input)?;
+    let mut buffer = Vec::with_capacity(marker.len().saturating_add(64));
+    buffer.resize(64, 0);
+    buffer.extend_from_slice(marker);
+    let after = std::hint::black_box(vec![1u8; 64]);
+    let at = buffer.as_ptr() as usize;
+    buffer.reserve_exact(4096);
+    let moved = buffer.as_ptr() as usize != at;
+    drop(std::hint::black_box((buffer, after)));
+    reply(vec![u8::from(moved)])
 }
 
 /// No fields. Reply: the linear-memory address of a local of this call, a

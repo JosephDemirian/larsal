@@ -4,10 +4,11 @@
 // Modes:
 //   abi       the release vault.wasm: exactly WEB-01.3's imports and exports
 //             (as its stories build them), no test seam, out-of-order status 7.
-//   signin    E20-S7's nine operations on the release vault.wasm: both adds
-//             and the later visits up to an open vault, every refusal and
-//             every order, what memory holds after each call, and no secret
-//             in any reply. Its SIGNED line is for the native check.
+//   signin    E20-S7's nine operations and E20-S9's three on the release
+//             vault.wasm: both adds and the later visits up to an open vault,
+//             every refusal and every order, what memory holds after each
+//             call, and no secret in any reply. Its SIGNED line is for the
+//             native check.
 //   browse    E20-S8b's four operations on the release vault.wasm, after a
 //             sign-in by the kit: every call of browse.json gives the native
 //             operation's status and bytes, FEA-01's queries among them; what
@@ -21,7 +22,8 @@
 //             check.
 //   selftest  the jsc build: known answers, the listing against the native
 //             one entry by entry, vault_open's statuses, a failing random
-//             import, T26's values, T27c's residue and T27d's depth.
+//             import, a buffer that grew, T26's values, T27c's residue and
+//             T27d's depth.
 //   kat, listing, random, t25
 //             one part of selftest each (known answers; the listing and
 //             T26; R2-1's table of the exports that draw, each with a
@@ -194,13 +196,14 @@ function openInput(name, password) {
 
 // ---- abi ------------------------------------------------------------------
 const RELEASE_IMPORTS = ["larsal.now_ms:function", "larsal.random:function", "larsal.zone_offset:function"];
-// WEB-01.3's fixed exports and the operations of E20-S3, E20-S7, E20-S8b and
-// E20-S10 (the rest of the table comes with E20-S9).
+// WEB-01.3's fixed exports and the operations of E20-S3, E20-S7, E20-S8b,
+// E20-S9 and E20-S10.
 const RELEASE_EXPORTS = ["alloc:function", "free:function", "lock:function", "memory:memory",
     "reply_free:function", "reply_len:function", "reply_ptr:function", "vault_open:function",
     "vault_tree:function"].concat(["account_unlock:function", "compare_code:function",
     "compare_commit:function", "device_sign:function", "kit_read:function", "passkey_key:function",
-    "recovery_sign:function", "seal_open:function", "signin_key:function"]).concat([
+    "recovery_sign:function", "seal_open:function", "signin_key:function",
+    "prf_keep:function", "prf_open:function", "prf_wrap:function"]).concat([
     "vault_search:function", "entry_detail:function", "entry_value:function",
     "otp_code:function"]).concat(["entry_draft:function", "new_draft:function", "delete_ask:function",
     "change_make:function", "change_seal:function", "vault_update:function", "change_done:function",
@@ -233,7 +236,7 @@ function abi() {
     check(fns.every((n) => n in EXPORT_DRAWS), "e20_s3_r2_1 every release export is in the table of drawing exports");
     const drawing = fns.filter((n) => EXPORT_DRAWS[n]).sort();
     for (const n of drawing) print("DRAWS " + n + ": " + EXPORT_DRAWS[n]);
-    check(JSON.stringify(drawing) === JSON.stringify(["account_unlock", "change_make", "change_seal", "compare_commit", "device_sign", "new_draft", "vault_open", "vault_update"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
+    check(JSON.stringify(drawing) === JSON.stringify(["account_unlock", "change_make", "change_seal", "compare_commit", "device_sign", "new_draft", "prf_wrap", "vault_open", "vault_update"]), "e20_s3_r2_1 the release exports that draw: " + JSON.stringify(drawing));
 }
 
 // ---- known answers -----------------------------------------------------------
@@ -434,6 +437,9 @@ const EXPORT_DRAWS = {
     change_make: "ops::change::change_make -> Editor::add -> " + NEW_ID + " (the editor's own id takes its place); Question::make -> recycle::delete_entries, a vault's first bin: random::bytes(16)",
     change_seal: "ops::change::change_seal -> larsal_format::save: the header's and the document's random values; then pq::composite_sign -> sign_with: random::bytes(32)",
     vault_update: READ_PATH.replace("vault_open -> larsal_format", "change::vault_update -> unsealed -> larsal_format"),
+    // E20-S9's operations.
+    prf_keep: null, prf_open: null,
+    prf_wrap: "ops::signin::prf::prf_wrap -> prf::seal -> wrap::seal: random::bytes(12) (the blob's nonce)",
     // The jsc build's seams (selftest.rs).
     st_account: null, st_ceiling: null, st_crypto_selftest: null, st_ed25519: null, st_gcm: null,
     st_xwing_public: null, st_bits: null,
@@ -450,6 +456,7 @@ const EXPORT_DRAWS = {
     st_kept_open: null,
     st_drop_keys: null,
     st_stack_mark: null,
+    st_grow: null,
 };
 // The UUID version 4 that random::uuid_v4 makes of 16 drawn bytes.
 function v4(b) { const u = b.slice(); u[6] = (u[6] & 0x0f) | 0x40; u[8] = (u[8] & 0x3f) | 0x80; return u; }
@@ -478,6 +485,7 @@ function exportCases() {
     const none = () => {};
     const setup = (name, list) => () => { if (call(name, list).status !== 0) throw new Error("setup " + name); };
     const after = (...ops) => () => { for (const op of ops) if (step(op).status !== 0) throw new Error("setup " + op); };
+    const visit = (...ops) => () => { setup("lock", null)(); after(...ops)(); };
     const fixed = (f) => () => { f(); return { status: 0, reply: null }; };
     const ex = () => inst.exports;
     // The first entry `pick` takes of the open demo vault, with `rest`.
@@ -526,6 +534,10 @@ function exportCases() {
         seal_open: [["the request's seal", after(...COMPARED), opInput("seal_open"), []]],
         account_unlock: [["after kit_read", after("kit_read"), opInput("account_unlock"), [32, 32], ["account_unlock", opInput("account_unlock")]]],
         device_sign: [["in the kit's add", after(...KITS_ADD.slice(0, 4)), opInput("device_sign"), [32], ["device_sign", opInput("device_sign")]]],
+        prf_keep: [["in a new instance", visit(), opInput("prf_keep"), []]],
+        prf_open: [["this browser's blob", visit("prf_keep", "signin_key"), opInput("prf_open"), []]],
+        // Both secrets stay after a failed draw: `prfNoRandom`.
+        prf_wrap: [["in a later visit by kit", visit("prf_keep", "signin_key", "kit_read", "account_unlock"), opInput("prf_wrap"), [12]]],
         st_account: [["the account again", none, accountFields(a), []]],
         st_ceiling: [["256 MiB", none, [new Uint8Array([0, 0, 0, 0, 0x10, 0, 0, 0])], []]],
         st_crypto_selftest: [["the known answers", none, null, []]],
@@ -546,7 +558,19 @@ function exportCases() {
         st_kept_open: [["a value sealed to the kept key", () => { setup("st_xwing_keypair", null)(); const r = call("st_kept_seal", ["i", "demo"]).reply; return [r.slice(0, 1120), "i", r.slice(1120)]; }, undefined, []]],
         st_drop_keys: [["with a kept key", setup("st_xwing_keypair", null), null, []]],
         st_stack_mark: [["no input", none, null, []]],
+        st_grow: [["a marker", none, [new Uint8Array(48).fill(7)], []]],
     };
+}
+
+// LD-133's realloc (E20-S8b's C1R2-F1): a buffer with a marker 64 bytes in
+// grows past a block still in use, so it moves, and the old block went back
+// wiped: the marker is nowhere in memory.
+function grown() {
+    fresh();
+    const marker = new Uint8Array(48).map((_, i) => (i * 29 + 7) & 0xff);
+    const r = call("st_grow", [marker]);
+    const moved = r.status === 0 && r.reply.length === 1 && r.reply[0] === 1, left = count(memory(), marker);
+    check(moved && left === 0, "ld133 a buffer that grew past a block in use moved (" + moved + "), and its marker is in memory " + left + " times (want 0)");
 }
 
 const ROOT_ID = "01".repeat(16);
@@ -823,13 +847,14 @@ function timing() {
     print("TIMES " + JSON.stringify(times.map((t) => +t.toFixed(1))) + " MEDIAN " + sorted[(sorted.length - 1) >> 1].toFixed(1));
 }
 
-// ---- E20-S7: sign in, add, unlock (WEB-03.10 to WEB-03.12) --------------------
+// ---- E20-S7, E20-S9: sign in, add, unlock, the kept account key (WEB-03.10 to
+// WEB-03.13) ---------------------------------------------------------------------
 // Mode signin, on the release vault.wasm: no seam. signin.json
 // (tests/web_open.rs) holds what the server and the Mac give the page. The
 // draws of compare_commit are scripted, so the Mac's answer, its code and its
 // seals are for the one-request key made here.
 let demo = null;
-const given = []; // every reply of the nine operations
+const given = []; // every reply of the twelve operations
 
 let revealed = false; // n_C is public once compare_code has answered
 
@@ -867,6 +892,9 @@ function opInput(op, o = {}) {
         case "seal_open": return [o.seal || demo.seals[0][1]];
         case "account_unlock": return [o.password || demo.password, o.record || demo.records[0][1]];
         case "device_sign": return [demo.id, demo.registration];
+        case "prf_keep": return [unhex(demo.prf.output)];
+        case "prf_open": return [demo.id, p.id, unhex(demo.prf.blob)];
+        case "prf_wrap": return [demo.id, p.id];
     }
     throw new Error("no such operation: " + op);
 }
@@ -897,6 +925,11 @@ function steps(ops, o = {}) {
 const KITS_ADD = ["kit_read", "recovery_sign", "account_unlock", "passkey_key", "device_sign", "signin_key"];
 const CODES_ADD = ["passkey_key", "compare_commit", "compare_code", "seal_open", "signin_key", "account_unlock"];
 const COMPARED = CODES_ADD.slice(0, 3);
+// E20-S9: the sign-in of a passkey with a PRF, in the kit's add and in a visit.
+const PRF_SIGNIN = ["prf_keep", "signin_key"];
+const KEPT_ADD = KITS_ADD.slice(0, 5).concat(PRF_SIGNIN);
+const KEPT_VISIT = PRF_SIGNIN.concat("prf_open", "account_unlock");
+const KIT_VISIT = PRF_SIGNIN.concat("kit_read", "account_unlock");
 
 // F-904, LD-876 (3): all of linear memory, read through the instance's own
 // WebAssembly.Memory at each check. A grow detaches the buffer read before it,
@@ -910,7 +943,8 @@ function whole() {
 // in that value's own SecretBytes. Every other secret is nowhere, and K, the
 // expanded identity key, never.
 const HELD_BY = {
-    "account secret": ["kit", "kit-signed", "seal", "account-secret"],
+    "account secret": ["kit", "kit-signed", "seal", "blob", "account-secret"],
+    "PRF output": ["prf-new", "prf"],
     "identity key, ML-DSA seed": ["identity-key"],
     "identity key, Ed25519 seed": ["identity-key"],
     "receiving seed": ["account"],
@@ -936,16 +970,18 @@ function residue(keeps, when) {
 // so nothing had changed.
 function paths() {
     const table = readFile(repo + "/crates/larsal-web/tests/demo/paths.txt").split("\n== ").slice(1);
-    check(table.length === 5, "e20_s7 five paths in the table");
+    check(table.length === 11, "e20_s7 eleven paths in the table");
     for (const part of table) {
         const [path, ...lines] = part.split("\n");
         steps([]);
         for (const line of lines.filter((l) => l.includes("|"))) {
-            const [op, keeps, refused] = line.split("|").map((s) => s.trim());
-            const when = "e20_s7 " + path + ", " + op;
+            const [does, keeps, refused] = line.split("|").map((s) => s.trim());
+            const [op, want] = does.split(" "), when = "e20_s7 " + path + ", " + does;
             if (op !== "start") {
-                const r = op === "lock" ? call("lock", null) : step(op);
-                check(r.status === 0, when + ": status " + r.status);
+                // `prf_open 2`: a blob that another passkey made.
+                const other = want && { input: [demo.id, passkey("16.2").id, bit(unhex(demo.prf.blob), 61)] };
+                const r = op === "lock" ? call("lock", null) : step(op, other);
+                check(r.status === +(want || 0), when + ": status " + r.status);
             }
             residue(keeps, when);
             const wrong = refused.split(" ").filter((name) => {
@@ -972,8 +1008,11 @@ function lockAnywhere() {
     });
 }
 
+// `b` with one bit of the byte at `at` changed.
+function bit(b, at) { const c = b.slice(); c[at] ^= 1; return c; }
+
 // C3: the kit's add, its replies and the two signatures the native side
-// checks (web-jsc.sh), up to an open vault.
+// checks (web-jsc.sh), up to an open vault; and E20-S9's blob, for it too.
 function kitsAdd() {
     const p = passkey("16.2"), signed = {};
     listing("signin-vault", () => {
@@ -991,6 +1030,8 @@ function kitsAdd() {
         signed.recovery = hex(replies.recovery_sign);
         signed.device = hex(replies.device_sign);
     });
+    steps(KEPT_ADD);
+    signed.blob = hex(step("prf_wrap").reply);
     print("SIGNED " + JSON.stringify(signed));
 }
 
@@ -1079,7 +1120,6 @@ function webauthn() {
         check(step("compare_commit").status === 0, "e20_s7 vector " + section + ": the key is kept");
     }
     const p = passkey("16.2"), other = passkey("16.4"), short = passkey("16.3");
-    const bit = (b, at) => { const c = b.slice(); c[at] ^= 1; return c; };
     const alg = p.object.findIndex((b, i) => b === 3 && p.object[i + 1] === 0x26 && p.object[i - 1] === 2);
     const eddsa = p.object.slice();
     eddsa[alg + 1] = 0x27;
@@ -1116,6 +1156,9 @@ const HOSTILE = [
     ["seal_open", COMPARED, "passkey"],
     ["account_unlock", ["kit_read"], ""],
     ["device_sign", KITS_ADD.slice(0, 4), "account identity-key passkey account-secret"],
+    ["prf_keep", KITS_ADD.slice(0, 5), "account identity-key passkey"],
+    ["prf_open", PRF_SIGNIN, "passkey"],
+    ["prf_wrap", KIT_VISIT, "account identity-key passkey"],
 ];
 function hostile() {
     const marker = new Uint8Array(32).map((_, i) => (i * 91 + 0x6d) & 0xff);
@@ -1145,6 +1188,12 @@ function hostile() {
             ["authenticator data over 4 KiB", fields([p.key, concat(new Uint8Array(4097 - 32), marker), p.client, p.signature])]);
         if (op === "seal_open") inputs.push(["a record of 16 KiB and one byte", fields([padded(demo.seals[0][1], 16385)])]);
         if (op === "account_unlock") inputs.push(["a record of 1 MiB and one byte", fields([demo.password, padded(demo.records[0][1], 1048577)])]);
+        if (op === "prf_keep") for (const n of [0, 31, 33, 64]) inputs.push(["a PRF output of " + n + " bytes", fields([concat(marker, marker).slice(0, n)])]);
+        if (op === "prf_open" || op === "prf_wrap") inputs.push(
+            ["a credential id of 15 bytes", fields([demo.id, p.id.slice(0, 15), ...good.slice(2)])],
+            ["a credential id of 1,024 bytes", fields([demo.id, concat(marker, new Uint8Array(1024 - 32)), ...good.slice(2)])],
+            ["an account id in capitals", fields([demo.id.toUpperCase(), p.id, ...good.slice(2)])]);
+        if (op === "prf_wrap") inputs.push(["another account", fields([demo.approval, p.id])]);
         for (const [what, input] of inputs) {
             steps(before);
             const r = step(op, { input });
@@ -1196,6 +1245,104 @@ function noRandom() {
     }
 }
 
+// ---- E20-S9: the kept account key (SYN-06.18, WEB-03.12, WEB-03.13) ------------
+// SYN-06 T23's blob as another program made it (Python's hmac and hashlib, and
+// an AES-256-GCM written from NIST SP 800-38D and checked on the published
+// vectors): P of 0x11, account id of 0x03, credential id of 0x22, account
+// secret of 0x02, nonce of 0x44.
+const T23 = "0001444444444444444444444444636a17cd3efffb4f78735cc49a658016e2b4c041498f3e08713b121ddd6d1cb13e815ae8b06c08e2c5696fd260677b4b";
+
+// C1: that blob opens here to its account's secret, and this code makes the
+// same 62 bytes of the same nonce.
+function knownBlob() {
+    const { id, kit, record } = demo.t23, credential = new Uint8Array(16).fill(0x22);
+    const all = (calls) => { steps([]); return calls.map(([op, input]) => step(op, { input }).status).join(); };
+    const signs = [["prf_keep", [new Uint8Array(32).fill(0x11)]], ["signin_key"]];
+    const unlock = ["account_unlock", [demo.password, record]];
+    const opened = all([...signs, ["prf_open", [id, credential, unhex(T23)]], unlock]);
+    check(opened === "0,0,0,0", "e20_s9 T23 the other program's blob opens, and its account with it: " + opened);
+    const kept = all([...signs, ["kit_read", [kit]], unlock]);
+    rng.queue.push(new Uint8Array(12).fill(0x44));
+    const made = step("prf_wrap", { input: [id, credential] });
+    check(kept === "0,0,0,0" && made.status === 0 && hex(made.reply) === T23, "e20_s9 T23 with the nonce of twelve 0x44 the blob here is the other program's, byte for byte");
+}
+
+// C1, R7: a blob opens for its own passkey, account and credential id alone.
+// Every other gives status 2, no reply and nothing that says why, and keeps
+// what was kept; the right one opens after them, up to the open vault.
+function otherBlobs() {
+    const id = passkey("16.2").id, good = unhex(demo.prf.blob), output = unhex(demo.prf.output);
+    const inputs = [...good].map((_, at) => ["byte " + at + " changed", [demo.id, id, bit(good, at)]]).concat([
+        ["a byte more", [demo.id, id, concat(good, new Uint8Array(1))]],
+        ["a byte fewer", [demo.id, id, good.slice(0, 61)]],
+        ["no blob", [demo.id, id, ""]],
+        ["another account id", [demo.approval, id, good]],
+        ["another credential id", [demo.id, bit(id, 5), good]]]);
+    steps(PRF_SIGNIN);
+    const wrong = inputs.filter(([, input]) => { const r = step("prf_open", { input }); return r.status !== 2 || r.reply !== null; });
+    check(wrong.length === 0, "e20_s9 prf_open, " + inputs.length + " blobs of another passkey, account, version or content: status 2, no reply" + (wrong.length ? "; NOT " + wrong.map(([what]) => what) : ""));
+    residue("passkey prf", "e20_s9 after them");
+    check(step("prf_open").status === 0 && step("account_unlock").status === 0, "e20_s9 then this browser's blob opens, and the account with it");
+    steps([]);
+    const other = [step("prf_keep", { input: [bit(output, 31)] }), step("signin_key"), step("prf_open")].map((r) => r.status).join();
+    check(other === "0,0,2", "e20_s9 the blob under another passkey's PRF output: " + other);
+    listing("signin-vault", () => steps(KEPT_VISIT));
+}
+
+// C2, R2: what each path's blob is worth: the next visit opens with it. No two
+// are the same (CRY-04.7), and a sign-in that fails ends both secrets.
+function keptBlobs() {
+    const made = [KEPT_ADD, KIT_VISIT, CODES_ADD.slice(0, 4).concat(PRF_SIGNIN, "account_unlock"),
+        PRF_SIGNIN.concat(COMPARED.slice(1), "seal_open", "account_unlock")].map((ops) => {
+        steps(ops);
+        const blob = step("prf_wrap").reply;
+        steps(PRF_SIGNIN);
+        const opens = [step("prf_open", { input: [demo.id, passkey("16.2").id, blob] }), step("account_unlock")].map((r) => r.status).join();
+        check(blob.length === 62 && opens === "0,0", "e20_s9 a blob after " + ops.join(" ") + ": " + blob.length + " bytes; the next visit: " + opens);
+        return hex(blob);
+    });
+    check(new Set(made.map((b) => b.slice(4, 28))).size === made.length, "e20_s9 " + made.length + " blobs, " + made.length + " nonces");
+    const p = passkey("16.2");
+    for (const [what, ops, keeps] of [["a new sign-in", ["prf_keep"], ""], ["the kit's add", KEPT_ADD.slice(0, 6), "account identity-key passkey"], ["a visit's unlock", KIT_VISIT, "account identity-key passkey"]]) {
+        for (const [want, input] of [[3, [p.key, p.data, p.client, bit(p.signature, 20)]], [1, [p.key.slice(0, 64), p.data, p.client, p.signature]]]) {
+            steps(ops);
+            const r = step("signin_key", { input });
+            check(r.status === want && r.reply === null, "e20_s9 a refused sign-in after " + what + ": status " + r.status + " (want " + want + ")");
+            residue(keeps, "e20_s9 a refused sign-in after " + what);
+        }
+    }
+}
+
+// R1, WEB-03.13 (round 1's C1-01): a visit that opened a blob makes none:
+// prf_keep is 7 while the blob's secret waits for its unlock, and after the
+// unlock no PRF output is left. A kit read after the blob makes the visit the
+// kit's, whose end makes a blob.
+function noBlobAfterBlob() {
+    steps(PRF_SIGNIN.concat("prf_open"));
+    const got = ["prf_keep", "signin_key", "account_unlock", "prf_wrap"].map((op) => step(op).status).join();
+    check(got === "7,0,0,7", "e20_s9 after a blob opened: prf_keep, signin_key, account_unlock, prf_wrap give " + got + " (want 7,0,0,7)");
+    residue("account identity-key passkey", "e20_s9 after a blob opened, a second sign-in and the unlock");
+    steps(PRF_SIGNIN.concat("prf_open", "kit_read", "prf_keep", "signin_key", "account_unlock"));
+    const made = step("prf_wrap");
+    check(made.status === 0 && made.reply.length === 62, "e20_s9 a kit read after the blob, a sign-in and the unlock: prf_wrap gives " + made.status);
+}
+
+// C5: a random import that fails at the nonce gives 7 and no reply, and both
+// secrets stay as they were, so the same call works once there is randomness.
+function prfNoRandom() {
+    for (const ops of [KEPT_ADD, KIT_VISIT]) {
+        steps(ops);
+        rng.lens.length = 0;
+        rng.fail = true;
+        const r = step("prf_wrap");
+        rng.fail = false;
+        check(r.status === 7 && r.reply === null && rng.lens.join() === "12", "e20_s9 prf_wrap, its draw of " + rng.lens + " bytes fails: status " + r.status + ", no reply");
+        residue("account identity-key passkey account-secret prf", "e20_s9 prf_wrap, its draw failed");
+        check(step("prf_wrap").status === 0, "e20_s9 prf_wrap once there is randomness: 0");
+        residue("account identity-key passkey", "e20_s9 after prf_wrap");
+    }
+}
+
 // WEB-01.4: the two secrets JavaScript writes itself are in the input buffer
 // before the call and nowhere after it.
 function inputsWiped() {
@@ -1238,6 +1385,11 @@ function signin() {
     kitInOneLine();
     noRandom();
     inputsWiped();
+    knownBlob();
+    otherBlobs();
+    keptBlobs();
+    noBlobAfterBlob();
+    prfNoRandom();
     leaks();
 }
 
@@ -1259,6 +1411,25 @@ function signinT25(wipe) {
         call("lock", null);
     }
     print("RESIDUE K after each operation " + JSON.stringify(found));
+    // E20-S9, C3: the PRF output, K_prf and the account secret after the two
+    // calls that use them: nowhere. Without any stack wipe they are not found
+    // either, so the copy without the wipe cannot show this search working:
+    // the wasm mutants p-copy, key-copy and secret-copy do, each leaving one
+    // copy that `residue` in the mode signin finds.
+    const left = {};
+    for (const [what, ops] of [["prf_wrap", KIT_VISIT.concat("prf_wrap")], ["prf_open", KEPT_VISIT]]) {
+        steps([]);
+        for (const op of ops) {
+            const p = painted(() => step(op).status);
+            if (op.startsWith("prf_")) depths[op] = p;
+        }
+        for (const [name, value] of demo.memory) if (name.startsWith("PRF") || name === "account secret") left[what + ", " + name] = count(whole(), unhex(value));
+        call("lock", null);
+    }
+    print("RESIDUE of the kept account key " + JSON.stringify(left));
+    const sum = Object.values(left).reduce((a, b) => a + b);
+    if (wipe) check(sum === 0, "e20_s9 T25 after prf_wrap, and after prf_open and its unlock: no PRF output, K_prf or account secret");
+    else print("e20_s9 without the wipe: found " + sum + " times");
     if (!wipe) check(found.account_unlock > 0 && found.device_sign > 0, "e20_s7 without the wipe: K found after account_unlock and device_sign");
     const pq = ["compare_commit", "seal_open", "account_unlock", "device_sign"];
     for (const [n, d] of Object.entries(depths)) if (!pq.includes(n)) print("DEPTH " + n + " " + d.depth);
@@ -1774,6 +1945,7 @@ try {
         listing("rich");
         statuses();
         failingRandom();
+        grown();
         t25(true, { ...signinT25(true), ...browseT25(), ...editT25(true) });
     } else if (mode === "kat") kats();
     else if (mode === "listing") { listing("personal"); listing("rich"); }

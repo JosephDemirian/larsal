@@ -1178,6 +1178,10 @@ fn e20_s7_jsc_fixtures() {
     // hold only while a value is kept, raw (T25).
     let mut hidden = account.secrets();
     hidden.push(("one-request key", n.seed.clone()));
+    // E20-S9: this browser's PRF output, and the blob the server has for it.
+    let output = drawn(32);
+    let (prf_blob, prf_key) = account.prf(&output, &signin::passkey("16.2").2);
+    hidden.extend([("PRF output", output.clone()), ("PRF key", prf_key)]);
     let leaks: Vec<Value> = hidden
         .iter()
         .flat_map(|(name, value)| signin::forms(value).into_iter().map(move |f| (name, f)))
@@ -1216,6 +1220,19 @@ fn e20_s7_jsc_fixtures() {
         .map(|(name, value)| Value::Array(vec![(*name).into(), json_hex(value)]))
         .collect();
 
+    // SYN-06 T23's account, whose secret is 32 bytes of 0x02.
+    let t23 = signin::Demo::of(
+        AccountId::from_bytes([3; 16]),
+        &[2; 32],
+        &drawn(64),
+        &drawn(32),
+    );
+    let t23 = larsal_model::json!({
+        "id": t23.id.to_string(),
+        "kit": t23.kit().expose(),
+        "record": text(t23.record().to_json())
+    });
+
     let file = larsal_model::json!({
         "id": account.id.to_string(),
         "origin": signin::ORIGIN,
@@ -1229,7 +1246,9 @@ fn e20_s7_jsc_fixtures() {
         "seals": seals,
         "records": records,
         "leaks": leaks,
-        "memory": memory
+        "memory": memory,
+        "prf": larsal_model::json!({"output": json_hex(&output), "blob": json_hex(&prf_blob)}),
+        "t23": t23
     });
     let file = larsal_model::json::to_string(&file);
     write(&dir, "signin.json", file.as_bytes());
@@ -1238,7 +1257,8 @@ fn e20_s7_jsc_fixtures() {
 /// The native side of mode `signin` (the board's story; WEB-03 T14, CRY-05
 /// T33): the recovery signature verifies with larsal-proto's check for a
 /// browser, and the device approval with the account's identity key, both
-/// made by vault.wasm; `signed.json` is the run's `SIGNED` line.
+/// made by vault.wasm; its PRF blob (E20-S9) opens to the kit's account
+/// secret. `signed.json` is the run's `SIGNED` line.
 #[test]
 #[ignore = "checks the jsc run's signatures; run by scripts/web-jsc.sh"]
 fn e20_s7_jsc_signatures() {
@@ -1277,7 +1297,18 @@ fn e20_s7_jsc_signatures() {
         pq::composite_verify(&record.identity_public_key, &message, &approval),
         Ok(())
     );
-    println!("e20_s7 both signatures of vault.wasm verify natively");
+
+    let output = fixture.get("prf").unwrap();
+    let output = SecretBytes::new(signin::unhex(&text(output, "output")));
+    let (credential, blob) = (
+        signin::passkey("16.2").2,
+        signin::unhex(&text(&signed, "blob")),
+    );
+    let secret = larsal_proto::prf::open(&output, &id("id"), &credential, &blob).unwrap();
+    let kit = text(&fixture, "kit");
+    let kit = larsal_proto::kit::read(&kit).unwrap();
+    assert_eq!(secret.expose(), kit.secret.expose());
+    println!("e20_s7 both signatures of vault.wasm verify natively, and its PRF blob opens");
 }
 
 /// The queries of card FEA-01's test cases on demo vault `given`.
@@ -1466,6 +1497,23 @@ fn e20_s8b_jsc_fixtures() {
                     .collect()
             }
         };
+        if *name == "kept" {
+            // E20-S8b's C1R2-F8, INT-04.55: no search reads a passkey field,
+            // by its name neither: a field of the prefix and the foreign user
+            // name ("carol-elsewhere"), here and on wasm.
+            let foreign = std::str::from_utf8(&browse_demo::FOREIGN_USER).unwrap();
+            let named = [
+                "_KPEX_PASSKEY_RELYING_PARTY:example".to_owned(),
+                format!("_{foreign}:elsewhere"),
+            ];
+            for q in &named {
+                let got = browse_call(&mut s, "vault_search", &[q], unix(*now));
+                let got = got.unwrap().unwrap();
+                let none = r#"{"ids":[],"invalid":false,"more":false}"#;
+                assert_eq!(std::str::from_utf8(got.expose()).unwrap(), none, "{q}");
+            }
+            queries.extend(named);
+        }
         if matches!(*name, "s1" | "s2") {
             // The same ids as the core gives the Mac, with the web's settings
             // (WEB-01.12: from the root, case ignored).

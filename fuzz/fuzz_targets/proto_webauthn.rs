@@ -1,8 +1,9 @@
-//! Fuzz target `proto_webauthn` (E20-S5, E20-S7; SYN-01.15, SYN-01 T26,
+//! Fuzz target `proto_webauthn` (E20-S5, E20-S7, E20-S9; SYN-01.15, SYN-01 T26,
 //! WEB-03.8, AT-L09): the records of the web vault's sign-in routes on
 //! arbitrary bytes, as a hostile browser or server gives them: a passkey's
 //! sign-in, its session, a registration challenge and a claim; a claim with
-//! a session, a kit's sign-in, its session, a registration and its reply.
+//! a session, a kit's sign-in, its session, a registration and its reply; a
+//! PRF blob.
 //! Must never panic or hang.
 //! Each record that reads is in its limits, is written back and reads back
 //! the same.
@@ -11,6 +12,7 @@
 use larsal_proto::limits::{
     AUTHENTICATOR_DATA, CREDENTIAL_ID, MAX_ATTESTATION_OBJECT, MAX_CLIENT_DATA,
 };
+use larsal_proto::prf::PrfBlob;
 use larsal_proto::webauthn::{
     WebClaim, WebClaimExisting, WebRecoverySession, WebRecoverySignIn, WebRegistered,
     WebRegistration, WebRegistrationChallenge, WebSession, WebSignIn,
@@ -69,5 +71,8 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(r) = WebRegistered::read(data) {
         assert_eq!(WebRegistered::read(&r.to_json()), Ok(r));
+    }
+    if let Ok(r) = PrfBlob::read(data) {
+        assert_eq!(PrfBlob::read(&r.to_json()), Ok(r));
     }
 });

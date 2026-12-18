@@ -9,14 +9,19 @@
 //!   [`compare_code`], [`seal_open`], [`signin_key`], [`account_unlock`].
 //! - A later visit (WEB-03.12): [`signin_key`], then the kit without
 //!   `recovery_sign`, or the compare and the seal; then [`account_unlock`].
+//! - With a passkey that has a PRF, [`prf`] keeps the account secret for the
+//!   next visits (E20-S9).
 //!
 //! The order is in the types: each value a later operation needs lies in one
 //! `Option` of [`Signin`] that only the operation before it fills, and an
 //! operation used once takes it out. An operation called out of order finds
 //! none, changes nothing and gives status 7. After the order check a refusal
 //! leaves no secret that the operation was called to use, so a try that
-//! failed goes on with nothing (WEB-03.16); only `account_unlock`'s statuses
-//! 2 and 4 change nothing, so the password may be typed again.
+//! failed goes on with nothing (WEB-03.16). Three refusals change nothing:
+//! `account_unlock`'s statuses 2 and 4, so the password may be typed again;
+//! [`prf::prf_open`]'s 2, which keeps the PRF output for a new blob; and
+//! [`prf::prf_wrap`]'s 7 when the random import fails, which keeps the PRF
+//! output and the account secret.
 //!
 //! The rules themselves are larsal-proto's, which the Mac runs too: the kit's
 //! reader, the compare's roles, the seal's opening, the blob and the record's
@@ -24,6 +29,8 @@
 //! `SecretBytes` and `SecretString`, wiped on drop; every private-key
 //! operation and the Argon2id run are larsal-crypto's, under its stack wipe.
 #![forbid(unsafe_code)]
+
+pub mod prf;
 
 use super::{Account, Reply, Session, Status, fields, text};
 use larsal_crypto::account::AccountKeys;
@@ -39,8 +46,6 @@ use larsal_proto::webauthn::{self, Credential};
 use larsal_proto::{kit, signin, wrap};
 
 /// What these operations keep between calls (WEB-01.3's last column).
-/// E20-S9's PRF output is one more field; no rule here changes with it but
-/// the two that name it ([`account_unlock`], [`signin_key`]).
 #[derive(Default)]
 pub struct Signin {
     /// This browser's passkey: its public key and credential id from
@@ -57,9 +62,12 @@ pub struct Signin {
     /// The kit's add still has its one [`device_sign`] to come: set by the
     /// unlock after a `recovery_sign` (WEB-04.10).
     may_sign: bool,
-    /// The account secret after the unlock, in the kit's add only, until
-    /// [`signin_key`]: what E20-S9's PRF blob is made of.
+    /// The account secret after the unlock, while a PRF blob can still be
+    /// made of it: in the kit's add until [`signin_key`], and beside a PRF
+    /// output that [`signin_key`] checked until [`prf::prf_wrap`].
     secret: Option<SecretBytes>,
+    /// The PRF output of the last sign-in (E20-S9).
+    prf: Option<prf::Output>,
 }
 
 /// One approval request as N compares it, with N's one-request seed.
@@ -84,6 +92,8 @@ enum Source {
     Kit { server: String, signed: bool },
     /// A Mac's seal: the identity key both sides compared.
     Seal { identity: Vec<u8> },
+    /// This browser's PRF blob.
+    Kept,
 }
 
 fn unreadable<E>(_: E) -> Status {
@@ -203,14 +213,14 @@ pub fn passkey_key(s: &mut Session, input: &[u8]) -> Reply {
 /// the authenticator data, the client data and the signature of the assertion
 /// the page just made. Kept: that key, only when it verifies the assertion:
 /// ES256 over the authenticator data and the SHA-256 of the client data
-/// (WEB-03.6 step 21). The other checks of a sign-in are the server's. After
-/// the kit's add's unlock this call also wipes the account secret, whatever
-/// it answers.
+/// (WEB-03.6 step 21). The other checks of a sign-in are the server's. The PRF
+/// output kept for this sign-in stays, and with it the account secret of an
+/// unlock; without one, and on a refusal, both are wiped.
 ///
 /// # Errors
 /// 1 for fields outside their sizes; 3 for a key that does not verify it.
 pub fn signin_key(s: &mut Session, input: &[u8]) -> Reply {
-    drop(s.signin.secret.take());
+    let (output, secret) = (s.signin.prf.take(), s.signin.secret.take());
     let [key, data, client, signature] = fields::<4>(input)?;
     let public_key: [u8; DEVICE_KEY] = key.try_into().map_err(unreadable)?;
     let sizes = AUTHENTICATOR_DATA.contains(&data.len())
@@ -227,6 +237,10 @@ pub fn signin_key(s: &mut Session, input: &[u8]) -> Reply {
             id: Vec::new(),
             public_key,
         });
+    }
+    if let Some(mut output) = output.filter(|o| !o.signed_in) {
+        output.signed_in = true;
+        (s.signin.prf, s.signin.secret) = (Some(output), secret);
     }
     Ok(None)
 }
@@ -318,8 +332,9 @@ pub fn seal_open(s: &mut Session, input: &[u8]) -> Reply {
 /// typed) and the reply body of `GET /v1/account/keys`. Kept: the session's
 /// account with its identity private key, in place of one before and of its
 /// open vault, until the lock (WEB-04.10). In the kit's add (`recovery_sign`
-/// ran) also the account secret, until `signin_key`; after any other unlock it
-/// is wiped before this returns.
+/// ran) also the account secret, until `signin_key`; beside a PRF output that
+/// `signin_key` checked the account secret stays until `prf_wrap`. After any
+/// other unlock it is wiped before this returns.
 ///
 /// # Errors
 /// 7 without an account secret; 1 for fields or a record that do not read; 5
@@ -349,7 +364,8 @@ pub fn account_unlock(s: &mut Session, input: &[u8]) -> Reply {
         identity: copy(keys.identity_private_key()),
     });
     s.signin.may_sign = add;
-    s.signin.secret = add.then_some(locked.secret);
+    let checked = s.signin.prf.as_ref().is_some_and(|o| o.signed_in);
+    s.signin.secret = (add || checked).then_some(locked.secret);
     Ok(None)
 }
 

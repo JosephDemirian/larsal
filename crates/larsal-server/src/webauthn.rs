@@ -11,7 +11,8 @@
 //!   for a Mac; the seal makes the browser's row.
 //!
 //! The routes of [`join`] are E20-S7's: a browser by the Recovery Kit, and a
-//! known browser's claim of a code.
+//! known browser's claim of a code. Those of [`prf`] are E20-S9's: the blob
+//! that keeps a browser's account secret under its passkey.
 //!
 //! All are served only with a web origin (WEB-02.1; `http.rs` answers
 //! 404 without one). larsal-proto's `webauthn.rs` reads what the browser
@@ -51,6 +52,7 @@ use rusqlite::Connection;
 use std::sync::Arc;
 
 pub(crate) mod join;
+pub(crate) mod prf;
 
 /// The web origin (WEB-02.2), and the RP ID its passkeys are for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,17 +92,18 @@ fn sha256(parts: &[&[u8]]) -> Result<[u8; 32], Error> {
 /// `route`, judged by its device as it is at this request; every other route
 /// answers it 403 and does nothing. A browser reads: its account's keys,
 /// vaults and key-file parts; it replaces a vault it has read (WEB-04.11;
-/// `vaults.rs` refuses a new one); and it claims a code with the device it has
-/// (SYN-06.17), which no Mac does. A pending device, a Mac or a browser, reads
+/// `vaults.rs` refuses a new one); it claims a code with the device it has
+/// (SYN-06.17) and keeps its own PRF blob (SYN-06.18), which no Mac does. A
+/// pending device, a Mac or a browser, reads
 /// the keys and confirms its own request (`approvals.rs` checks that it is its
 /// own); a pending Mac's answers on the two approval routes are theirs.
 pub(crate) fn serves(caller: &Caller, route: Route) -> bool {
     use Route::{
         ApprovalDelete, ApprovalGet, KeyPartGet, KeysGet, SignOut, VaultGet, VaultPut, Vaults,
-        WebClaimExisting,
+        WebClaimExisting, WebPrfGet, WebPrfPut,
     };
     match (caller.browser, caller.pending) {
-        (false, false) => !matches!(route, WebClaimExisting),
+        (false, false) => !matches!(route, WebClaimExisting | WebPrfPut | WebPrfGet),
         (false, true) => matches!(route, KeysGet | ApprovalGet(_) | ApprovalDelete(_)),
         (true, true) => matches!(route, KeysGet | ApprovalGet(_) | SignOut),
         (true, false) => matches!(
@@ -113,6 +116,8 @@ pub(crate) fn serves(caller: &Caller, route: Route) -> bool {
                 | VaultPut(_)
                 | KeyPartGet(_)
                 | WebClaimExisting
+                | WebPrfPut
+                | WebPrfGet
         ),
     }
 }
@@ -454,7 +459,8 @@ mod tests {
     }
 
     /// SYN-04.13, SYN-06.11 step 5: every route with a session, for an
-    /// active and a pending browser and a pending Mac; an active Mac has all.
+    /// active and a pending browser and a pending Mac; an active Mac has all
+    /// but the three that are a browser's alone.
     #[test]
     fn syn04_13_routes_of_each_session() {
         let id = Id::from_bytes([1; 16]);
@@ -489,10 +495,13 @@ mod tests {
             (Route::Groups, [false; 3]),
             (Route::GroupEntries(id, 1), [false; 3]),
             (Route::GroupAppend(id), [false; 3]),
+            (Route::WebClaimExisting, [true, false, false]),
+            (Route::WebPrfPut, [true, false, false]),
+            (Route::WebPrfGet, [true, false, false]),
         ] {
             let got = [&active, &pending, &new_mac].map(|c| serves(c, route));
             assert_eq!(got, want, "{route:?}");
-            assert!(serves(&mac, route));
+            assert_eq!(serves(&mac, route), !route.name().starts_with("web_"));
         }
     }
 

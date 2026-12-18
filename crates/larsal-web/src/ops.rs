@@ -1,14 +1,11 @@
 //! The operations of WEB-01.3's table, on one session, with WEB-01.4's
 //! input fields and statuses. `abi` calls them with the input buffer it owns
-//! and wipes. Here the vault's (E20-S3); in [`signin`] the sign-in, the add
-//! and the account's unlock (E20-S7), which give the session its account:
-//! until then `vault_open` returns status 7 (out of order); in [`browse`] the
-//! open vault's search, entries and codes (E20-S8b); in [`change`] one change
-//! of an entry, its file for the server and the server's newer copies
-//! (E20-S10, WEB-04).
-//!
-//! The rest of the table comes with its story, not as stubs (LD-881):
-//! E20-S9's `prf_keep`, `prf_open` and `prf_wrap` (the PRF blob).
+//! and wipes. Here the vault's (E20-S3); in [`signin`] the sign-in, the add,
+//! the account's unlock (E20-S7) and the kept account key (E20-S9), which
+//! give the session its account: until then `vault_open` returns status 7
+//! (out of order); in [`browse`] the open vault's search, entries and codes
+//! (E20-S8b); in [`change`] one change of an entry, its file for the server
+//! and the server's newer copies (E20-S10, WEB-04).
 #![forbid(unsafe_code)]
 
 pub mod browse;
@@ -47,8 +44,8 @@ const RESERVE_SLACK: u64 = 1 << 20;
 pub enum Status {
     /// An input or a server record that does not read.
     Unreadable = 1,
-    /// A secret that does not open: a master password, an account password
-    /// or a Recovery Kit.
+    /// A secret that does not open: a master password, an account password,
+    /// a Recovery Kit or a PRF blob.
     WrongSecret = 2,
     /// A signature or a signer that does not verify.
     BadSignature = 3,
@@ -119,7 +116,8 @@ pub struct Session {
     /// The strength `is:weak` rated the open vault's passwords with, by
     /// entry id and change time (larsal-core's `Ratings`): numbers only.
     pub ratings: HashMap<(Uuid, Time), f64>,
-    /// What the sign-in, the add and the unlock keep (E20-S7).
+    /// What the sign-in, the add, the unlock and the kept account key keep
+    /// (E20-S7, E20-S9).
     pub signin: signin::Signin,
     /// The Argon2 memory ceiling in bytes (WEB-01.10).
     pub ceiling: u64,

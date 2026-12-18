@@ -4,9 +4,10 @@
 //! - [`ops`]: the operations of WEB-01.3's table on one [`ops::Session`],
 //!   with WEB-01.4's input fields and statuses: the vault's (E20-S3:
 //!   `vault_open`, `vault_tree`, `lock`), the sign-in, the add and the
-//!   account's unlock (E20-S7: [`ops::signin`]), and the open vault's search,
-//!   entries and codes (E20-S8b: [`ops::browse`]). The rest of the table
-//!   comes with its story (E20-S9; see `ops`).
+//!   account's unlock (E20-S7: [`ops::signin`]), the kept account key
+//!   (E20-S9: [`ops::signin::prf`]), the open vault's search, entries and
+//!   codes (E20-S8b: [`ops::browse`]), and one change of an entry and the
+//!   server's newer copies (E20-S10: [`ops::change`]).
 //! - [`host`]: what the page's imports give, without the foreign calls: the
 //!   random draw in chunks of at most 65,536 bytes, the clock from `now_ms`
 //!   clamped to the civil range, the zone, and the KDF host of an open.

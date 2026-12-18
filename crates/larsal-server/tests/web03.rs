@@ -14,6 +14,8 @@ mod demo;
 mod join;
 #[path = "common/passkey.rs"]
 mod passkey;
+#[path = "web03/prf.rs"]
+mod prf;
 
 use common::{
     Device, Reply, Running, Scratch, account_keys, approval_line, bearer, block_on, challenge,
@@ -1443,7 +1445,7 @@ fn syn02_3_t17_browser_rows_and_challenges() {
         let version: i64 = store(&site.s)
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let (ask, p) = site.pending().await;
         set_clock(&site.s, T0 + 95);
         let session = site.signed_in(&p).await;
@@ -1463,6 +1465,7 @@ fn syn02_3_t17_browser_rows_and_challenges() {
             ("backup_state", Value::Integer(1)),
             ("device_signature", signature),
             ("signed_id", Value::Blob(ask.id.as_bytes().to_vec())),
+            ("prf_blob", Value::Null),
             ("name", Value::Text("Browser".to_owned())),
             ("added", Value::Integer(i64::try_from(T0).unwrap())),
             ("last_seen", minute),
@@ -1477,6 +1480,7 @@ fn syn02_3_t17_browser_rows_and_challenges() {
             "backup_state",
             "device_signature",
             "signed_id",
+            "prf_blob",
         ];
         for (name, value) in &mac {
             let absent = of_browsers.contains(&name.as_str());

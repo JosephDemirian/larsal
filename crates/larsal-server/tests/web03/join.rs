@@ -221,6 +221,7 @@ fn syn06_16_t21_the_kit_makes_one_active_browser() {
             ("backup_state", int(1)),
             ("device_signature", blob(&record.device_signature)),
             ("signed_id", blob(kit.session.registration_id.as_bytes())),
+            ("prf_blob", Value::Null),
             ("name", Value::Text("Browser".to_owned())),
             ("added", int(T0)),
             ("last_seen", int(T0 / 60 * 60)),
@@ -502,6 +503,8 @@ fn syn06_16_t21_a_recovery_session_serves_four_routes_only() {
             ("GET", format!("/v1/groups/{X}/entries/1")),
             ("POST", format!("/v1/groups/{X}/entries")),
             ("POST", EXISTING.to_owned()),
+            ("GET", "/v1/web/prf".to_owned()),
+            ("PUT", "/v1/web/prf".to_owned()),
         ] {
             let r = site.call(method, &path, &kit.auth, b"{}").await;
             assert_eq!(r.status, 401, "{method} {path}: {r:?}");
@@ -789,7 +792,7 @@ fn syn06_17_t22_the_refusals_of_claim_existing() {
         set_clock(&site.s, T0 + 900);
         code_refused(&site.existing(&auth, &ask).await);
         set_clock(&site.s, T0);
-        assert_eq!(device_row(&site.s, &p.public_key())[..13], row[..13]);
+        assert_eq!(device_row(&site.s, &p.public_key())[..14], row[..14]);
     });
 }
 
@@ -1209,6 +1212,8 @@ fn answers(route: Route) -> [Want; 8] {
         Route::WebRecoverySignIn => [OK; 8],
         Route::WebRegistrationChallenge => [B, B, B, OK, B, B, B, B],
         Route::WebRegistration => [B, B, B, BAD, B, B, B, B],
+        Route::WebPrfPut => [B, B, B, B, F, F, BAD, F],
+        Route::WebPrfGet => [B, B, B, B, F, F, NONE, F],
     }
 }
 
@@ -1273,6 +1278,8 @@ fn syn04_13_syn06_16_every_caller_meets_every_route() {
                         ("POST", RECOVER.to_owned(), &kit),
                         ("POST", NEW.to_owned(), b""),
                         ("POST", REGISTER.to_owned(), b"{}"),
+                        ("PUT", "/v1/web/prf".to_owned(), b"{}"),
+                        ("GET", "/v1/web/prf".to_owned(), b""),
                         ("DELETE", own.clone(), b""),
                         ("POST", "/v1/signout".to_owned(), b""),
                     ],
@@ -1318,7 +1325,7 @@ fn syn04_13_syn06_16_every_caller_meets_every_route() {
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(
             names.len(),
-            37,
+            39,
             "every route of larsal-proto's table: {names:?}"
         );
     });

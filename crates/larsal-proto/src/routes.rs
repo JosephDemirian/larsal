@@ -69,6 +69,8 @@ pub const WEB_RECOVERY_SIGNIN: &str = "/v1/web/recovery/signin";
 pub const WEB_REGISTRATION_CHALLENGE: &str = "/v1/web/registration/challenge";
 /// The registration of a new passkey, in a recovery session (SYN-06.16).
 pub const WEB_REGISTRATION: &str = "/v1/web/registration";
+/// A browser's PRF blob (SYN-06.18).
+pub const WEB_PRF: &str = "/v1/web/prf";
 
 /// A route the server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,10 @@ pub enum Route {
     /// `POST /v1/web/registration`, a recovery session: the new passkey with
     /// the account's signature; a browser's device (SYN-06.16).
     WebRegistration,
+    /// `PUT /v1/web/prf`, a browser's session: its own PRF blob (SYN-06.18).
+    WebPrfPut,
+    /// `GET /v1/web/prf`, a browser's session: its own PRF blob.
+    WebPrfGet,
 }
 
 impl Route {
@@ -209,6 +215,8 @@ impl Route {
             Route::WebRecoverySignIn => "web_recovery_signin",
             Route::WebRegistrationChallenge => "web_registration_challenge",
             Route::WebRegistration => "web_registration",
+            Route::WebPrfPut => "web_prf_put",
+            Route::WebPrfGet => "web_prf_get",
         }
     }
 
@@ -300,6 +308,11 @@ pub fn find(method: &str, path: &str) -> Match {
         WEB_RECOVERY_SIGNIN => post(method, Route::WebRecoverySignIn),
         WEB_REGISTRATION_CHALLENGE => post(method, Route::WebRegistrationChallenge),
         WEB_REGISTRATION => post(method, Route::WebRegistration),
+        WEB_PRF => match method {
+            "GET" => Match::Route(Route::WebPrfGet),
+            "PUT" => Match::Route(Route::WebPrfPut),
+            _ => Match::MethodNotAllowed("GET, PUT"),
+        },
         DEVICES if method == "GET" => Match::Route(Route::Devices),
         DEVICES => Match::MethodNotAllowed("GET"),
         SIGNOUT_EVERYWHERE => post(method, Route::SignOutEverywhere),
@@ -759,6 +772,8 @@ mod tests {
                 "web_registration_challenge",
             ),
             (Route::WebRegistration, false, false, "web_registration"),
+            (Route::WebPrfPut, true, false, "web_prf_put"),
+            (Route::WebPrfGet, true, false, "web_prf_get"),
         ];
         for (route, session, signin, name) in all {
             assert_eq!(
@@ -767,6 +782,20 @@ mod tests {
                 "{route:?}"
             );
             assert!(!route.name().contains(ID));
+        }
+    }
+
+    /// SYN-06.18: the PRF blob's two methods, and no path beside it.
+    #[test]
+    fn syn06_18_prf_routes_and_their_methods() {
+        assert_eq!(find("GET", "/v1/web/prf"), Match::Route(Route::WebPrfGet));
+        assert_eq!(find("PUT", "/v1/web/prf"), Match::Route(Route::WebPrfPut));
+        for method in ["POST", "DELETE", "HEAD", "put"] {
+            let other = find(method, "/v1/web/prf");
+            assert_eq!(other, Match::MethodNotAllowed("GET, PUT"), "{method}");
+        }
+        for bad in ["/v1/web/prf/", "/v1/web/PRF", "/v1/web/prf/x"] {
+            assert_eq!(find("GET", bad), Match::NotFound, "{bad}");
         }
     }
 

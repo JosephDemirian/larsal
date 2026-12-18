@@ -401,6 +401,8 @@ async fn run(
             webauthn::join::claim_existing(body, c, blobs, auth).await
         }
         (Route::WebRecoverySignIn, _) => webauthn::join::recovery_sign_in(body, blobs, auth).await,
+        (Route::WebPrfPut, Some(c)) => webauthn::prf::put(body, c, blobs).await,
+        (Route::WebPrfGet, Some(c)) => webauthn::prf::get(c, blobs).await,
         // These two take a recovery session, and this request has none.
         (Route::WebRegistrationChallenge | Route::WebRegistration, _) => unauthorized(),
         // A session route always has its caller here.

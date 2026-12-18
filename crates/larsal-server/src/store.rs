@@ -13,7 +13,8 @@
 //! a new passkey's challenge, and the passkey a browser's claim holds in its
 //! `approvals` row (SYN-04.15; `store/web.rs`). E20-S7 (schema 6) adds the
 //! `recovery_sessions` table (SYN-06.16) and the device of a browser that
-//! claims a request with its own session (SYN-06.17).
+//! claims a request with its own session (SYN-06.17). E20-S9 (schema 7) adds
+//! a browser's PRF blob to `devices` (SYN-06.18).
 //! As LD-327 (5) and E17-S2's ruling (8) say, a schema
 //! changes in place and has no migration code: no store exists outside
 //! test folders, so a store of an older schema is refused at open, before
@@ -46,7 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) mod web;
 
 /// The schema version this server writes and reads (SYN-02.2).
-pub(crate) const SCHEMA: i64 = 6;
+pub(crate) const SCHEMA: i64 = 7;
 
 /// Old versions kept beside the current one, for restore only (SYN-02.5).
 pub(crate) const OLD_VERSIONS: u64 = 5;
@@ -87,6 +88,7 @@ CREATE TABLE devices (
     backup_state INTEGER,
     device_signature BLOB,
     signed_id BLOB,
+    prf_blob BLOB,
     name TEXT NOT NULL,
     added INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
@@ -188,7 +190,7 @@ CREATE TABLE group_members (
     removed_seq INTEGER,
     PRIMARY KEY (account_id, group_id)
 ) STRICT;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 ";
 
 fn failed(e: rusqlite::Error) -> Error {
@@ -1497,6 +1499,7 @@ pub(crate) fn seal_approval(
 mod tests {
     use super::*;
     use crate::data::tests::Scratch;
+    use larsal_proto::prf::PrfBlob;
 
     fn id(n: u8) -> VaultId {
         VaultId::from_bytes([n; 16])
@@ -1516,7 +1519,7 @@ mod tests {
         assert_eq!(int("synchronous"), 2, "2 is FULL");
         assert_eq!(int("fullfsync"), 1, "F_FULLFSYNC on macOS");
         assert_eq!(int("foreign_keys"), 1);
-        assert_eq!(int("user_version"), 6);
+        assert_eq!(int("user_version"), 7);
         assert_eq!(int("busy_timeout"), 5000);
         // A second start reads the same store and keeps its schema.
         drop(db);
@@ -1656,7 +1659,7 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 7;",
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 8;",
             )
             .unwrap();
         }
@@ -1674,7 +1677,7 @@ mod tests {
         let before = tree();
         let err = open(&path).unwrap_err().to_string();
         assert!(
-            err.contains("was made by a newer server (schema 7)"),
+            err.contains("was made by a newer server (schema 8)"),
             "{err}"
         );
         assert_eq!(tree(), before);
@@ -1870,10 +1873,10 @@ PRAGMA user_version = 1;
         }
     }
 
-    /// SYN-02.2 (schema 6, E20-S7; LD-327 (5)): no migration code, so a
-    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2), 4 (E18-S2) or 5 (E20-S5)
-    /// is refused at open with a plain message, and nothing in the folder
-    /// changes.
+    /// SYN-02.2 (schema 7, E20-S9; LD-327 (5)): no migration code, so a
+    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2), 4 (E18-S2), 5 (E20-S5)
+    /// or 6 (E20-S7) is refused at open with a plain message, and nothing in
+    /// the folder changes.
     #[test]
     fn syn02_2_an_older_schema_is_refused_and_folder_unchanged() {
         let schema_3 = format!(
@@ -1884,8 +1887,9 @@ PRAGMA user_version = 1;
             (1, SCHEMA_1.to_owned()),
             (2, schema_3.replace("3;", "2;")),
             (3, schema_3.clone()),
-            (4, TABLES.replace("user_version = 6;", "user_version = 4;")),
-            (5, TABLES.replace("user_version = 6;", "user_version = 5;")),
+            (4, TABLES.replace("user_version = 7;", "user_version = 4;")),
+            (5, TABLES.replace("user_version = 7;", "user_version = 5;")),
+            (6, TABLES.replace("user_version = 7;", "user_version = 6;")),
         ] {
             let scratch = Scratch::new();
             let path = scratch.0.join("store.sqlite");
@@ -2115,6 +2119,75 @@ PRAGMA user_version = 1;
                 assert_eq!(got, (stays, stays), "{sweeper}");
             }
         }
+    }
+
+    /// SYN-06.18: a blob for a device that is gone is kept nowhere.
+    #[test]
+    fn syn06_18_no_row_keeps_the_blob_of_a_device_that_is_gone() {
+        let scratch = Scratch::new();
+        let db = open(&scratch.0.join("store.sqlite")).unwrap();
+        let (device, blob) = (Id::from_bytes([1; 16]), [2; 62]);
+        assert!(!web::keep_prf(&db, &device, &PrfBlob { blob }).unwrap());
+        assert_eq!(web::prf(&db, &device).unwrap(), None);
+    }
+
+    /// SYN-06.18 (round 1's C2-I): only an active browser's row keeps and
+    /// gives a PRF blob, whatever the routes let through. A Mac's row and a
+    /// pending browser's are left as they are and give none, also with a
+    /// blob written in them by hand; the request's end makes the browser's
+    /// row take one.
+    #[test]
+    fn syn06_18_only_an_active_browsers_row_keeps_a_blob() {
+        let scratch = Scratch::new();
+        let mut db = open(&scratch.0.join("store.sqlite")).unwrap();
+        let (me, t0, id) = (account(&mut db, 1), 1_800_000_000, Id::from_bytes([8; 16]));
+        let made = create_approval(&mut db, &mut || Ok(id), &me, &[9; 32], t0 + 900, t0);
+        assert_eq!(made.unwrap(), Some(id));
+        let passkey = web::Passkey {
+            credential_id: vec![4; 16],
+            public_key: [60; 65],
+            user_handle: [5; 64],
+            sign_count: 0,
+            backup_eligible: false,
+            backed_up: false,
+        };
+        assert!(web::claim_approval(&db, &id, &passkey, "Browser").unwrap());
+        assert!(commit_approval(&db, &id, &[3; 32]).unwrap());
+        assert!(keys_approval(&db, &id, &[5; 2057], &[6; 32]).unwrap());
+        assert!(reveal_approval(&db, &id, &[7; 1289], &[8; 32]).unwrap());
+        let (mac, browser) = (
+            DeviceId::from_bytes([101; 16]),
+            DeviceId::from_bytes([60; 16]),
+        );
+        let sealed = seal_approval(
+            &mut db, &id, &me, &browser, &[60; 65], "Browser", b"s", b"", t0,
+        );
+        assert_eq!(sealed.unwrap(), Sealed::Done);
+        let kind = |d: &DeviceId| -> i64 {
+            let sql = "SELECT kind FROM devices WHERE id = ?1";
+            db.query_row(sql, [d.as_bytes()], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((kind(&mac), kind(&browser)), (0, web::BROWSER));
+        let column = |d: &DeviceId| -> Option<Vec<u8>> {
+            let sql = "SELECT prf_blob FROM devices WHERE id = ?1";
+            db.query_row(sql, [d.as_bytes()], |r| r.get(0)).unwrap()
+        };
+        let record = PrfBlob { blob: [2; 62] };
+        for by_hand in [None, Some(vec![0; 62])] {
+            for device in [&mac, &browser] {
+                if by_hand.is_some() {
+                    let sql = "UPDATE devices SET prf_blob = zeroblob(62) WHERE id = ?1";
+                    db.execute(sql, [device.as_bytes()]).unwrap();
+                }
+                assert!(!web::keep_prf(&db, device, &record).unwrap());
+                assert_eq!(web::prf(&db, device).unwrap(), None);
+                assert_eq!(column(device), by_hand);
+            }
+        }
+        hand_over(&db, &id).unwrap();
+        assert!(web::keep_prf(&db, &browser, &record).unwrap());
+        assert_eq!(web::prf(&db, &browser).unwrap(), Some(record));
+        assert_eq!(column(&mac), Some(vec![0; 62]));
     }
 
     /// SYN-06.6: the keys are stored once; a second set changes nothing

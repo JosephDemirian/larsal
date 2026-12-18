@@ -25,7 +25,9 @@
 //! and the group routes (SHR-02.8). Later stories add their routes and
 //! records here.
 //! E20-S5 adds [`webauthn`]: the reader of a passkey's answers and the records
-//! of the web vault's sign-in routes (WEB-03).
+//! of the web vault's sign-in routes (WEB-03). E20-S9 adds [`prf`]: a browser's
+//! account secret under its passkey's PRF output, sealed and opened by
+//! larsal-web, and the record that carries it (SYN-06.18).
 //!
 //! Guarantees: every reader takes untrusted bytes and never panics; a record
 //! over its size limit is refused before it is parsed. This crate never
@@ -48,6 +50,7 @@ pub mod base32;
 pub mod limits;
 pub mod members;
 pub mod messages;
+pub mod prf;
 pub mod routes;
 pub mod signin;
 pub mod webauthn;
