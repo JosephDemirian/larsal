@@ -2323,4 +2323,42 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before, "nothing saved");
         }
     }
+
+    /// Checker 1 round 6 probe P1 (R6-1): a relying party hidden by its own
+    /// flag in a not-exportable row (its stored RP ID is no host name) shows
+    /// the mask too, beside a ready one; the Passkeys report, the control of
+    /// the adopted test, lists both passkeys (its "all empty" is not vacuous).
+    #[test]
+    fn c1r6_p1_a_hidden_relying_party_in_a_not_exportable_row_is_masked() {
+        let (s, v, _folder, _) = unlocked("c1r6p1");
+        let ok = imported(&s, v, 3);
+        let bad = imported(&s, v, 4);
+        change(&s, v, &ok, |e| {
+            put(e, "KPEX_PASSKEY_RELYING_PARTY", "site-a.test", true);
+        });
+        change(&s, v, &bad, |e| {
+            put(e, "KPEX_PASSKEY_RELYING_PARTY", "a..b", true);
+        });
+        let report = s.passkeys_report(v).unwrap();
+        println!(
+            "C1R6P1 report rows {} sites {:?}",
+            report.len(),
+            report.iter().map(|r| r.site.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(report.len(), 2, "the control lists both passkeys");
+        let r = s
+            .passkey_export(v, vec![ok.clone(), bad.clone()])
+            .unwrap()
+            .review();
+        let sites = |rows: &[ExchangeRow]| rows.iter().map(|x| x.site.clone()).collect::<Vec<_>>();
+        println!(
+            "C1R6P1 ready {:?} not_exportable {:?} device_bound {:?} not_selected {:?}",
+            sites(&r.ready),
+            sites(&r.not_exportable),
+            sites(&r.device_bound),
+            sites(&r.not_selected)
+        );
+        assert_eq!(sites(&r.ready), [refs::MASK]);
+        assert_eq!(sites(&r.not_exportable), [refs::MASK], "not exportable");
+    }
 }
