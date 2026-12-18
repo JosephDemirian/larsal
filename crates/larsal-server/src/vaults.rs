@@ -22,9 +22,30 @@
 //! call runs on tokio's blocking pool, so the one writer lock never stops
 //! the event loop. A GET of a signed version returns `Upload-Signature`
 //! and `Upload-Signer` (SYN-01.7).
+//!
+//! E18-S3: a group's vault (the first vault its `create` names) answers its
+//! members instead of one account. A GET: 404 for an account the member
+//! index never named, 403 for a former member (SHR-04.5), else the version
+//! with `Upload-Epoch` and `Upload-List-Head` too (SHR-03.10). A PUT, after
+//! the 411, the precondition and WEB-04.11's 403 for a browser's new vault,
+//! runs SHR-03.11 on the state the stored list gives at the server's head:
+//! (1) a caller it does not list gets the
+//! 412 of a vault it may not see, a former member 403; (2) a caller who may
+//! not edit, 403; (3) a missing or malformed `Upload-Epoch`,
+//! `Upload-List-Head` or `Upload-Signature`, 400; (4) a head or epoch that
+//! is not the server's, 412; (6) `If-None-Match: *` only while the store
+//! holds no version, and `If-Match` only on the current one, else 412;
+//! then the body; then (5) the signature must verify with the caller's
+//! identity key from the list over SHR-03.10's field list, else 403; then
+//! the commit, which stores the version only while the group's head is
+//! still the one it names (`store::cas`). A signature made with SYN-01.7's
+//! label never verifies here, nor a shared one on a personal vault (SHR-03
+//! T16). A personal `If-None-Match: *` on the id of a group's vault gets
+//! 412: no account can take that id (m42 lead row 14 (d) (2)).
 
 use crate::Error;
 use crate::blobs::Blobs;
+use crate::groups::{self, Membership};
 use crate::http::{Body, blocking, error, failed, reply};
 use crate::store::{self, Caller, Cas, Signed};
 use http_body_util::{BodyExt, Either};
@@ -33,8 +54,9 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use larsal_crypto::hash::{Algorithm, Hasher};
 use larsal_proto::account::{UPLOAD_SIGNATURE, UPLOAD_SIGNER, upload_message, upload_signature};
-use larsal_proto::messages::{AccountId, ErrorCode, VaultId, VaultVersion, vault_list};
+use larsal_proto::messages::{AccountId, ErrorCode, Id, VaultId, VaultVersion, vault_list};
 use larsal_proto::routes::{self, Precondition, PreconditionError};
+use larsal_proto::share::{self, Named, UPLOAD_EPOCH, UPLOAD_LIST_HEAD};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -80,8 +102,22 @@ pub(crate) async fn get(
     blobs: &Arc<Blobs>,
 ) -> Response<Body> {
     let b = blobs.clone();
+    let reader = blocking(move || {
+        b.store(|db| match store::vault_group(db, &id)? {
+            Some(group) => groups::membership(db, &group, &account).map(Some),
+            None => Ok(None),
+        })
+    })
+    .await;
+    let group_vault = match reader {
+        Ok(None) => false,
+        Ok(Some(Membership::Member)) => true,
+        Ok(Some(m)) => return groups::answer(groups::outsider(m).unwrap_or(groups::NOT_FOUND)),
+        Err(e) => return failed(&e),
+    };
+    let b = blobs.clone();
     let (row, file) = match blocking(move || b.read(&id)).await {
-        Ok(Some(found)) if found.0.account == account => found,
+        Ok(Some(found)) if group_vault || found.0.account == account => found,
         Ok(_) => return error(StatusCode::NOT_FOUND, ErrorCode::NotFound),
         Err(e) => return failed(&e),
     };
@@ -109,6 +145,15 @@ pub(crate) async fn get(
         ) {
             h.insert(HeaderName::from_static(UPLOAD_SIGNATURE), sig);
             h.insert(HeaderName::from_static(UPLOAD_SIGNER), signer);
+        }
+        if let Some(named) = &signed.shared {
+            h.insert(
+                HeaderName::from_static(UPLOAD_EPOCH),
+                HeaderValue::from(named.epoch),
+            );
+            if let Ok(head) = HeaderValue::from_str(&share::head_value(&named.head)) {
+                h.insert(HeaderName::from_static(UPLOAD_LIST_HEAD), head);
+            }
         }
     }
     with_etag(r, row.version)
@@ -153,6 +198,21 @@ pub(crate) async fn put(
     // WEB-04.11: a browser makes no vault.
     if caller.browser && matches!(want, Precondition::Create) {
         return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
+    let b = blobs.clone();
+    match blocking(move || b.store(|db| store::vault_group(db, &id))).await {
+        Ok(Some(group)) => {
+            let upload = Upload {
+                id,
+                account,
+                group,
+                want,
+                length,
+            };
+            return put_shared(headers, body, upload, blobs).await;
+        }
+        Ok(None) => {}
+        Err(e) => return failed(&e),
     }
     // SYN-01.7: read before the store is asked; a field that does not read
     // is refused like a missing one.
@@ -255,12 +315,148 @@ fn signed(
                 Ok(Some(Signed {
                     uploader: *account,
                     signature,
+                    shared: None,
                 }))
             } else {
                 Err(StatusCode::FORBIDDEN)
             }
         }
     })
+}
+
+/// A PUT of a group's vault, after its 411 and precondition checks.
+#[derive(Debug, Clone, Copy)]
+struct Upload {
+    id: VaultId,
+    account: AccountId,
+    group: Id,
+    want: Precondition,
+    length: u64,
+}
+
+/// What SHR-03.11 steps 1 to 4 and 6 found before the body is read: the
+/// uploader's identity key from the list, the named values and the vault's
+/// account (the account its version 1 was stored under).
+struct Checked {
+    key: Vec<u8>,
+    named: Named,
+    owner: AccountId,
+}
+
+/// SHR-03.11 steps 1 to 4 and 6 on the state the stored list gives at the
+/// server's head (see the module's words).
+fn check_shared(
+    db: &mut rusqlite::Connection,
+    u: &Upload,
+    epoch: Option<u64>,
+    head: Option<(u64, [u8; 32])>,
+    signed: bool,
+) -> Result<Result<Checked, StatusCode>, Error> {
+    let Some(state) = groups::stored(db, &u.group)? else {
+        return Ok(Err(StatusCode::PRECONDITION_FAILED));
+    };
+    let Some(member) = state.members.get(&u.account) else {
+        return Ok(Err(if state.former(&u.account).is_some() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::PRECONDITION_FAILED
+        }));
+    };
+    if !share::may_edit(&state, &u.account, &u.id) {
+        return Ok(Err(StatusCode::FORBIDDEN));
+    }
+    let (Some(epoch), Some(head), true) = (epoch, head, signed) else {
+        return Ok(Err(StatusCode::BAD_REQUEST));
+    };
+    let current = state.vaults.get(&u.id).map(|v| v.epoch());
+    let (seq, hash) = state.head();
+    let same_head = head.0 == seq && larsal_crypto::secret::ct_eq(&head.1, &hash);
+    if !same_head || current != Some(epoch) {
+        return Ok(Err(StatusCode::PRECONDITION_FAILED));
+    }
+    let now = store::current(db, &u.id)?;
+    let fits = match (u.want, &now) {
+        (Precondition::Create, None) => true,
+        (Precondition::Update(version), Some(row)) => version == Some(row.version),
+        _ => false,
+    };
+    if !fits {
+        return Ok(Err(StatusCode::PRECONDITION_FAILED));
+    }
+    Ok(Ok(Checked {
+        key: member.identity_key.clone(),
+        named: Named {
+            group: u.group,
+            epoch,
+            head,
+        },
+        owner: now.map_or(u.account, |row| row.account),
+    }))
+}
+
+/// `PUT /v1/vaults/{vault_id}` of a group's vault (SHR-03.10, SHR-03.11).
+async fn put_shared(
+    headers: &HeaderMap,
+    body: &mut Incoming,
+    u: Upload,
+    blobs: &Arc<Blobs>,
+) -> Response<Body> {
+    let epoch = share::read_epoch(&lines(headers, &HeaderName::from_static(UPLOAD_EPOCH)));
+    let head = share::read_head(&lines(headers, &HeaderName::from_static(UPLOAD_LIST_HEAD)));
+    let signature = upload_signature(&lines(headers, &HeaderName::from_static(UPLOAD_SIGNATURE)));
+    let signed = signature.is_some();
+    let b = blobs.clone();
+    let checked =
+        match blocking(move || b.store(|db| check_shared(db, &u, epoch, head, signed))).await {
+            Ok(Ok(checked)) => checked,
+            Ok(Err(status)) if status == StatusCode::PRECONDITION_FAILED => {
+                return precondition_failed();
+            }
+            Ok(Err(status)) => return error(status, code(status)),
+            Err(e) => return failed(&e),
+        };
+    let Some(signature) = signature else {
+        return error(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    let (temp, hash) = match receive(body, u.length, blobs).await {
+        Ok(Some(done)) => done,
+        Ok(None) => return error(StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
+        Err(e) => return failed(&e),
+    };
+    let new = match u.want {
+        Precondition::Create => Some(1),
+        Precondition::Update(old) => old.and_then(|v| v.checked_add(1)),
+    };
+    let good = new
+        .and_then(|new| share::upload_message(&u.id, new, &hash, &checked.named).ok())
+        .is_some_and(|m| larsal_crypto::pq::composite_verify(&checked.key, &m, &signature).is_ok());
+    if !good {
+        return error(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+    }
+    let signed = Signed {
+        uploader: u.account,
+        signature,
+        shared: Some(checked.named),
+    };
+    let b = blobs.clone();
+    let owner = checked.owner;
+    let (id, want, length) = (u.id, u.want, u.length);
+    match blocking(move || b.commit(&id, &owner, want, temp, hash, length, Some(&signed))).await {
+        Ok(Cas::Done(version)) => {
+            let status = match want {
+                Precondition::Create => StatusCode::CREATED,
+                Precondition::Update(_) => StatusCode::OK,
+            };
+            let made = VaultVersion {
+                id,
+                version,
+                size: length,
+            };
+            with_etag(reply(status, made.to_json()), version)
+        }
+        Ok(Cas::Conflict) => precondition_failed(),
+        Err(e) => failed(&e),
+    }
 }
 
 fn code(status: StatusCode) -> ErrorCode {

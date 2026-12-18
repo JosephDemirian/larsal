@@ -10,9 +10,15 @@
 //! Every role it checks comes from the state of its stored list, derived by
 //! larsal-proto's [`State::accept`] with the [`Family`] policy, the same
 //! code the clients run (SHR-02.6, SHR-02.7): never from a table of its
-//! own. An append replays the stored list to check its entry; the group
-//! list and a read of entries answer from the index, the `groups` row and
-//! the rows they return, with no replay (E18-S2 round 2, R2-5). A team list
+//! own. An append answers who sends it from the index and its `If-Match`
+//! from the `groups` row first (404 before 412 for a caller the head's
+//! state does not list), and only then replays the stored list to check its
+//! entry (E18-S3, m42 lead row 13 (e)); the group list and a read of
+//! entries answer from the index, the `groups` row and the rows they
+//! return, with no replay (E18-S2 round 2, R2-5). E18-S3: a `create` or
+//! `add` that would make an account a current member of more than
+//! [`MAX_ACCOUNT_GROUPS`] groups, as the group list counts them, is refused
+//! (403; SHR-02.8's `<G>`, m42 lead row 15). A team list
 //! is refused at step 6 (403, `MSG-GROUP-NO-TEAMS`) until E18-S6 fills the
 //! policy seam, so no team group is ever stored.
 //!
@@ -39,7 +45,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap};
 use hyper::{Response, StatusCode};
 use larsal_crypto::account::pins_match;
-use larsal_proto::limits::MAX_ENTRIES;
+use larsal_proto::limits::{MAX_ACCOUNT_GROUPS, MAX_ENTRIES};
 use larsal_proto::members::{
     Action, Appended, Entry, Family, GroupItem, HASH, Kind, State, entries_reply, group_list,
     read_entry_body,
@@ -55,22 +61,64 @@ fn sql(e: rusqlite::Error) -> Error {
 
 /// What a route answers when it does not succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refused {
+pub(crate) enum Refused {
     Status(StatusCode, ErrorCode),
 }
 
-const NOT_FOUND: Refused = Refused::Status(StatusCode::NOT_FOUND, ErrorCode::NotFound);
-const FORBIDDEN: Refused = Refused::Status(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
-const BAD: Refused = Refused::Status(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+pub(crate) const NOT_FOUND: Refused = Refused::Status(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+pub(crate) const FORBIDDEN: Refused = Refused::Status(StatusCode::FORBIDDEN, ErrorCode::Forbidden);
+pub(crate) const BAD: Refused = Refused::Status(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
 const CONFLICT: Refused = Refused::Status(StatusCode::CONFLICT, ErrorCode::Conflict);
-const STALE: Refused = Refused::Status(
+pub(crate) const STALE: Refused = Refused::Status(
     StatusCode::PRECONDITION_FAILED,
     ErrorCode::PreconditionFailed,
 );
 
-fn answer(r: Refused) -> Response<Body> {
+pub(crate) fn answer(r: Refused) -> Response<Body> {
     let Refused::Status(status, code) = r;
     error(status, code)
+}
+
+/// Where the member index puts an account in a group (SHR-02.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Membership {
+    /// The index never named it, or there is no such group.
+    Never,
+    /// Its latest membership ended at this `seq`.
+    Former(u64),
+    /// A member now.
+    Member,
+}
+
+/// `account` in the member index of `group`: one row read, no replay.
+pub(crate) fn membership(
+    db: &Connection,
+    group: &Id,
+    account: &AccountId,
+) -> Result<Membership, Error> {
+    let removed: Option<Option<i64>> = db
+        .query_row(
+            "SELECT removed_seq FROM group_members WHERE group_id = ?1 AND account_id = ?2",
+            params![group.as_bytes(), account.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(match removed {
+        None => Membership::Never,
+        Some(None) => Membership::Member,
+        Some(Some(out)) => Membership::Former(whole(out)?),
+    })
+}
+
+/// 404 for an account never in the group, 403 for a former member
+/// (SYN-01.6's rule, SHR-02.15, SHR-04.5).
+pub(crate) fn outsider(m: Membership) -> Option<Refused> {
+    match m {
+        Membership::Never => Some(NOT_FOUND),
+        Membership::Former(_) => Some(FORBIDDEN),
+        Membership::Member => None,
+    }
 }
 
 /// The state of the stored list of `group` (SHR-02.5), replayed through
@@ -78,7 +126,7 @@ fn answer(r: Refused) -> Response<Body> {
 /// it (writes are rare).
 // ponytail: an append replays the whole list (one composite verify an
 // entry); a cached state per head is the upgrade if lists grow long.
-fn stored(db: &Connection, group: &Id) -> Result<Option<State>, Error> {
+pub(crate) fn stored(db: &Connection, group: &Id) -> Result<Option<State>, Error> {
     let mut stmt = db
         .prepare("SELECT seq, record FROM member_entries WHERE group_id = ?1 ORDER BY seq")
         .map_err(sql)?;
@@ -110,8 +158,10 @@ fn stored(db: &Connection, group: &Id) -> Result<Option<State>, Error> {
 
 /// SHR-02.6 on `state`, then SHR-02.7's key check: a `create` or `add`
 /// must carry the keys the server stores for `member_id`, compared whole
-/// in constant time. Steps 1 to 3 give 400; the rest 403; a store error is
-/// an [`Error`] (500), never a refusal.
+/// in constant time; then SHR-02.8's `<G>` (E18-S3): its account may be a
+/// current member of at most [`MAX_ACCOUNT_GROUPS`] - 1 other groups. Steps
+/// 1 to 3 give 400; the rest 403; a store error is an [`Error`] (500),
+/// never a refusal.
 fn check(db: &Connection, state: &mut State, entry: &Entry) -> Result<Result<(), Refused>, Error> {
     let mut after = state.clone();
     if let Err(step) = after.accept(entry, &Family) {
@@ -133,9 +183,26 @@ fn check(db: &Connection, state: &mut State, entry: &Entry) -> Result<Result<(),
         if !same {
             return Ok(Err(FORBIDDEN));
         }
+        if current_groups(db, &member, &state.group_id)? >= MAX_ACCOUNT_GROUPS {
+            return Ok(Err(FORBIDDEN));
+        }
     }
     *state = after;
     Ok(Ok(()))
+}
+
+/// The groups other than `group` that the member index lists `account` in
+/// now, as [`listed`] counts them (SHR-02.8's `<G>`).
+fn current_groups(db: &Connection, account: &AccountId, group: &Id) -> Result<usize, Error> {
+    let n: i64 = db
+        .query_row(
+            "SELECT count(*) FROM group_members WHERE account_id = ?1 AND group_id != ?2 \
+             AND removed_seq IS NULL",
+            params![account.as_bytes(), group.as_bytes()],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    usize::try_from(n).map_err(|_| Error::new("a count below 0"))
 }
 
 fn integer(n: u64) -> Result<i64, Error> {
@@ -209,7 +276,17 @@ fn insert(tx: &Transaction<'_>, group: &Id, entry: &Entry, after: &State) -> Res
     if moved != 1 {
         return Err(Error::new("the head moved under the writer lock"));
     }
-    index(tx, group, entry, after)
+    index(tx, group, entry, after)?;
+    // SHR-01.12, SHR-04.5 (E18-S3): the wraps of an account that may no
+    // longer read the group's vaults go with its membership.
+    if let Some(gone) = entry.member_id.filter(|m| !after.members.contains_key(m)) {
+        tx.execute(
+            "DELETE FROM group_wraps WHERE group_id = ?1 AND member_id = ?2",
+            params![group.as_bytes(), gone.as_bytes()],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
 }
 
 /// `POST /v1/groups`: 409 when the group id or the first vault's id exists
@@ -353,27 +430,20 @@ fn read(
     from: u64,
     account: &AccountId,
 ) -> Result<Result<Vec<u8>, Refused>, Error> {
-    let removed: Option<Option<i64>> = db
-        .query_row(
-            "SELECT removed_seq FROM group_members WHERE group_id = ?1 AND account_id = ?2",
-            params![group.as_bytes(), account.as_bytes()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)?;
-    let (last, hash): (i64, Vec<u8>) = match removed {
-        None => return Ok(Err(NOT_FOUND)),
-        Some(None) => db
+    let (last, hash): (i64, Vec<u8>) = match membership(db, group, account)? {
+        Membership::Never => return Ok(Err(NOT_FOUND)),
+        Membership::Member => db
             .query_row(
                 "SELECT head_seq, head_hash FROM groups WHERE id = ?1",
                 [group.as_bytes()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(sql)?,
-        Some(Some(out)) => {
-            if from > whole(out)? {
+        Membership::Former(out) => {
+            if from > out {
                 return Ok(Err(FORBIDDEN));
             }
+            let out = integer(out)?;
             let hash = db
                 .query_row(
                     "SELECT hash FROM member_entries WHERE group_id = ?1 AND seq = ?2",
@@ -414,9 +484,11 @@ fn read(
 /// `POST /v1/groups/{group_id}/entries`: 428 without `If-Match`, 400 for
 /// a record that does not read; then, in one transaction: 404 for a caller
 /// the head's state does not list (403 for a former member), 412 when
-/// `If-Match` does not name the head's `seq`, 400 for SHR-02.6 step 1 to
-/// 3, 403 for step 4 to 8 or SHR-02.7's key check; else the entry is
-/// stored and the head moves: 201 with `{"seq"}` and `ETag: "<seq>"`.
+/// `If-Match` does not name the head's `seq` (both answered from the member
+/// index and the `groups` row, before the list is replayed), 400 for
+/// SHR-02.6 step 1 to 3, 403 for step 4 to 8, SHR-02.7's key check or
+/// SHR-02.8's `<G>`; else the entry is stored and the head moves: 201 with
+/// `{"seq"}` and `ETag: "<seq>"`.
 pub(crate) async fn append(
     headers: &HeaderMap,
     body: &mut Incoming,
@@ -482,15 +554,10 @@ fn append_in(
     want: Option<u64>,
     entry: &Entry,
 ) -> Result<Result<u64, Refused>, Error> {
-    let Some(mut state) = stored(tx, &group)? else {
-        return Ok(Err(NOT_FOUND));
-    };
-    if !state.members.contains_key(&account) {
-        return Ok(Err(if state.former(&account).is_some() {
-            FORBIDDEN
-        } else {
-            NOT_FOUND
-        }));
+    // m42 lead row 13 (e): who sends it and `If-Match` from one index row
+    // and the head row, so a refused append replays nothing.
+    if let Some(r) = outsider(membership(tx, &group, &account)?) {
+        return Ok(Err(r));
     }
     let head: i64 = tx
         .query_row(
@@ -503,6 +570,14 @@ fn append_in(
     tests::inside_the_compare(tx);
     if want.is_none() || want.and_then(|w| i64::try_from(w).ok()) != Some(head) {
         return Ok(Err(STALE));
+    }
+    let Some(mut state) = stored(tx, &group)? else {
+        return Err(Error::new("a group in the index has no stored list"));
+    };
+    if !state.members.contains_key(&account) || state.seq() != whole(head)? {
+        return Err(Error::new(
+            "the member index or head disagrees with the list",
+        ));
     }
     if let Err(r) = check(tx, &mut state, entry)? {
         return Ok(Err(r));

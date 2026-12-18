@@ -21,7 +21,8 @@
 //! - Every reply is read with its route's limit (SYN-01.10): JSON records
 //!   1 MiB, a vault [`MAX_VAULT`]; a longer one is [`Fail::Protocol`].
 //! - No text from the server is kept or shown (SYN-01.9): only statuses,
-//!   the `ETag`, `Retry-After`, `Upload-Signature`, `Upload-Signer` and the
+//!   the `ETag`, `Retry-After`, `Upload-Signature`, `Upload-Signer`, from
+//!   E18-S3 `Upload-Epoch` and `Upload-List-Head` (SHR-03.10), and the
 //!   records of SYN-01.8.
 //! - Once this Mac holds the account's keys (`account.rs`, E17-S1), every
 //!   vault upload carries `Upload-Signature`, the identity key's composite
@@ -40,6 +41,7 @@ use larsal_proto::messages::{
     AccountCreate, AccountCreated, AccountId, Challenge, ChallengeRequest, DeviceId, DeviceItem,
     Health, Session, SignIn, VaultId, VaultVersion, Verdict, read_device_list, read_vault_list,
 };
+use larsal_proto::share::{self, UPLOAD_EPOCH, UPLOAD_LIST_HEAD};
 use larsal_proto::{routes, signin};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -113,6 +115,12 @@ pub struct Reply {
     pub signature: Option<Vec<u8>>,
     /// `Upload-Signer`, 32 lowercase hex digits (SYN-01.7).
     pub signer: Option<AccountId>,
+    /// `Upload-Epoch` of a shared vault's version (SHR-03.10): one line, a
+    /// decimal from 1; `None` for anything else.
+    pub epoch: Option<u64>,
+    /// `Upload-List-Head` (SHR-03.10): one line, `<seq>:<64 lowercase hex>`;
+    /// `None` for anything else.
+    pub head: Option<(u64, [u8; 32])>,
     /// The body, at most the route's limit.
     pub body: Vec<u8>,
 }
@@ -651,21 +659,28 @@ impl<K: Signer> Server<K> {
 
 /// A [`Reply`] of `a`: its status, `ETag`, `Retry-After`, the upload
 /// signature's two headers (SYN-01.7: every line of `Upload-Signature`, so
-/// two of them read as none) and its body.
+/// two of them read as none), a shared version's `Upload-Epoch` and
+/// `Upload-List-Head` (SHR-03.10, every line of each read the same way) and
+/// its body.
 fn reply(a: Answer) -> Reply {
-    let lines: Vec<&[u8]> = a
-        .headers
-        .iter()
-        .filter(|(name, _)| name == UPLOAD_SIGNATURE)
-        .map(|(_, value)| value.as_bytes())
-        .collect();
-    let signature = upload_signature(&lines);
+    let lines = |header: &str| -> Vec<&[u8]> {
+        a.headers
+            .iter()
+            .filter(|(name, _)| name == header)
+            .map(|(_, value)| value.as_bytes())
+            .collect()
+    };
+    let signature = upload_signature(&lines(UPLOAD_SIGNATURE));
+    let epoch = share::read_epoch(&lines(UPLOAD_EPOCH));
+    let head = share::read_head(&lines(UPLOAD_LIST_HEAD));
     Reply {
         status: a.status,
         version: a.header("etag").and_then(routes::etag_version),
         retry_after: retry_after(a.header("retry-after")),
         signature,
         signer: a.header(UPLOAD_SIGNER).and_then(AccountId::parse),
+        epoch,
+        head,
         body: a.body,
     }
 }

@@ -768,3 +768,48 @@ fn e18_s2_r2_6_the_body_limit_is_exact_and_checked_before_parsing() {
     assert_eq!(read_entry_body(&over), Err(Error::TooLarge));
     assert_eq!(read_entry_body(&body_of_size(&e, 32_768)), Ok(e));
 }
+
+/// m42 lead row 15, SHR-02 T15 (SHR-03.4's <N>, D-SHR02-3 (a)): a list holds
+/// at most 256 entries: on a family list at seq 255, entry 256 is taken and
+/// an entry at seq 257 fails step 7, the state unchanged (the server's 403 is
+/// larsal-server's `shr02_t15_row15_an_entry_at_seq_257_is_refused_with_403`).
+#[test]
+fn shr02_t15_row15_an_entry_at_seq_257_fails_step_7() {
+    let (mut s, [ref a, ..]) = family();
+    let rotate = |s: &State, n: u64| {
+        let mut e = blank(s, a, Action::Rotate);
+        e.vault_id = Some(V);
+        e.keys = keys(u8::try_from(n % 250).unwrap());
+        sign(e, a)
+    };
+    while s.seq() < 256 {
+        let n = s.seq();
+        s.accept(&rotate(&s, n), &Family).unwrap();
+    }
+    assert_eq!(s.seq(), 256);
+    assert_eq!(refused!(s, &rotate(&s, 257)), 7);
+    let mut e = rotate(&s, 257);
+    e.seq = 256;
+    assert!(shared_limits(&s, &e, &s), "seq 256 is within the limit");
+}
+
+/// m42 lead rulings (2) and (3) for E18-S3, rows 13 (j) and (l): a group
+/// list naming one id twice, or more than four ids, is refused whole; four
+/// distinct ids are read.
+#[test]
+fn shr02_8_row13_a_group_list_twice_or_over_four_is_refused_whole() {
+    let item = |n: u8| GroupItem {
+        id: Id::from_bytes([n; 16]),
+        kind: Kind::Family,
+        seq: 3,
+    };
+    let four = [item(1), item(2), item(3), item(4)];
+    assert_eq!(read_group_list(&group_list(&four)).unwrap(), four);
+    let twice = [item(1), item(2), item(1)];
+    assert_eq!(
+        read_group_list(&group_list(&twice)),
+        Err(Error::Invalid("groups"))
+    );
+    let five = [item(1), item(2), item(3), item(4), item(5)];
+    assert_eq!(read_group_list(&group_list(&five)), Err(Error::TooLarge));
+}

@@ -36,6 +36,9 @@ larsal-crypto = { workspace = true }
 larsal-model = { workspace = true }
 # guard.rs (the rollback guard's measures) and the state file's safe write.
 larsal-core = { workspace = true }
+# E18-S3: a shared vault's file, opened and saved with its epoch's key alone at
+# the KDF floor (SHR-01.1 to SHR-01.3).
+larsal-format = { workspace = true }
 # `net`: the pinned HTTPS client (SYN-01.2); `macos::open_regular` for the
 # state file.
 larsal-platform = { workspace = true, features = ["net"] }

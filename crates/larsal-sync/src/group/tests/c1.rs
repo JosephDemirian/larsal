@@ -806,28 +806,30 @@ fn c1_t14_codes_for_python() {
 /// C1-COST (a measurement, not a rule): `GET /v1/groups` replays every
 /// group on the server, each entry verified again, for any caller. Prints
 /// (`C1TIME`) one call of an account in no group with 0 groups on the
-/// server and with 40 groups of another account; asserts only the empty
-/// list.
+/// server and with 40 groups of other accounts (E18-S3: four from each of
+/// ten accounts, as an account is in at most `MAX_ACCOUNT_GROUPS` groups,
+/// m42 lead row 15); asserts only the empty list.
 #[test]
 fn c1_cost_of_the_group_list() {
     let net = Net::new();
     let mut a = mac(&net);
-    let mut x = mac(&net);
     let time = |a: &mut Mac| {
         let t = std::time::Instant::now();
         assert!(a.c.groups().unwrap().is_empty());
         t.elapsed().as_millis()
     };
     let none = time(&mut a);
-    for n in 0..40u8 {
-        if n % 10 == 9 {
-            net.later();
+    for k in 0..10u8 {
+        let mut x = mac(&net);
+        for n in 0..4u8 {
+            x.c.create_group(Id::from_bytes([k * 4 + n + 1; 16]), [1; HASH])
+                .unwrap()
+                .unwrap();
         }
-        x.c.create_group(Id::from_bytes([n + 1; 16]), [1; HASH])
-            .unwrap()
-            .unwrap();
     }
     net.later();
     let forty = time(&mut a);
-    eprintln!("C1TIME groups 0: {none} ms; groups 40 (1 entry each, another account): {forty} ms");
+    eprintln!(
+        "C1TIME groups 0: {none} ms; groups 40 (1 entry each, ten other accounts): {forty} ms"
+    );
 }

@@ -15,7 +15,7 @@
     clippy::unnecessary_wraps
 )]
 
-use crate::session::{LarsalError, Session};
+use crate::session::{LarsalError, Session, UnlockResult};
 use crate::wizard::Outcome;
 
 /// The one sentence of every sync action in a build with no network code, in
@@ -212,6 +212,29 @@ impl Session {
     /// # Errors
     /// `UnknownVault`.
     pub fn sync_now(&self, vault: u64) -> Result<(), LarsalError> {
+        Err(no_sync())
+    }
+
+    /// SHR-01.8 (E18-S3; its sheet is E18-S7's): unlocks the shared vault
+    /// `vault` with `password`, the account password of the vault's server
+    /// account, checked on this Mac: it derives `K_wrap` and opens this Mac's
+    /// copy of the account blob (SYN-06.3, SYN-06.4); only then is the
+    /// vault's key `F_e` taken from the device store, and the file opens with
+    /// it alone as its key-file part (FMT-04.5). A wrong password gives
+    /// APP-06's wrong-key words (M06-06) and takes no vault key; on a Mac
+    /// that dropped the account (SYN-04.9) every password gives
+    /// `MSG-SYNC-SIGNED-OUT`. The password goes into a secret type at once
+    /// and never leaves the Mac. `epoch` is [`Session::lock_epoch`] as the
+    /// click read it (APP-06.16). Runs the KDF: call it off the main thread.
+    ///
+    /// # Errors
+    /// `UnknownVault`, `TooLong`.
+    pub fn sync_unlock_shared(
+        &self,
+        vault: u64,
+        password: String,
+        epoch: u64,
+    ) -> Result<UnlockResult, LarsalError> {
         Err(no_sync())
     }
 

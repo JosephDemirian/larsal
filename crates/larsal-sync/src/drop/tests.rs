@@ -257,6 +257,8 @@ fn world(tag: &str) -> World {
             }],
         )]),
         dropping: Vec::new(),
+        shared: Vec::new(),
+        blobs: Vec::new(),
     };
     let path = dir.0.join("state").join("sync-state.json");
     state.save(&path).unwrap();

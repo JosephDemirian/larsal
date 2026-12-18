@@ -209,6 +209,11 @@ impl Kit {
         self.account
     }
 
+    /// `S_acct`, for the unlock of a shared vault with no server (E18-S3).
+    pub(crate) fn secret(&self) -> &SecretBytes {
+        &self.secret
+    }
+
     /// The kit's text ([`kit::text`]).
     #[must_use]
     pub fn text(&self) -> SecretString {
@@ -262,7 +267,7 @@ pub(crate) fn kept(keys: &AccountKeys) -> SecretBytes {
 }
 
 /// The keys of a device store item.
-fn from_kept(item: &SecretBytes) -> Result<AccountKeys, AccountFail> {
+pub(crate) fn from_kept(item: &SecretBytes) -> Result<AccountKeys, AccountFail> {
     let (secret, rest) = item
         .expose()
         .split_at_checked(SECRET)
@@ -491,7 +496,7 @@ impl<K: Signer> Server<K> {
     }
 
     /// [`Server::check_keys`], giving the record that passed.
-    fn checked_keys(&mut self, keep: &dyn Keep) -> Result<KeysRecord, AccountFail> {
+    pub(crate) fn checked_keys(&mut self, keep: &dyn Keep) -> Result<KeysRecord, AccountFail> {
         let account = self.account_id().ok_or(AccountFail::NoKeys)?;
         let record = self.get_keys()?;
         let (_, keys) = self.account.as_ref().ok_or(AccountFail::NoKeys)?;

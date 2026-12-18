@@ -21,6 +21,7 @@ mod edit;
 #[allow(dead_code)]
 #[path = "../../../../larsal-server/tests/common/passkey.rs"]
 mod passkey;
+mod shared;
 
 /// The server's own name and the page's: no test resolves it.
 const ORIGIN: &str = "https://site-a.test:8443";

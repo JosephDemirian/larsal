@@ -14,7 +14,7 @@
 //! needs exactly one precondition: [`put_precondition`]. A GET answers 304
 //! when its `If-None-Match` names the current version: [`not_modified`].
 
-use crate::messages::{DeviceId, Id, VaultId};
+use crate::messages::{AccountId, DeviceId, Id, VaultId};
 use larsal_crypto::base64::{self, Form};
 use larsal_crypto::secret::SecretBytes;
 
@@ -170,6 +170,17 @@ pub enum Route {
     WebPrfPut,
     /// `GET /v1/web/prf`, a browser's session: its own PRF blob.
     WebPrfGet,
+    /// `PUT /v1/groups/{group_id}/vaults/{vault_id}/wraps/{epoch}/{member_id}`:
+    /// a wrap of the vault's key of that epoch for that reader (SHR-01.12).
+    WrapPut(Id, VaultId, u64, AccountId),
+    /// `DELETE /v1/groups/{group_id}/vaults/{vault_id}/wraps/{epoch}/{member_id}`:
+    /// the recipient deletes its wrap (SHR-01.10, SHR-01.12).
+    WrapDelete(Id, VaultId, u64, AccountId),
+    /// `GET /v1/groups/{group_id}/wraps`: this account's wraps (SHR-01.12).
+    Wraps(Id),
+    /// `GET /v1/groups/{group_id}/wraps/missing`: the readers with no wrap of
+    /// a vault's current epoch, for managers (SHR-01.11, SHR-01.12).
+    WrapsMissing(Id),
 }
 
 impl Route {
@@ -217,6 +228,10 @@ impl Route {
             Route::WebRegistration => "web_registration",
             Route::WebPrfPut => "web_prf_put",
             Route::WebPrfGet => "web_prf_get",
+            Route::WrapPut(..) => "wrap_put",
+            Route::WrapDelete(..) => "wrap_delete",
+            Route::Wraps(_) => "wraps",
+            Route::WrapsMissing(_) => "wraps_missing",
         }
     }
 
@@ -383,10 +398,10 @@ fn approval(method: &str, rest: &str) -> Match {
     }
 }
 
-/// The routes under `/v1/groups/{group_id}` (SHR-02.8): `rest` is the path
-/// after `/v1/groups/`. An id that is not 32 lowercase hex digits, or a
-/// `from` that is not a decimal from 1 as the server writes one, names no
-/// route: 404.
+/// The routes under `/v1/groups/{group_id}` (SHR-02.8, SHR-01.12): `rest`
+/// is the path after `/v1/groups/`. An id that is not 32 lowercase hex
+/// digits, or a `from` or an epoch that is not a decimal from 1 as the
+/// server writes one, names no route: 404.
 fn group(method: &str, rest: &str) -> Match {
     let Some((id, tail)) = rest.split_once('/') else {
         return Match::NotFound;
@@ -394,6 +409,16 @@ fn group(method: &str, rest: &str) -> Match {
     let Some(id) = Id::parse(id) else {
         return Match::NotFound;
     };
+    match tail {
+        "wraps" if method == "GET" => return Match::Route(Route::Wraps(id)),
+        "wraps" => return Match::MethodNotAllowed("GET"),
+        "wraps/missing" if method == "GET" => return Match::Route(Route::WrapsMissing(id)),
+        "wraps/missing" => return Match::MethodNotAllowed("GET"),
+        _ => {}
+    }
+    if let Some(wrap) = tail.strip_prefix("vaults/") {
+        return wrap_route(method, id, wrap);
+    }
     match tail.strip_prefix("entries") {
         Some("") => post(method, Route::GroupAppend(id)),
         Some(from) => match from
@@ -405,6 +430,33 @@ fn group(method: &str, rest: &str) -> Match {
             None => Match::NotFound,
         },
         None => Match::NotFound,
+    }
+}
+
+/// `{vault_id}/wraps/{epoch}/{member_id}` under `/v1/groups/{group_id}/vaults/`
+/// (SHR-01.12): PUT and DELETE.
+fn wrap_route(method: &str, group: Id, rest: &str) -> Match {
+    let mut parts = rest.split('/');
+    let (Some(vault), Some("wraps"), Some(epoch), Some(member), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Match::NotFound;
+    };
+    let (Some(vault), Some(epoch), Some(member)) = (
+        VaultId::parse(vault),
+        from_segment(epoch.as_bytes()),
+        AccountId::parse(member),
+    ) else {
+        return Match::NotFound;
+    };
+    match method {
+        "PUT" => Match::Route(Route::WrapPut(group, vault, epoch, member)),
+        "DELETE" => Match::Route(Route::WrapDelete(group, vault, epoch, member)),
+        _ => Match::MethodNotAllowed("PUT, DELETE"),
     }
 }
 
@@ -774,6 +826,10 @@ mod tests {
             (Route::WebRegistration, false, false, "web_registration"),
             (Route::WebPrfPut, true, false, "web_prf_put"),
             (Route::WebPrfGet, true, false, "web_prf_get"),
+            (Route::WrapPut(id, id, 2, id), true, false, "wrap_put"),
+            (Route::WrapDelete(id, id, 2, id), true, false, "wrap_delete"),
+            (Route::Wraps(id), true, false, "wraps"),
+            (Route::WrapsMissing(id), true, false, "wraps_missing"),
         ];
         for (route, session, signin, name) in all {
             assert_eq!(
@@ -972,6 +1028,48 @@ mod tests {
         ] {
             assert_eq!(find("GET", bad), Match::NotFound, "{bad}");
             assert_eq!(find("POST", bad), Match::NotFound, "{bad}");
+        }
+    }
+
+    /// SHR-01.12: the wrap routes and their methods; an id that is not 32
+    /// lowercase hex digits or an epoch that is not a decimal from 1 names
+    /// no route.
+    #[test]
+    fn shr01_12_wrap_routes_and_their_methods() {
+        let id = Id::parse(ID).unwrap();
+        let wraps = format!("/v1/groups/{ID}/wraps");
+        assert_eq!(find("GET", &wraps), Match::Route(Route::Wraps(id)));
+        let missing = format!("{wraps}/missing");
+        assert_eq!(find("GET", &missing), Match::Route(Route::WrapsMissing(id)));
+        for method in ["POST", "PUT", "DELETE"] {
+            assert_eq!(find(method, &wraps), Match::MethodNotAllowed("GET"));
+            assert_eq!(find(method, &missing), Match::MethodNotAllowed("GET"));
+        }
+        let one = format!("/v1/groups/{ID}/vaults/{ID}/wraps/3/{ID}");
+        assert_eq!(
+            find("PUT", &one),
+            Match::Route(Route::WrapPut(id, id, 3, id))
+        );
+        assert_eq!(
+            find("DELETE", &one),
+            Match::Route(Route::WrapDelete(id, id, 3, id))
+        );
+        for method in ["GET", "POST"] {
+            assert_eq!(find(method, &one), Match::MethodNotAllowed("PUT, DELETE"));
+        }
+        for bad in [
+            format!("/v1/groups/{ID}/vaults/{ID}/wraps/0/{ID}"),
+            format!("/v1/groups/{ID}/vaults/{ID}/wraps/03/{ID}"),
+            format!("/v1/groups/{ID}/vaults/{ID}/wraps/3/{ID}/"),
+            format!("/v1/groups/{ID}/vaults/{ID}/wraps/3"),
+            format!("/v1/groups/{ID}/vaults/{ID}/wrap/3/{ID}"),
+            format!("/v1/groups/{ID}/vaults/x/wraps/3/{ID}"),
+            format!("/v1/groups/{ID}/vaults/{ID}/wraps/3/x"),
+            format!("/v1/groups/{ID}/wraps/"),
+            format!("/v1/groups/{ID}/wraps/missing/"),
+        ] {
+            assert_eq!(find("PUT", &bad), Match::NotFound, "{bad}");
+            assert_eq!(find("GET", &bad), Match::NotFound, "{bad}");
         }
     }
 

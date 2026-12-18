@@ -65,6 +65,7 @@ mod store;
 pub mod tls;
 mod vaults;
 mod webauthn;
+mod wraps;
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};

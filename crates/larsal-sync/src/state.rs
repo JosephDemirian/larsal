@@ -12,13 +12,20 @@
 //! (SYN-03.1 step 2), which survives a failed upload and the end of a link
 //! because the file still needs the part to open. Per vault, by its root group
 //! id: the keys this Mac retired (MOD-11.31, LD-267 (2)), as salted digests.
+//! E18-S3 (SHR-01.16): per shared vault, its link, its account, its group and
+//! the epoch and named head of the last version this Mac accepted or
+//! uploaded, kept apart from the links so a personal vault's run never takes
+//! it; per server account, the copy of the account blob that SHR-01.8 checks
+//! the account password against (ciphertext under `K_wrap`), and beside it a
+//! newer one until that has opened once.
 //! E17-S3: while a drop of a server's account data (SYN-04.9) has not
 //! finished, the device store labels it still removes and the device key's
 //! label and public key; nothing of it once it has.
 //!
 //! Guarantees: the file holds ids, versions, times, public KDF settings,
-//! hashes, salted digests, a public key and key labels: never a password, a
-//! key, a key-file part or a session token (SYN-04.6). It is written atomically
+//! hashes, salted digests, a public key, key labels and account blob copies
+//! (ciphertext): never a password, a key, a key check result, a key-file
+//! part, a plaintext or a session token (SYN-04.6, SHR-01.16). It is written atomically
 //! (a temp file, then a rename) with mode 0600. A file that does not read,
 //! is over 1 MiB, or holds a key or value this reader does not know is
 //! [`Error::Bad`] and is never written over by the caller (as F-241's
@@ -28,7 +35,7 @@ use larsal_core::guard::{kdf_json, kdf_of};
 use larsal_core::retired::{Record, record_json, record_of_json};
 use larsal_model::json::{self, Map, Value};
 use larsal_model::{FileVersion, Kdf, Time, Uuid};
-pub use larsal_proto::messages::{AccountId, DeviceId, VaultId};
+pub use larsal_proto::messages::{AccountId, DeviceId, Id, VaultId};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -112,6 +119,43 @@ pub struct Link {
     pub seen: Measures,
 }
 
+/// E18-S3 (SHR-01.16): a shared vault on this Mac: its link (SYN-03.3's
+/// fields; `highest` is 0 until its first version is on the server, SHR-01.4
+/// step 4), the account it is shared with, its group, and the epoch and the
+/// named head (`seq`, hash) of the last version this Mac accepted or
+/// uploaded; both only move up (SHR-03.12 step 6). Epoch 1 with no head yet:
+/// this Mac makes the vault and its `create` is not confirmed (SHR-01.4).
+/// Kept apart from [`State::links`]: no personal vault's run takes it. The
+/// local file may be keyed by a later epoch's key than `epoch`: it is saved
+/// before its upload (SHR-01.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    /// The link.
+    pub link: Link,
+    /// This Mac's account in the group: its password unlocks the vault
+    /// (SHR-01.8), also after this Mac dropped the account (SYN-04.9).
+    pub account: AccountId,
+    /// The vault's group.
+    pub group: Id,
+    /// The epoch of the last version accepted or uploaded.
+    pub epoch: u64,
+    /// The head that version named.
+    pub head: (u64, [u8; 32]),
+}
+
+/// E18-S3 (SHR-01.16, SHR-01.8): this Mac's copy of an account's blob
+/// (SYN-06.4) on one server, which the unlock of a shared vault opens with
+/// the account password: ciphertext under `K_wrap`, never a plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob {
+    /// The server's address.
+    pub server: String,
+    /// The account.
+    pub account: AccountId,
+    /// The blob, as `GET /v1/account/keys` gave it after SYN-06.6's checks.
+    pub blob: Vec<u8>,
+}
+
 /// Where the key-file part of one local file lives (SYN-03.1 step 2): never
 /// the part itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +190,11 @@ pub struct State {
     /// not finished; written before the device store items go, cleared
     /// after (`drop.rs`).
     pub dropping: Vec<Dropping>,
+    /// E18-S3 (SHR-01.16): the shared vaults, one per server vault.
+    pub shared: Vec<Shared>,
+    /// E18-S3 (SHR-01.16): the account blob copies, per server account the
+    /// one that opens, then at most one newer that has not opened yet.
+    pub blobs: Vec<Blob>,
 }
 
 /// E17-S3 (SYN-04.9, the lead's ruling (4)): what one drop still has to
@@ -179,6 +228,52 @@ impl State {
     /// The server entry for `address`, to change.
     pub fn server_mut(&mut self, address: &str) -> Option<&mut Server> {
         self.servers.iter_mut().find(|s| s.address == address)
+    }
+
+    /// E18-S3: the shared vault whose local file is `file`.
+    #[must_use]
+    pub fn shared_at(&self, file: &str) -> Option<&Shared> {
+        self.shared.iter().find(|s| s.link.file == file)
+    }
+
+    /// E18-S3 (SHR-01.16): keeps a downloaded `blob` beside the copy of its
+    /// server account that opens, in place of a newer one that has not opened
+    /// yet; the only copy when there is none.
+    pub fn keep_blob(&mut self, blob: Blob) {
+        let mut first = true;
+        self.blobs.retain(|b| {
+            b.server != blob.server || b.account != blob.account || std::mem::take(&mut first)
+        });
+        if !self.blobs.contains(&blob) {
+            self.blobs.push(blob);
+        }
+    }
+
+    /// E18-S3: the blob copies of `account` on the server at `address`, the
+    /// newest first.
+    pub fn blobs_of<'a>(
+        &'a self,
+        address: &'a str,
+        account: &'a AccountId,
+    ) -> impl Iterator<Item = &'a Blob> {
+        self.blobs
+            .iter()
+            .rev()
+            .filter(move |b| b.server == address && b.account == *account)
+    }
+
+    /// E18-S3 (SHR-01.16): `blob` opened with the account password: an older
+    /// copy of its account goes. True when one went: the caller writes the
+    /// state.
+    pub fn blob_opened(&mut self, blob: &Blob) -> bool {
+        let newest = self.blobs_of(&blob.server, &blob.account).next();
+        if newest != Some(blob) {
+            return false;
+        }
+        let before = self.blobs.len();
+        self.blobs
+            .retain(|b| b.server != blob.server || b.account != blob.account || b == blob);
+        self.blobs.len() < before
     }
 
     /// Keeps `records` for the vault `root`, each once; true when one was new.
@@ -217,19 +312,29 @@ impl State {
     }
 
     /// Writes the state to `path` atomically, mode 0600, making its folder
-    /// (0700) when missing.
+    /// (0700) when missing. It is at most 1 MiB, checked before anything is
+    /// written as when it is read, so the file on disk always reads (as the
+    /// groups file's).
     ///
     /// # Errors
-    /// The system's error; the old file is then unchanged.
+    /// `FileTooLarge` for a state over 1 MiB; else the system's error; the
+    /// old file is then unchanged.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
+        let bytes = json::to_string_pretty(&self.to_json());
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "the state file would be over 1 MiB",
+            ));
+        }
         if let Some(folder) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(folder)?;
         }
-        larsal_core::storage::write_export(path, json::to_string_pretty(&self.to_json()).as_bytes())
+        larsal_core::storage::write_export(path, bytes.as_bytes())
     }
 
     /// The state as its JSON record.
@@ -252,6 +357,14 @@ impl State {
             let dropping = self.dropping.iter().map(dropping_json).collect();
             m.insert("dropping".into(), Value::Array(dropping));
         }
+        if !self.shared.is_empty() {
+            let shared = self.shared.iter().map(shared_json).collect();
+            m.insert("shared".into(), Value::Array(shared));
+        }
+        if !self.blobs.is_empty() {
+            let blobs = self.blobs.iter().map(blob_json).collect();
+            m.insert("blobs".into(), Value::Array(blobs));
+        }
         Value::Object(m)
     }
 
@@ -260,7 +373,12 @@ impl State {
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let v = json::from_slice_unique(bytes).ok()?;
-        let m = only(&v, &["servers", "links", "parts", "retired", "dropping"])?;
+        let m = only(
+            &v,
+            &[
+                "servers", "links", "parts", "retired", "dropping", "shared", "blobs",
+            ],
+        )?;
         let servers = m
             .get("servers")?
             .as_array()?
@@ -271,7 +389,7 @@ impl State {
             .get("links")?
             .as_array()?
             .iter()
-            .map(link_of)
+            .map(|l| link_of(l, 1))
             .collect::<Option<Vec<_>>>()?;
         // A state E16-S7a wrote has neither of the last two keys.
         let parts = match m.get("parts") {
@@ -297,12 +415,23 @@ impl State {
                 .map(dropping_of)
                 .collect::<Option<_>>()?,
         };
+        // E18-S3: a state written before it has neither.
+        let shared = match m.get("shared") {
+            None => Vec::new(),
+            Some(s) => s.as_array()?.iter().map(shared_of).collect::<Option<_>>()?,
+        };
+        let blobs = match m.get("blobs") {
+            None => Vec::new(),
+            Some(b) => b.as_array()?.iter().map(blob_of).collect::<Option<_>>()?,
+        };
         Some(Self {
             servers,
             links,
             parts,
             retired,
             dropping,
+            shared,
+            blobs,
         })
     }
 }
@@ -313,7 +442,7 @@ fn only<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Map> {
     m.keys().all(|k| keys.contains(&k.as_str())).then_some(m)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -425,7 +554,9 @@ fn link_json(l: &Link) -> Value {
     Value::Object(m)
 }
 
-fn link_of(v: &Value) -> Option<Link> {
+/// A link of `v`; `highest` at least `min` (1 for a personal vault's link,
+/// 0 for a shared vault's, whose first version may not be up yet).
+fn link_of(v: &Value, min: u64) -> Option<Link> {
     let keys = [
         "server",
         "vault_id",
@@ -455,7 +586,7 @@ fn link_of(v: &Value) -> Option<Link> {
             Some(b) => unhex_bytes(b)?,
         },
         root: Uuid(unhex(m.get("root")?)?),
-        highest: m.get("highest")?.as_u64().filter(|h| *h >= 1)?,
+        highest: m.get("highest")?.as_u64().filter(|h| *h >= min)?,
         server_sha: unhex(m.get("server_sha")?)?,
         local_sha: unhex(m.get("local_sha")?)?,
         saved_sha: match m.get("saved_sha") {
@@ -467,6 +598,54 @@ fn link_of(v: &Value) -> Option<Link> {
             version,
             kdf: kdf_of(m.get("kdf")?)?,
         },
+    })
+}
+
+fn shared_json(s: &Shared) -> Value {
+    let mut m = Map::new();
+    m.insert("link".into(), link_json(&s.link));
+    m.insert("account".into(), s.account.to_string().into());
+    m.insert("group_id".into(), s.group.to_string().into());
+    m.insert("epoch".into(), s.epoch.into());
+    m.insert("head_seq".into(), s.head.0.into());
+    m.insert("head_hash".into(), hex(&s.head.1).into());
+    Value::Object(m)
+}
+
+fn shared_of(v: &Value) -> Option<Shared> {
+    let keys = [
+        "link",
+        "account",
+        "group_id",
+        "epoch",
+        "head_seq",
+        "head_hash",
+    ];
+    let m = only(v, &keys)?;
+    Some(Shared {
+        link: link_of(m.get("link")?, 0)?,
+        account: id_of(m.get("account")?)?,
+        group: id_of(m.get("group_id")?)?,
+        // 0 and 0: no version accepted yet (`share::link_for`).
+        epoch: m.get("epoch")?.as_u64()?,
+        head: (m.get("head_seq")?.as_u64()?, unhex(m.get("head_hash")?)?),
+    })
+}
+
+fn blob_json(b: &Blob) -> Value {
+    let mut m = Map::new();
+    m.insert("server".into(), b.server.clone().into());
+    m.insert("account".into(), b.account.to_string().into());
+    m.insert("blob".into(), hex(&b.blob).into());
+    Value::Object(m)
+}
+
+fn blob_of(v: &Value) -> Option<Blob> {
+    let m = only(v, &["server", "account", "blob"])?;
+    Some(Blob {
+        server: m.get("server")?.as_str()?.to_owned(),
+        account: id_of(m.get("account")?)?,
+        blob: unhex_bytes(m.get("blob")?)?,
     })
 }
 
@@ -562,19 +741,28 @@ impl Groups {
         }
     }
 
-    /// Writes the file atomically with mode 0600 (SHR-02.14). A head only
-    /// moves forward: when the file at `path` holds a group of the same
-    /// server and id at a higher `seq`, or at the same `seq` with another
-    /// hash, nothing is written; when a file at `path` does not read, so
-    /// its heads cannot be compared, nothing is written either (fail
-    /// closed, R2-6).
+    /// Writes the file atomically with mode 0600 (SHR-02.14). It is at most
+    /// 4 MiB, checked before anything is written as when it is read (m42 lead
+    /// row 13 (f)): a state over it is not written, the old file stays, so a
+    /// file on disk always reads. A head only moves forward: when the file at
+    /// `path` holds a group of the same server and id at a higher `seq`, or
+    /// at the same `seq` with another hash, nothing is written; when a file
+    /// at `path` does not read, so its heads cannot be compared, nothing is
+    /// written either (fail closed, R2-6).
     ///
     /// # Errors
-    /// `InvalidInput` for a head that would move back; `InvalidData` for an
-    /// old file that does not read; else the system's error; the old file
-    /// is then unchanged.
+    /// `FileTooLarge` for a file over 4 MiB; `InvalidInput` for a head that
+    /// would move back; `InvalidData` for an old file that does not read;
+    /// else the system's error; the old file is then unchanged.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
+        let bytes = json::to_string(&self.to_json());
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GROUPS_FILE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "the groups file would be over 4 MiB",
+            ));
+        }
         let old = Self::load(path).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -604,7 +792,7 @@ impl Groups {
                 .mode(0o700)
                 .create(folder)?;
         }
-        larsal_core::storage::write_export(path, json::to_string(&self.to_json()).as_bytes())
+        larsal_core::storage::write_export(path, bytes.as_bytes())
     }
 
     /// The file's JSON record.
@@ -908,6 +1096,8 @@ mod tests {
                 }],
             )]),
             dropping: Vec::new(),
+            shared: Vec::new(),
+            blobs: Vec::new(),
         }
     }
 
@@ -926,6 +1116,30 @@ mod tests {
             State::load(&dir.join("missing.json")).unwrap(),
             State::default()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// E18-S3 (SHR-01.16; as the groups file, SHR-02.14): a state over the
+    /// 1 MiB the reader takes is not written, so the file on disk stays the
+    /// last one and reads.
+    #[test]
+    fn shr01_16_a_state_over_1_mib_is_never_written() {
+        let dir = std::env::temp_dir().join(format!("larsal-sync-big-{}", std::process::id()));
+        let path = dir.join("sync-state.json");
+        let mut s = sample();
+        s.blobs.push(Blob {
+            server: "https://127.0.0.1:8443".into(),
+            account: AccountId::from_bytes([1; 16]),
+            blob: vec![7; 40],
+        });
+        s.save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut big = s.clone();
+        big.blobs[0].blob = vec![7; 1 << 19];
+        let e = big.save(&path).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(std::fs::read(&path).unwrap() == before, "written over");
+        assert_eq!(State::load(&path).unwrap(), s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -26,6 +26,17 @@ pub const MAX_ENTRY: usize = 32 * 1024;
 /// Entries in one reply of `GET …/entries/{from}` (SHR-02.8, SHR-02.16): 30
 /// entries of 32 KiB stay under [`MAX_JSON`].
 pub const MAX_ENTRIES: usize = 30;
+/// Entries in one group's list (SHR-03.4's <N>, m42 lead row 15, D-SHR02-3
+/// (a)): an entry at seq 257 fails SHR-02.6 step 7, on the server (403) and
+/// on every Mac (`MSG-GROUP-BAD-LIST`).
+pub const MAX_GROUP_ENTRIES: u64 = 256;
+/// Groups whose state lists one account (SHR-02.8's <G>, m42 lead row 15,
+/// D-SHR02-3 (a)): the server refuses an entry that would make an account a
+/// member of a fifth group, and a Mac refuses a group list naming more.
+pub const MAX_ACCOUNT_GROUPS: usize = 4;
+/// The reply of `GET /v1/groups/{group_id}/wraps`, in bytes: 4 MiB in place
+/// of [`MAX_JSON`] for this one reply (SHR-01.17, LD-671).
+pub const MAX_WRAPS_REPLY: usize = 4 * 1024 * 1024;
 /// A vault body, in bytes: FMT-01.31's vault file limit, 1 GiB + 64 MiB
 /// (LD-263 (13), LD-267 (7)). The largest body any route takes.
 pub const MAX_VAULT: u64 = 1_140_850_688;
@@ -111,6 +122,9 @@ mod tests {
         // SHR-02.16: 32 KiB a record, 30 a reply, under 1 MiB together.
         assert_eq!((MAX_ENTRY, MAX_ENTRIES), (32_768, 30));
         const { assert!(MAX_ENTRY * MAX_ENTRIES < MAX_JSON) };
+        // m42 lead row 15 (SHR-03.4's <N>, SHR-02.8's <G>); SHR-01.17.
+        assert_eq!((MAX_GROUP_ENTRIES, MAX_ACCOUNT_GROUPS), (256, 4));
+        assert_eq!(MAX_WRAPS_REPLY, 4_194_304);
         assert_eq!(
             (MAX_RECORD_DEPTH, MAX_RECORD_NUMBER),
             (8, 9_007_199_254_740_991)

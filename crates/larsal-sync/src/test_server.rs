@@ -498,6 +498,29 @@ impl Scripted {
         Self::through(to, tls, answer)
     }
 
+    /// E18-S3: [`Scripted::proxy_with`] whose `lost` may drop the reply (its
+    /// head) to a request `to` took: the connection closes with nothing sent.
+    pub fn losing(
+        to: &LarsalServer,
+        answer: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+        lost: impl Fn(&Request, &[u8]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let config = trusting(to);
+        let port = to.port;
+        let (tls, pin) = self_signed(groups(), rustls::DEFAULT_VERSIONS);
+        Self::serve(tls, pin, move |request: &Request| {
+            if let Some(reply) = answer(request) {
+                return Ok(reply.bytes());
+            }
+            let (mut reply, body) = forward(&config, port, &request.raw)?;
+            if lost(request, &reply) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            reply.extend_from_slice(&body);
+            Ok(reply)
+        })
+    }
+
     /// CRY-05 T20: [`Scripted::proxy`] with Larsal's own TLS configuration
     /// (`to`'s certificate, key and groups), so a client pinned to `to`
     /// takes it for Larsal's server, and [`Scripted::agreed`] reads what

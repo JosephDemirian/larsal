@@ -22,7 +22,9 @@
 //! and [`base32`] (the kit's and the approval code's text). E18-S2 adds
 //! [`members`]: the signed member list (SHR-02), its records, the accept
 //! steps and the family policy that client and server both run (SHR-02.6),
-//! and the group routes (SHR-02.8). Later stories add their routes and
+//! and the group routes (SHR-02.8). E18-S3 adds [`share`]: the shared
+//! vault's key check, wrap info, upload signature and headers, and the wrap
+//! routes' records (SHR-01, SHR-03.10). Later stories add their routes and
 //! records here.
 //! E20-S5 adds [`webauthn`]: the reader of a passkey's answers and the records
 //! of the web vault's sign-in routes (WEB-03). E20-S9 adds [`prf`]: a browser's
@@ -52,6 +54,7 @@ pub mod members;
 pub mod messages;
 pub mod prf;
 pub mod routes;
+pub mod share;
 pub mod signin;
 pub mod webauthn;
 pub mod wrap;

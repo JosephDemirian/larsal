@@ -323,9 +323,9 @@ pub enum Updated {
 pub struct Draft(Entry);
 
 /// An entry of `action` by `signer` on `state`'s head; the caller fills
-/// its fields, then [`Draft::sign`].
+/// its fields, then [`sign`]s it (m42 lead row 13 (k): this crate only).
 #[must_use]
-pub fn draft(state: &State, signer: &AccountId, action: Action) -> Draft {
+pub(crate) fn draft(state: &State, signer: &AccountId, action: Action) -> Draft {
     let (seq, prev) = state.head();
     Draft(Entry {
         group_id: state.group_id,
@@ -371,11 +371,11 @@ impl Draft {
 }
 
 /// Signs `entry` with this Mac's account identity key (SHR-02.3,
-/// CRY-05.5).
+/// CRY-05.5); this crate only (m42 lead row 13 (k)).
 ///
 /// # Errors
 /// [`Fail::Key`] when the key does not sign.
-pub fn sign(mut entry: Entry, keys: &AccountKeys) -> Result<Entry, Fail> {
+pub(crate) fn sign(mut entry: Entry, keys: &AccountKeys) -> Result<Entry, Fail> {
     let m = entry.message().map_err(|_| Fail::Key)?;
     entry.signature = pq::composite_sign(keys.identity_private_key(), &m).map_err(|_| Fail::Key)?;
     Ok(entry)
@@ -436,10 +436,26 @@ impl<K: Signer> Server<K> {
         vault: VaultId,
         check: [u8; HASH],
     ) -> Result<Result<Group, u16>, Fail> {
-        let (me, keys) = self.own()?;
+        self.own()?;
         let mut id = [0u8; 16];
         random::fill(&mut id).map_err(|_| Fail::Key)?;
-        let state = State::new(Id::from_bytes(id));
+        self.create_group_with(Id::from_bytes(id), vault, check)
+    }
+
+    /// [`Server::create_group`] with the group id `id`, drawn by the caller
+    /// (E18-S3, SHR-01.4: the key check of `F_1` names the group, so its id
+    /// is drawn before the check is made).
+    ///
+    /// # Errors
+    /// As [`Server::create_group`].
+    pub fn create_group_with(
+        &mut self,
+        id: Id,
+        vault: VaultId,
+        check: [u8; HASH],
+    ) -> Result<Result<Group, u16>, Fail> {
+        let (me, keys) = self.own()?;
+        let state = State::new(id);
         let mut e = draft(&state, &me, Action::Create).about(me);
         e.kind = Some(Kind::Family);
         e.identity_key = keys.identity_public_key().to_vec();

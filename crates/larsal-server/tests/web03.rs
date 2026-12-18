@@ -1445,7 +1445,7 @@ fn syn02_3_t17_browser_rows_and_challenges() {
         let version: i64 = store(&site.s)
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let (ask, p) = site.pending().await;
         set_clock(&site.s, T0 + 95);
         let session = site.signed_in(&p).await;

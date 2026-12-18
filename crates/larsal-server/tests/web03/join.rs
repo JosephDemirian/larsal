@@ -1214,6 +1214,10 @@ fn answers(route: Route) -> [Want; 8] {
         Route::WebRegistration => [B, B, B, BAD, B, B, B, B],
         Route::WebPrfPut => [B, B, B, B, F, F, BAD, F],
         Route::WebPrfGet => [B, B, B, B, F, F, NONE, F],
+        Route::WrapPut(..) => [B, B, B, B, BAD, F, F, F],
+        Route::WrapDelete(..) => [B, B, B, B, NONE, F, F, F],
+        Route::Wraps(_) => [B, B, B, B, NONE, F, F, F],
+        Route::WrapsMissing(_) => [B, B, B, B, NONE, F, F, F],
     }
 }
 
@@ -1270,6 +1274,18 @@ fn syn04_13_syn06_16_every_caller_meets_every_route() {
                         ("GET", "/v1/groups".to_owned(), b""),
                         ("GET", format!("/v1/groups/{X}/entries/1"), b""),
                         ("POST", format!("/v1/groups/{X}/entries"), b"{}"),
+                        (
+                            "PUT",
+                            format!("/v1/groups/{X}/vaults/{X}/wraps/1/{X}"),
+                            b"{}",
+                        ),
+                        (
+                            "DELETE",
+                            format!("/v1/groups/{X}/vaults/{X}/wraps/1/{X}"),
+                            b"",
+                        ),
+                        ("GET", format!("/v1/groups/{X}/wraps"), b""),
+                        ("GET", format!("/v1/groups/{X}/wraps/missing"), b""),
                         ("POST", CHALLENGE.to_owned(), b""),
                         ("POST", SIGN_IN.to_owned(), b"{}"),
                         ("POST", ASK.to_owned(), b""),
@@ -1325,7 +1341,7 @@ fn syn04_13_syn06_16_every_caller_meets_every_route() {
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(
             names.len(),
-            39,
+            43,
             "every route of larsal-proto's table: {names:?}"
         );
     });

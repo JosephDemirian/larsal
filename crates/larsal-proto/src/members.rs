@@ -27,7 +27,7 @@
 //! secret, and no field holds a name or an email (LD-340).
 
 use crate::Error;
-use crate::limits::{MAX_ENTRIES, MAX_ENTRY, MAX_JSON};
+use crate::limits::{MAX_ACCOUNT_GROUPS, MAX_ENTRIES, MAX_ENTRY, MAX_GROUP_ENTRIES, MAX_JSON};
 use crate::messages::{Id, array, b64, byte_string, id, number, read_record, text, write};
 use larsal_crypto::account::check_kem_binding;
 use larsal_crypto::hash::sha256;
@@ -954,11 +954,13 @@ impl Policy for Family {
     }
 }
 
-/// SHR-03.4's limits of both kinds: an account appears once (an `add` of
-/// a member is refused), and one identity key belongs to one account
-/// (compared whole, in constant time).
+/// SHR-03.4's limits of both kinds: a list holds at most
+/// [`MAX_GROUP_ENTRIES`] entries (m42 lead row 15), an account appears once
+/// (an `add` of a member is refused), and one identity key belongs to one
+/// account (compared whole, in constant time).
 #[must_use]
 pub fn shared_limits(before: &State, e: &Entry, after: &State) -> bool {
+    let room = e.seq <= MAX_GROUP_ENTRIES;
     let once = e.action != Action::Add
         || e.member_id
             .is_some_and(|m| !before.members.contains_key(&m));
@@ -973,7 +975,7 @@ pub fn shared_limits(before: &State, e: &Entry, after: &State) -> bool {
             unique &= !ct_eq(a, b);
         }
     }
-    once && unique
+    room && once && unique
 }
 
 /// The body of `POST /v1/groups` and `POST …/entries`: `{"entry":…}`.
@@ -1079,16 +1081,26 @@ pub fn group_list(groups: &[GroupItem]) -> Vec<u8> {
     write(&larsal_model::json!({ "groups": items }))
 }
 
-/// Reads [`group_list`]'s record.
+/// Reads [`group_list`]'s record, refused whole (the lead's rulings (2) and
+/// (3) for E18-S3, as SHR-02.9 refuses a whole reply for one bad entry):
+/// more than [`MAX_ACCOUNT_GROUPS`] items, counted before any is read; an
+/// item that does not read; or one id named twice.
 ///
 /// # Errors
-/// As [`read_record`], or an item that does not read.
+/// As [`read_record`]; [`Error::TooLarge`] for more than
+/// [`MAX_ACCOUNT_GROUPS`] items; [`Error::Invalid`] for an item that does not
+/// read or an id named twice.
 pub fn read_group_list(bytes: &[u8]) -> Result<Vec<GroupItem>, Error> {
     let map = read_record(bytes, MAX_JSON)?;
-    map.get("groups")
+    let items = map
+        .get("groups")
         .ok_or(Error::Missing("groups"))?
         .as_array()
-        .ok_or(Error::Invalid("groups"))?
+        .ok_or(Error::Invalid("groups"))?;
+    if items.len() > MAX_ACCOUNT_GROUPS {
+        return Err(Error::TooLarge);
+    }
+    let groups = items
         .iter()
         .map(|v| {
             let m = v.as_object().ok_or(Error::Invalid("groups"))?;
@@ -1098,7 +1110,13 @@ pub fn read_group_list(bytes: &[u8]) -> Result<Vec<GroupItem>, Error> {
                 seq: number(m, "seq")?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut seen = BTreeSet::new();
+    if groups.iter().all(|g| seen.insert(g.id)) {
+        Ok(groups)
+    } else {
+        Err(Error::Invalid("groups"))
+    }
 }
 
 /// The reply of `POST /v1/groups`, `{"group_id","seq":1}`, and of `POST

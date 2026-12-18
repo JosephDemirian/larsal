@@ -39,7 +39,7 @@
 //!   key-file parts and pointers stay. Every start and every request to a
 //!   server finishes a drop that a quit cut short first.
 
-use crate::session::{LarsalError, Session};
+use crate::session::{LarsalError, Session, UnlockMessage, UnlockResult};
 use crate::wizard::{self, Answer, Outcome};
 use larsal_core::retired::Record;
 use larsal_core::settings::{self, Changes, KeyChange, PasswordPart};
@@ -50,6 +50,7 @@ use larsal_format::limits::Limits;
 use larsal_model::{FileVersion, Kdf, Time, Uuid, Vault};
 use larsal_platform::device_key::{DeviceKey, KeyError};
 use larsal_sync::client::{self, Fail, Server};
+use larsal_sync::share::Unlock;
 use larsal_sync::state::{Account, Link, Measures, Part, State, VaultId, part_label};
 use larsal_sync::sync::{
     Clock, Local, Merge, Message, Report, Schedule, Status, SystemClock, Unproven,
@@ -403,6 +404,9 @@ struct Inner {
     /// Tests: the device store refuses every write and every read.
     #[cfg(test)]
     store_refuses: bool,
+    /// Tests: each label the device store was asked to read, in order.
+    #[cfg(test)]
+    store_reads: Vec<String>,
 }
 
 /// The sync of one session (Session's `sync` field).
@@ -429,6 +433,8 @@ impl Default for Syncs {
             device_store: BTreeMap::new(),
             #[cfg(test)]
             store_refuses: false,
+            #[cfg(test)]
+            store_reads: Vec::new(),
         }))
     }
 }
@@ -1111,6 +1117,7 @@ impl Session {
     #[cfg(test)]
     fn part_get(&self, label: &str) -> Option<SecretBytes> {
         self.sync_with(|i| {
+            i.store_reads.push(label.to_owned());
             i.device_store
                 .get(label)
                 .filter(|_| !i.store_refuses)
@@ -1172,6 +1179,56 @@ impl Session {
             i.device_store.remove(label);
             Ok(())
         })
+    }
+
+    /// SHR-01.8 (E18-S3): the key-file part of the shared vault at `path`:
+    /// the key `F_e` that opens its file, taken from the device store only
+    /// after `password` opened this Mac's copy of its server account's blob
+    /// (`larsal_sync::share::unlock_key`); an older blob copy then goes
+    /// (SHR-01.16). Else the message: APP-06's wrong-key words for a wrong
+    /// password, `MSG-ACCOUNT-NEEDS-UPDATE` for a blob of another version,
+    /// `MSG-SYNC-SIGNED-OUT` when this Mac dropped that account (SYN-04.9),
+    /// `MSG-GROUP-WAITING-KEY` when it holds no link, blob copy or key for it.
+    fn shared_part(
+        &self,
+        path: &Path,
+        password: &SecretString,
+    ) -> Result<KeyFileKey, UnlockMessage> {
+        let file = path.to_string_lossy();
+        let name = crate::session::file_name(path);
+        // A copy: the KDF does not run under the state's lock.
+        let state = self.sync_with(|i| i.state.clone());
+        let address = state.shared_at(&file).map_or("", |s| &s.link.server);
+        let line = |m: Message| UnlockMessage {
+            id: m.id().to_owned(),
+            text: m.text(&name, address),
+            detail: None,
+            blank_password: false,
+            import: false,
+            about_key_file: false,
+        };
+        match larsal_sync::share::unlock_key(&DropStore(self), &state, &file, password) {
+            Ok(got) => {
+                self.sync_with(|i| {
+                    let before = i.state.clone();
+                    if i.state.blob_opened(&got.blob) {
+                        // F-325: not written, it stays, and goes with the
+                        // next unlock.
+                        let _ = i.saved_or(before);
+                    }
+                });
+                part_key(&got.key).ok_or_else(|| line(Message::GroupWaitingKey))
+            }
+            Err(Unlock::WrongPassword) => {
+                Err(
+                    crate::messages::for_open_error(&larsal_format::Error::WrongKey, &name, "")
+                        .into(),
+                )
+            }
+            Err(Unlock::NeedsUpdate) => Err(line(Message::NeedsUpdate)),
+            Err(Unlock::SignedOut) => Err(line(Message::SignedOut)),
+            Err(Unlock::Missing) => Err(line(Message::GroupWaitingKey)),
+        }
     }
 
     /// SYN-03.2: the key-file part of the file at `path`, when the state has a
@@ -2345,6 +2402,33 @@ impl Session {
                 })
                 .ok_or(LarsalError::UnknownVault)
         })
+    }
+
+    /// SHR-01.8 (E18-S3; its sheet is E18-S7's): unlocks the shared vault
+    /// `vault` with `password`, the account password of the vault's server
+    /// account, checked on this Mac: it derives `K_wrap` and opens this Mac's
+    /// copy of the account blob (SYN-06.3, SYN-06.4); only then is the
+    /// vault's key `F_e` taken from the device store, and the file opens with
+    /// it alone as its key-file part (FMT-04.5). A wrong password gives
+    /// APP-06's wrong-key words (M06-06) and takes no vault key; on a Mac
+    /// that dropped the account (SYN-04.9) every password gives
+    /// `MSG-SYNC-SIGNED-OUT`. The password goes into a secret type at once
+    /// and never leaves the Mac. `epoch` is [`Session::lock_epoch`] as the
+    /// click read it (APP-06.16). Runs the KDF: call it off the main thread.
+    ///
+    /// # Errors
+    /// `UnknownVault`, `TooLong`.
+    pub fn sync_unlock_shared(
+        &self,
+        vault: u64,
+        password: String,
+        epoch: u64,
+    ) -> Result<UnlockResult, LarsalError> {
+        let password = SecretString::new(password);
+        if password.len() > crate::session::MAX_TEXT {
+            return Err(LarsalError::TooLong);
+        }
+        self.unlock_with_part(vault, epoch, |path| self.shared_part(path, &password))
     }
 
     /// SYN-03.8, the sheet's Open: the next tick's run opens the server copy with

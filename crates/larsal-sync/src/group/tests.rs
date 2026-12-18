@@ -1444,7 +1444,7 @@ fn server_takes(
 #[test]
 fn shr02_t17_property_valid_lists_taken_changed_lists_refused_alike() {
     let net = Net::new();
-    let mut macs: Vec<Mac> = (0..7).map(|_| mac(&net)).collect();
+    let mut macs: Vec<Mac> = Vec::new();
     let posts = Cell::new(0);
     let mut rng = Rng(0x5eed_0e18_5202_0017);
     let mut cases: Vec<(usize, Change)> = vec![
@@ -1467,6 +1467,13 @@ fn shr02_t17_property_valid_lists_taken_changed_lists_refused_alike() {
     }
     let mut classes = [0usize; 2];
     for (case, (len, how)) in cases.into_iter().enumerate() {
+        // E18-S3: a case makes up to two groups (its valid list's and its
+        // changed list's) and an account is in at most `MAX_ACCOUNT_GROUPS`
+        // groups (4, m42 lead row 15): every second case takes seven new
+        // accounts.
+        if case % 2 == 0 {
+            macs = (0..7).map(|_| mac(&net)).collect();
+        }
         let (list, state) = valid_list(&mut rng, &macs, len);
         assert_eq!(client_reads(&list), Ok(state.clone()), "case {case}");
         assert_eq!(client_pages(&list), state, "case {case}");
@@ -1927,20 +1934,22 @@ fn e18_s2_r2_2_append_keeps_to_the_gate_when_blocked_and_after_a_fork() {
 /// R2-4 (F7): T23's id clause. `create_group` takes each group id from
 /// `larsal_crypto::random::fill` (group.rs, `Server::create_group`; shown
 /// by reading, as larsal-crypto has no counter seam): 64 groups made here
-/// have 64 distinct ids, none of them zero.
+/// have 64 distinct ids, none of them zero. E18-S3: four groups from each
+/// of 16 accounts, as an account is in at most `MAX_ACCOUNT_GROUPS` groups
+/// (m42 lead row 15).
 #[test]
 fn e18_s2_r2_4_sixty_four_group_ids_distinct_and_non_zero() {
     let net = Net::new();
-    let mut a = mac(&net);
     let mut ids = BTreeSet::new();
-    for n in 0..64u8 {
-        if n % 10 == 9 {
-            net.later();
+    for k in 0..16u8 {
+        let mut a = mac(&net);
+        for n in 0..4u8 {
+            let g =
+                a.c.create_group(Id::from_bytes([k * 4 + n + 1; 16]), [1; HASH]);
+            let id = g.unwrap().unwrap().state.group_id;
+            assert_ne!(id.as_bytes(), &[0; 16]);
+            ids.insert(id);
         }
-        let g = a.c.create_group(Id::from_bytes([n + 1; 16]), [1; HASH]);
-        let id = g.unwrap().unwrap().state.group_id;
-        assert_ne!(id.as_bytes(), &[0; 16]);
-        ids.insert(id);
     }
     assert_eq!(ids.len(), 64);
 }
@@ -1967,3 +1976,9 @@ fn e18_s2_r2_6_an_unreadable_groups_file_is_not_overwritten() {
 // Checker 1's own cases of round 1, taken as they are (R2-1, R2-2, R2-3,
 // and the cost of the group list for R2-5).
 mod c1;
+
+// The round 2 Checkers' cases the m42 lead rows adopt (E18-S3), and the
+// shared vault on a Mac (E18-S3).
+mod c1r2;
+mod c2;
+mod shared;

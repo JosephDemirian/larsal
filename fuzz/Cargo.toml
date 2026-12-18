@@ -410,3 +410,11 @@ path = "fuzz_targets/exchange_read.rs"
 test = false
 doc = false
 bench = false
+
+# E18-S3: the shared vault's readers (the wrap routes, Upload-Epoch and Upload-List-Head, the wraps and missing replies) on arbitrary bytes (SHR-01.12, SHR-01.17, SHR-03.10, SYN-01.15).
+[[bin]]
+name = "proto_share"
+path = "fuzz_targets/proto_share.rs"
+test = false
+doc = false
+bench = false

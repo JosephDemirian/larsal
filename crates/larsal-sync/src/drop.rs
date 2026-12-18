@@ -12,6 +12,12 @@
 //! pin, and every retired-key record. [`begin`] gives the pointers of the
 //! files whose part stays, for Save as key file.
 //!
+//! E18-S3: of a shared vault everything stays too: its file, its keys, its
+//! link and the account blob copies. It is signed out until this Mac is in
+//! the account again ([`Unlock::SignedOut`](crate::share::Unlock)). Its keys
+//! are never offered as a key file: one alone opens the file, past the
+//! account password (SHR-01.8).
+//!
 //! Order (a kill between any two steps leaves nothing behind after the next
 //! start's [`finish`]): [`begin`] takes the account entry and the links out
 //! of the state and records what to remove ([`Dropping`]); [`finish`]

@@ -15,6 +15,9 @@
 //! `recovery_sessions` table (SYN-06.16) and the device of a browser that
 //! claims a request with its own session (SYN-06.17). E20-S9 (schema 7) adds
 //! a browser's PRF blob to `devices` (SYN-06.18).
+//! E18-S3 (schema 8) keeps a shared upload's epoch and named head with its
+//! version (SHR-03.10) and adds the `group_wraps` table (SHR-01.12): per
+//! group, vault, epoch and reader, the wrap record as sent.
 //! As LD-327 (5) and E17-S2's ruling (8) say, a schema
 //! changes in place and has no migration code: no store exists outside
 //! test folders, so a store of an older schema is refused at open, before
@@ -38,6 +41,7 @@ use larsal_proto::approval::{ApprovalState, DEVICE_KEY};
 use larsal_proto::limits::{SESSION_IDLE_SECONDS, SESSION_MAX_SECONDS, WEB_SESSION_MAX_SECONDS};
 use larsal_proto::messages::{AccountId, DeviceId, DeviceItem, Id, VaultId, VaultVersion};
 use larsal_proto::routes::Precondition;
+use larsal_proto::share::Named;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -47,7 +51,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) mod web;
 
 /// The schema version this server writes and reads (SYN-02.2).
-pub(crate) const SCHEMA: i64 = 7;
+pub(crate) const SCHEMA: i64 = 8;
 
 /// Old versions kept beside the current one, for restore only (SYN-02.5).
 pub(crate) const OLD_VERSIONS: u64 = 5;
@@ -56,7 +60,9 @@ pub(crate) const OLD_VERSIONS: u64 = 5;
 /// 32, times whole seconds UTC. A device's public key is unique over the
 /// store. An account's keys are empty until `PUT /v1/account/keys`; a
 /// version uploaded without a signature (an account of E16, tests only:
-/// `TestSeams::allow_unsigned`) has neither uploader nor signature.
+/// `TestSeams::allow_unsigned`) has neither uploader nor signature. A
+/// version of a group's vault also holds the epoch and the head its upload
+/// named (SHR-03.10); a personal one holds neither.
 ///
 /// The trigger `approvals_end` (E20-S7 round 2, WEB-03.4): a request's row
 /// goes by [`end`] (each ending of SYN-06.11, the sign-out of every device
@@ -118,7 +124,10 @@ CREATE TABLE vaults (
     hash BLOB NOT NULL,
     updated INTEGER NOT NULL,
     uploader BLOB,
-    signature BLOB
+    signature BLOB,
+    epoch INTEGER,
+    head_seq INTEGER,
+    head_hash BLOB
 ) STRICT;
 CREATE INDEX vaults_by_hash ON vaults (hash);
 CREATE INDEX vaults_by_account ON vaults (account, id);
@@ -130,6 +139,9 @@ CREATE TABLE vault_versions (
     updated INTEGER NOT NULL,
     uploader BLOB,
     signature BLOB,
+    epoch INTEGER,
+    head_seq INTEGER,
+    head_hash BLOB,
     PRIMARY KEY (id, version)
 ) STRICT;
 CREATE INDEX vault_versions_by_hash ON vault_versions (hash);
@@ -190,7 +202,15 @@ CREATE TABLE group_members (
     removed_seq INTEGER,
     PRIMARY KEY (account_id, group_id)
 ) STRICT;
-PRAGMA user_version = 7;
+CREATE TABLE group_wraps (
+    group_id BLOB NOT NULL REFERENCES groups (id),
+    vault_id BLOB NOT NULL,
+    epoch INTEGER NOT NULL,
+    member_id BLOB NOT NULL,
+    record BLOB NOT NULL,
+    PRIMARY KEY (group_id, member_id, vault_id, epoch)
+) STRICT;
+PRAGMA user_version = 8;
 ";
 
 fn failed(e: rusqlite::Error) -> Error {
@@ -283,6 +303,9 @@ pub(crate) struct Signed {
     pub(crate) uploader: AccountId,
     /// The composite signature, 3,373 bytes (CRY-05.10).
     pub(crate) signature: Vec<u8>,
+    /// A shared upload's group, epoch and named head (SHR-03.10); `None`
+    /// for a personal vault.
+    pub(crate) shared: Option<Named>,
 }
 
 fn number(n: i64) -> Result<u64, Error> {
@@ -321,38 +344,80 @@ pub(crate) fn list(db: &Connection, account: &AccountId) -> Result<Vec<VaultVers
 }
 
 /// The current row of `id`, if the vault exists, whichever account it
-/// belongs to.
+/// belongs to; a shared version's named values with the group whose first
+/// vault it is (SHR-03.10).
 pub(crate) fn current(db: &Connection, id: &VaultId) -> Result<Option<Row>, Error> {
-    let row = db
+    type Raw = (
+        [u8; 16],
+        i64,
+        i64,
+        [u8; 32],
+        Option<[u8; 16]>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<i64>,
+        Option<[u8; 32]>,
+        Option<[u8; 16]>,
+    );
+    let row: Option<Raw> = db
         .query_row(
-            "SELECT account, version, size, hash, uploader, signature FROM vaults WHERE id = ?1",
+            "SELECT v.account, v.version, v.size, v.hash, v.uploader, v.signature, v.epoch, \
+             v.head_seq, v.head_hash, g.id FROM vaults v LEFT JOIN groups g ON g.vault = v.id \
+             WHERE v.id = ?1",
             [id.as_bytes()],
             |r| {
                 Ok((
-                    r.get::<_, [u8; 16]>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, [u8; 32]>(3)?,
-                    r.get::<_, Option<[u8; 16]>>(4)?,
-                    r.get::<_, Option<Vec<u8>>>(5)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
                 ))
             },
         )
         .optional()
         .map_err(failed)?;
-    row.map(|(account, version, size, hash, uploader, signature)| {
-        Ok(Row {
-            account: AccountId::from_bytes(account),
-            version: number(version)?,
-            size: number(size)?,
-            hash,
-            signed: uploader.zip(signature).map(|(uploader, signature)| Signed {
-                uploader: AccountId::from_bytes(uploader),
-                signature,
-            }),
-        })
-    })
-    .transpose()
+    let Some((account, version, size, hash, uploader, signature, epoch, seq, head, group)) = row
+    else {
+        return Ok(None);
+    };
+    let shared = match (epoch, seq, head, group) {
+        (Some(e), Some(s), Some(h), Some(g)) => Some(Named {
+            group: Id::from_bytes(g),
+            epoch: number(e)?,
+            head: (number(s)?, h),
+        }),
+        _ => None,
+    };
+    Ok(Some(Row {
+        account: AccountId::from_bytes(account),
+        version: number(version)?,
+        size: number(size)?,
+        hash,
+        signed: uploader.zip(signature).map(|(uploader, signature)| Signed {
+            uploader: AccountId::from_bytes(uploader),
+            signature,
+            shared,
+        }),
+    }))
+}
+
+/// E18-S3: the group whose vault `id` is (SHR-03.11, SHR-01.12); `None`
+/// for a personal vault id.
+pub(crate) fn vault_group(db: &Connection, id: &VaultId) -> Result<Option<Id>, Error> {
+    db.query_row(
+        "SELECT id FROM groups WHERE vault = ?1",
+        [id.as_bytes()],
+        |r| r.get::<_, [u8; 16]>(0),
+    )
+    .optional()
+    .map_err(failed)
+    .map(|g| g.map(Id::from_bytes))
 }
 
 /// True when a `vaults` or `vault_versions` row names the file `hash`.
@@ -380,11 +445,15 @@ pub(crate) enum Cas {
 /// `account` that still has the `If-Match` version into `vault_versions`
 /// and move it on by one (`WHERE id = ? AND version = ? AND account = ?`,
 /// the server half of `If-Match`); for a new vault of `account`, insert it
-/// unless the id exists in any account. Then prune `vault_versions` to
+/// unless the id exists in any account or is a group's vault and this is
+/// not that group's upload (E18-S3). Then prune `vault_versions` to
 /// [`OLD_VERSIONS`] and commit. Also returns the hashes of the pruned rows,
 /// whose files step 5 deletes when no row names them. The new version's
 /// uploader and signature are `signed` (SYN-02.4 step 4); the copied old row
-/// keeps its own.
+/// keeps its own. E18-S3: a shared upload (`signed.shared`) also stores its
+/// epoch and named head, and is stored only while its group's head is still
+/// the head it names, checked in the same transaction (SHR-03.11 step 4):
+/// else [`Cas::Conflict`].
 pub(crate) fn cas(
     db: &mut Connection,
     id: &VaultId,
@@ -397,6 +466,10 @@ pub(crate) fn cas(
     let size = integer(size)?;
     let uploader = signed.map(|s| s.uploader.as_bytes().to_vec());
     let signature = signed.map(|s| s.signature.clone());
+    let named = signed.and_then(|s| s.shared.as_ref());
+    let epoch = named.map(|n| integer(n.epoch)).transpose()?;
+    let head_seq = named.map(|n| integer(n.head.0)).transpose()?;
+    let head_hash = named.map(|n| n.head.1.to_vec());
     let updated = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -404,12 +477,27 @@ pub(crate) fn cas(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
+    if let Some(n) = named {
+        let at_head = tx
+            .query_row(
+                "SELECT 1 FROM groups WHERE id = ?1 AND vault = ?2 AND head_seq = ?3 \
+                 AND head_hash = ?4",
+                params![n.group.as_bytes(), id.as_bytes(), head_seq, &n.head.1[..]],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(failed)?;
+        if at_head.is_none() {
+            return Ok((Cas::Conflict, Vec::new()));
+        }
+    }
     let new = match want {
         Precondition::Create => {
             let exists = tx
                 .query_row(
-                    "SELECT 1 FROM vaults WHERE id = ?1",
-                    [id.as_bytes()],
+                    "SELECT 1 FROM vaults WHERE id = ?1 UNION ALL \
+                     SELECT 1 FROM groups WHERE vault = ?1 AND id IS NOT ?2",
+                    params![id.as_bytes(), named.map(|n| *n.group.as_bytes())],
                     |_| Ok(()),
                 )
                 .optional()
@@ -419,7 +507,8 @@ pub(crate) fn cas(
             }
             tx.execute(
                 "INSERT INTO vaults (id, account, version, size, hash, updated, uploader, \
-                 signature) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)",
+                 signature, epoch, head_seq, head_hash) \
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id.as_bytes(),
                     account.as_bytes(),
@@ -427,7 +516,10 @@ pub(crate) fn cas(
                     hash,
                     updated,
                     uploader,
-                    signature
+                    signature,
+                    epoch,
+                    head_seq,
+                    head_hash
                 ],
             )
             .map_err(failed)?;
@@ -441,7 +533,8 @@ pub(crate) fn cas(
             let copied = tx
                 .execute(
                     "INSERT INTO vault_versions (id, version, size, hash, updated, uploader, \
-                     signature) SELECT id, version, size, hash, updated, uploader, signature \
+                     signature, epoch, head_seq, head_hash) SELECT id, version, size, hash, \
+                     updated, uploader, signature, epoch, head_seq, head_hash \
                      FROM vaults WHERE id = ?1 AND version = ?2 AND account = ?3",
                     params![id.as_bytes(), old_int, account.as_bytes()],
                 )
@@ -449,7 +542,8 @@ pub(crate) fn cas(
             let moved = tx
                 .execute(
                     "UPDATE vaults SET version = version + 1, size = ?3, hash = ?4, updated = ?5, \
-                     uploader = ?7, signature = ?8 WHERE id = ?1 AND version = ?2 AND account = ?6",
+                     uploader = ?7, signature = ?8, epoch = ?9, head_seq = ?10, head_hash = ?11 \
+                     WHERE id = ?1 AND version = ?2 AND account = ?6",
                     params![
                         id.as_bytes(),
                         old_int,
@@ -458,7 +552,10 @@ pub(crate) fn cas(
                         updated,
                         account.as_bytes(),
                         uploader,
-                        signature
+                        signature,
+                        epoch,
+                        head_seq,
+                        head_hash
                     ],
                 )
                 .map_err(failed)?;
@@ -1519,7 +1616,7 @@ mod tests {
         assert_eq!(int("synchronous"), 2, "2 is FULL");
         assert_eq!(int("fullfsync"), 1, "F_FULLFSYNC on macOS");
         assert_eq!(int("foreign_keys"), 1);
-        assert_eq!(int("user_version"), 7);
+        assert_eq!(int("user_version"), 8);
         assert_eq!(int("busy_timeout"), 5000);
         // A second start reads the same store and keeps its schema.
         drop(db);
@@ -1531,7 +1628,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 12);
+        assert_eq!(tables, 13);
     }
 
     /// The new vault's row, the compare-and-swap and the prune on their own.
@@ -1659,7 +1756,7 @@ mod tests {
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
-                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 8;",
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (a); PRAGMA user_version = 9;",
             )
             .unwrap();
         }
@@ -1677,7 +1774,7 @@ mod tests {
         let before = tree();
         let err = open(&path).unwrap_err().to_string();
         assert!(
-            err.contains("was made by a newer server (schema 8)"),
+            err.contains("was made by a newer server (schema 9)"),
             "{err}"
         );
         assert_eq!(tree(), before);
@@ -1860,6 +1957,7 @@ PRAGMA user_version = 1;
         Signed {
             uploader: AccountId::from_bytes([n; 16]),
             signature: vec![n; 3373],
+            shared: None,
         }
     }
 
@@ -1873,10 +1971,10 @@ PRAGMA user_version = 1;
         }
     }
 
-    /// SYN-02.2 (schema 7, E20-S9; LD-327 (5)): no migration code, so a
-    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2), 4 (E18-S2), 5 (E20-S5)
-    /// or 6 (E20-S7) is refused at open with a plain message, and nothing in
-    /// the folder changes.
+    /// SYN-02.2 (schema 8, E18-S3; LD-327 (5)): no migration code, so a
+    /// store of schema 1 (E16), 2 (E17-S1), 3 (E17-S2), 4 (E18-S2), 5 (E20-S5),
+    /// 6 (E20-S7) or 7 (E20-S9) is refused at open with a plain message, and
+    /// nothing in the folder changes.
     #[test]
     fn syn02_2_an_older_schema_is_refused_and_folder_unchanged() {
         let schema_3 = format!(
@@ -1887,9 +1985,10 @@ PRAGMA user_version = 1;
             (1, SCHEMA_1.to_owned()),
             (2, schema_3.replace("3;", "2;")),
             (3, schema_3.clone()),
-            (4, TABLES.replace("user_version = 7;", "user_version = 4;")),
-            (5, TABLES.replace("user_version = 7;", "user_version = 5;")),
-            (6, TABLES.replace("user_version = 7;", "user_version = 6;")),
+            (4, TABLES.replace("user_version = 8;", "user_version = 4;")),
+            (5, TABLES.replace("user_version = 8;", "user_version = 5;")),
+            (6, TABLES.replace("user_version = 8;", "user_version = 6;")),
+            (7, TABLES.replace("user_version = 8;", "user_version = 7;")),
         ] {
             let scratch = Scratch::new();
             let path = scratch.0.join("store.sqlite");

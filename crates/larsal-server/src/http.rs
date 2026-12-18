@@ -22,7 +22,8 @@
 //! routes (SYN-01.6) are in `vaults.rs`, the account and sign-in routes
 //! (SYN-04) in `accounts.rs`, the account keys, key-file part and recovery
 //! routes (SYN-06) in `keys.rs`, the approval routes (SYN-06.11, SYN-05) in
-//! `approvals.rs`, the member-list routes (SHR-02.8) in `groups.rs`.
+//! `approvals.rs`, the member-list routes (SHR-02.8) in `groups.rs`, the
+//! wrap routes (SHR-01.12) in `wraps.rs`.
 //!
 //! Every request Larsal answers gets one log line (SYN-01.13): the method,
 //! the route's name, the status, the reply's size and the time taken.
@@ -45,6 +46,7 @@ use crate::groups;
 use crate::keys;
 use crate::vaults::{self, FileBody};
 use crate::webauthn;
+use crate::wraps;
 use http_body_util::{Either, Full};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{self, HeaderValue};
@@ -405,6 +407,14 @@ async fn run(
         (Route::WebPrfGet, Some(c)) => webauthn::prf::get(c, blobs).await,
         // These two take a recovery session, and this request has none.
         (Route::WebRegistrationChallenge | Route::WebRegistration, _) => unauthorized(),
+        (Route::WrapPut(g, v, e, m), Some(c)) => {
+            wraps::put(body, (g, v, e, m), c.account, blobs).await
+        }
+        (Route::WrapDelete(g, v, e, m), Some(c)) => {
+            wraps::delete((g, v, e, m), c.account, blobs).await
+        }
+        (Route::Wraps(g), Some(c)) => wraps::list(g, c.account, blobs).await,
+        (Route::WrapsMissing(g), Some(c)) => wraps::missing(g, c.account, blobs).await,
         // A session route always has its caller here.
         (_, None) => unauthorized(),
     }

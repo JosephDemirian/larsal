@@ -289,6 +289,20 @@ pub enum Message {
     /// `MSG-ACCOUNT-RESTORE-NEEDED` (E17-S2): the account has keys on the
     /// server that this Mac does not hold; nothing is merged or uploaded.
     RestoreNeeded,
+    /// `MSG-GROUP-WAITING-KEY` (E18-S3, SHR-01.13, SHR-01.14): no key of the
+    /// version's or the current epoch yet; nothing merged or uploaded.
+    GroupWaitingKey,
+    /// `MSG-GROUP-BAD-KEY` (SHR-01.10): a wrap for this account did not open.
+    GroupBadKey,
+    /// `MSG-GROUP-BAD-VERSION` (SHR-01.3, SHR-01.13, SHR-03.12): a version
+    /// of a shared vault refused before it was merged.
+    GroupBadVersion,
+    /// `MSG-GROUP-ROLLBACK` (SHR-02.9), met in a shared vault's run.
+    GroupRollback,
+    /// `MSG-GROUP-FORK` (SHR-02.9, SHR-02.12): the group stops on this Mac.
+    GroupFork,
+    /// `MSG-GROUP-BAD-LIST` (SHR-02.9), met in a shared vault's run.
+    GroupBadList,
 }
 
 impl Message {
@@ -320,10 +334,19 @@ impl Message {
             Self::CodeFailed => "MSG-CODE-FAILED",
             Self::OtherPassword => "MSG-ACCOUNT-OTHER-PASSWORD",
             Self::RestoreNeeded => "MSG-ACCOUNT-RESTORE-NEEDED",
+            Self::GroupWaitingKey => "MSG-GROUP-WAITING-KEY",
+            Self::GroupBadKey => "MSG-GROUP-BAD-KEY",
+            Self::GroupBadVersion => "MSG-GROUP-BAD-VERSION",
+            Self::GroupRollback => "MSG-GROUP-ROLLBACK",
+            Self::GroupFork => "MSG-GROUP-FORK",
+            Self::GroupBadList => "MSG-GROUP-BAD-LIST",
         }
     }
 
-    /// The words of SYN-03's table for vault `name` and server `address`.
+    /// The words of SYN-03's table for vault `name` and server `address`;
+    /// SHR-01's and SHR-02's for a shared vault (E18-S3), where `name` is
+    /// the vault's name for SHR-01's three and the group's (SHR-02's
+    /// `<group>`) for SHR-02's three.
     #[must_use]
     pub fn text(&self, name: &str, address: &str) -> String {
         match self {
@@ -398,6 +421,26 @@ impl Message {
                  Add this Mac with a code from your other Mac or with your Recovery Kit. \
                  Nothing was merged or uploaded."
             ),
+            Self::GroupWaitingKey => format!(
+                "Waiting for the new key of \"{name}\". Your changes are kept on this Mac."
+            ),
+            Self::GroupBadKey => format!(
+                "The key for \"{name}\" that the server sent does not fit. Larsal did not use it."
+            ),
+            Self::GroupBadVersion => format!(
+                "The server sent a copy of \"{name}\" that Larsal cannot check. Nothing was merged or uploaded."
+            ),
+            Self::GroupRollback => format!(
+                "The server sent an older member list of \"{name}\" than this Mac has seen. Nothing was changed."
+            ),
+            Self::GroupFork => format!(
+                "The server showed this Mac a member list of \"{name}\" that other members do not see. \
+                 Larsal stopped using it. Its vaults still open on this Mac, so you can copy from them. \
+                 Compare the list code with another member."
+            ),
+            Self::GroupBadList => format!(
+                "The member list of \"{name}\" from the server is not valid. Nothing was changed."
+            ),
         }
     }
 }
@@ -418,20 +461,20 @@ pub struct Report {
 }
 
 impl Report {
-    fn of(status: Status, messages: Vec<Message>) -> Self {
+    pub(crate) fn of(status: Status, messages: Vec<Message>) -> Self {
         Self {
             status: Some(status),
             messages,
         }
     }
 
-    fn error(message: Message) -> Self {
+    pub(crate) fn error(message: Message) -> Self {
         Self::of(Status::Error, vec![message])
     }
 }
 
-/// How one try ended.
-enum Try {
+/// How one try ended, of a personal vault's run or a shared vault's (E18-S3).
+pub(crate) enum Try {
     Done(Report),
     /// 412: another Mac uploaded first.
     Conflict(Vec<Message>),
@@ -441,7 +484,7 @@ enum Try {
 
 impl Try {
     /// Warnings belong to the merged attempt even when its upload fails.
-    fn with_messages(self, mut messages: Vec<Message>) -> Self {
+    pub(crate) fn with_messages(self, mut messages: Vec<Message>) -> Self {
         match self {
             Self::Done(mut report) => {
                 messages.append(&mut report.messages);
@@ -461,7 +504,7 @@ impl Try {
 }
 
 /// SYN-03.10's replies other than the ones a step expects.
-fn other(r: &Reply) -> Try {
+pub(crate) fn other(r: &Reply) -> Try {
     match r.status {
         403 => Try::Done(Report::error(Message::NoWrite)),
         404 => Try::Done(Report::error(Message::Gone)),
@@ -473,7 +516,7 @@ fn other(r: &Reply) -> Try {
     }
 }
 
-fn failed(f: Fail) -> Try {
+pub(crate) fn failed(f: Fail) -> Try {
     match f {
         Fail::Limited(seconds) => Try::Limited(seconds, Vec::new()),
         Fail::Offline => Try::Done(Report::of(Status::Offline, Vec::new())),
@@ -492,7 +535,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// SYN-03.7: the guard's warnings for an opened `copy` against the values
 /// kept for the last server version accepted or uploaded.
-fn warnings(seen: &Measures, copy: &Measures) -> Vec<Message> {
+pub(crate) fn warnings(seen: &Measures, copy: &Measures) -> Vec<Message> {
     let mut out = Vec::new();
     if copy.newest < seen.newest {
         out.push(Message::WentBack);
@@ -513,7 +556,7 @@ fn warnings(seen: &Measures, copy: &Measures) -> Vec<Message> {
 
 /// The link after this Mac accepted or uploaded version `version` with
 /// `measures`; the newest change time only moves up.
-fn record(link: &mut Link, version: u64, server_sha: [u8; 32], measures: &Measures) {
+pub(crate) fn record(link: &mut Link, version: u64, server_sha: [u8; 32], measures: &Measures) {
     link.highest = link.highest.max(version);
     link.server_sha = server_sha;
     link.seen = Measures {
@@ -676,11 +719,17 @@ pub fn run<K: Signer>(
     local: &dyn Local,
     clock: &dyn Clock,
 ) -> Report {
+    tries(clock, || one_try(server, link, local, clock))
+}
+
+/// SYN-03.6, SYN-03.10: at most [`TRIES`] times `one_try`, the waits between
+/// them on `clock`; a shared vault's run too (E18-S3).
+pub(crate) fn tries(clock: &dyn Clock, mut one_try: impl FnMut() -> Try) -> Report {
     let mut tries: u32 = 0;
     let mut messages = Vec::new();
     loop {
         tries = tries.saturating_add(1);
-        let wait = match one_try(server, link, local, clock) {
+        let wait = match one_try() {
             Try::Done(mut report) => {
                 messages.append(&mut report.messages);
                 report.messages = messages;

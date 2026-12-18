@@ -16,7 +16,10 @@
 //! a server that revoked it or signed it out everywhere. [`group`]
 //! (E18-S2, SHR-02) is the signed member list on this Mac: a new family
 //! group, the update with SHR-02.9's checks, the pins, the groups this
-//! account takes and the group's status.
+//! account takes and the group's status. [`share`] (E18-S3, SHR-01,
+//! SHR-03.10 to SHR-03.12) is a shared vault on this Mac: its key and file
+//! at the KDF floor, its wraps, its signed uploads, every Mac's check of a
+//! version, and the account password's check before its key is taken.
 //!
 //! Guarantees: nothing runs by itself (no thread, no timer); the session
 //! token lives only in memory, in a `SecretString`; no reply text from the
@@ -25,7 +28,8 @@
 //! rule 9); only encrypted vault bytes, ids, versions and the device's
 //! signature leave the Mac (SYN-03.14); from E17-S1 also the account's
 //! public keys, its blob (ciphertext), key-file part wraps and upload
-//! signatures (SYN-06, P6, P7).
+//! signatures (SYN-06, P6, P7); from E18-S3 also a shared vault's versions
+//! with SHR-03.10's headers and its vault-key wraps (HPKE ciphertexts).
 #![forbid(unsafe_code)]
 // Rust rule 4: replies come from the network. Test code is exempt via clippy.toml.
 #![deny(
@@ -42,6 +46,7 @@ pub mod approval;
 pub mod client;
 pub mod drop;
 pub mod group;
+pub mod share;
 pub mod state;
 pub mod sync;
 

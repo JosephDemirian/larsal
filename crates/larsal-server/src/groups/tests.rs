@@ -655,3 +655,9 @@ fn e18_s2_r2_5_cost_figures() {
         median(lists)
     );
 }
+
+// The round 2 Checkers' cases the m42 lead rows adopt (E18-S3), and the
+// shared vault's routes on the store (E18-S3).
+mod c1r2;
+mod c2;
+mod shared;

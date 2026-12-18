@@ -10579,3 +10579,165 @@ fn e17s3_r4_3_c1r3_01_an_adoption_clears_the_drop_mark() {
 
 /// E17-S4: the account screens' bridge (sync_account.rs).
 mod account;
+
+/// SHR-01.8 and SHR-01 T17 through the bridge (E18-S3, the lead's ruling
+/// (6); the sheet is E18-S7's): A's shared vault V, begun by larsal-sync's
+/// `share::plan` and `share::begin` with this session's device store, is
+/// linked in the sync state with A's account blob copy, and opened locked.
+/// `sync_unlock_shared` with a wrong account password gives APP-06's
+/// wrong-key words (M06-06) and reads no key of V from the device store;
+/// with the right one V is unlocked, having read its key once, and an older
+/// blob copy beside the one that opened is gone from the state (SHR-01.16).
+/// Once this Mac dropped the account (SYN-04.9) the right password gives
+/// `MSG-SYNC-SIGNED-OUT` with the server's address, and no key of V is read.
+#[test]
+fn shr01_t17_the_shared_unlock_checks_the_account_password_first() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = Mac::new("shr01-t17", false);
+    let shown = a.s.sync_fingerprint(address.clone()).unwrap();
+    a.s.sync_add_server(address.clone(), shown).unwrap();
+    a.s.sync_sign_up(address.clone()).unwrap();
+    let account = a.s.sync_with(|i| {
+        i.state
+            .server(&address)
+            .unwrap()
+            .account
+            .as_ref()
+            .unwrap()
+            .account
+    });
+    let c = a.s.sync_with(|i| i.servers.get(&address).cloned()).unwrap();
+    let keep = DropStore(&a.s);
+    let path = a.dir.join("Family.larsalvault");
+    let (shared, blob) = {
+        let mut c = c.lock().unwrap();
+        let password = SecretString::new(ACCOUNT_PASSWORD.to_owned());
+        c.sign_up_account(&account, &password, &keep).unwrap();
+        let mut shared = larsal_sync::share::plan(&c, &path).unwrap();
+        larsal_sync::share::begin(&c, &keep, &mut shared, "Family").unwrap();
+        (shared, c.blob_copy(&keep).unwrap())
+    };
+    // The label names the account by its identity key (SHR-01.7), which
+    // stays inside larsal-sync: V's key of epoch 1 is the one label with
+    // this server's address first and this group, vault and epoch last.
+    let (first, last) = (
+        format!("{address} owner "),
+        format!(
+            " group {} vault {} epoch 1",
+            shared.group, shared.link.vault_id
+        ),
+    );
+    let mut older = blob.clone();
+    *older.blob.last_mut().unwrap() ^= 1;
+    a.s.sync_with(|i| {
+        i.state.shared.push(shared);
+        i.state.keep_blob(older);
+        i.state.keep_blob(blob.clone());
+        i.store_reads.clear(); // `begin` asks whether `F_1` is there.
+    });
+    let v = a.s.open(path.display().to_string()).unwrap();
+    let reads = || {
+        a.s.sync_with(|i| {
+            i.store_reads
+                .iter()
+                .filter(|l| l.starts_with(&first) && l.ends_with(&last))
+                .count()
+        })
+    };
+    let epoch = a.s.lock_epoch(v).unwrap();
+    let wrong =
+        a.s.sync_unlock_shared(v, "demo-wrong-pw".into(), epoch)
+            .unwrap();
+    let UnlockResult::Failed { message } = wrong else {
+        panic!("the wrong password unlocked V");
+    };
+    assert_eq!(message.id, "M06-06");
+    assert_eq!(reads(), 0, "no key of V read");
+    let epoch = a.s.lock_epoch(v).unwrap();
+    let right =
+        a.s.sync_unlock_shared(v, ACCOUNT_PASSWORD.into(), epoch)
+            .unwrap();
+    assert_eq!(right, UnlockResult::Unlocked);
+    assert_eq!(reads(), 1);
+    let written = State::load(&a.dir.join("settings/sync-state_debug.json")).unwrap();
+    assert_eq!(written.blobs, [blob]);
+    a.s.lock(v).unwrap();
+    assert!(a.s.store_remove(&format!("{address} account {account}")));
+    let epoch = a.s.lock_epoch(v).unwrap();
+    let out =
+        a.s.sync_unlock_shared(v, ACCOUNT_PASSWORD.into(), epoch)
+            .unwrap();
+    let UnlockResult::Failed { message } = out else {
+        panic!("a Mac signed out of the account unlocked V");
+    };
+    assert_eq!(message.id, "MSG-SYNC-SIGNED-OUT");
+    assert!(message.text.contains(&address), "{}", message.text);
+    assert_eq!(reads(), 1, "a key of V read");
+}
+
+/// F-325 (E17-S3 round 2, the lead's ruling R5) with SHR-01.16 (E18-S3,
+/// R2-15): a shared unlock whose state does not reach the disk keeps memory
+/// as the disk, so the older blob copy stays in both; the next unlock that
+/// is written takes it out of both. Mutant: `shared_part`'s `let _ =
+/// i.save()` after `blob_opened`.
+#[test]
+fn f325_shr01_16_a_shared_unlock_not_written_keeps_memory_as_the_disk() {
+    let app = larsal_server();
+    let address = app.address();
+    let a = Mac::new("c1r2-f325", false);
+    let shown = a.s.sync_fingerprint(address.clone()).unwrap();
+    a.s.sync_add_server(address.clone(), shown).unwrap();
+    a.s.sync_sign_up(address.clone()).unwrap();
+    let account = a.s.sync_with(|i| {
+        i.state
+            .server(&address)
+            .unwrap()
+            .account
+            .as_ref()
+            .unwrap()
+            .account
+    });
+    let c = a.s.sync_with(|i| i.servers.get(&address).cloned()).unwrap();
+    let keep = DropStore(&a.s);
+    let path = a.dir.join("Family.larsalvault");
+    let (shared, blob) = {
+        let mut c = c.lock().unwrap();
+        let password = SecretString::new(ACCOUNT_PASSWORD.to_owned());
+        c.sign_up_account(&account, &password, &keep).unwrap();
+        let mut shared = larsal_sync::share::plan(&c, &path).unwrap();
+        larsal_sync::share::begin(&c, &keep, &mut shared, "Family").unwrap();
+        (shared, c.blob_copy(&keep).unwrap())
+    };
+    let mut older = blob.clone();
+    *older.blob.last_mut().unwrap() ^= 1;
+    a.s.sync_with(|i| {
+        i.state.shared.push(shared);
+        i.state.keep_blob(older);
+        i.state.keep_blob(blob.clone());
+        assert!(i.write());
+    });
+    let v = a.s.open(path.display().to_string()).unwrap();
+    let counts = || {
+        (
+            a.s.sync_with(|i| i.state.blobs.len()),
+            State::load(&state_file(&a)).unwrap().blobs.len(),
+        )
+    };
+    assert_eq!(counts(), (2, 2));
+    state_writable(&a, false);
+    let epoch = a.s.lock_epoch(v).unwrap();
+    let r =
+        a.s.sync_unlock_shared(v, ACCOUNT_PASSWORD.into(), epoch)
+            .unwrap();
+    state_writable(&a, true);
+    assert_eq!(r, UnlockResult::Unlocked);
+    assert_eq!(counts(), (2, 2), "memory holds what the disk does not");
+    a.s.lock(v).unwrap();
+    let epoch = a.s.lock_epoch(v).unwrap();
+    let r =
+        a.s.sync_unlock_shared(v, ACCOUNT_PASSWORD.into(), epoch)
+            .unwrap();
+    assert_eq!(r, UnlockResult::Unlocked);
+    assert_eq!(counts(), (1, 1));
+}

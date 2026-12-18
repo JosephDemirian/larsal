@@ -1029,6 +1029,31 @@ impl Session {
         result
     }
 
+    /// SHR-01.8 (E18-S3): one unlock of vault `id` with a key-file part
+    /// alone, which `part` gives for the vault's path after its own check
+    /// (or the message of why it gave none), so nothing is taken before the
+    /// unlock starts: APP-06.16's rules and the steps after an unlock as in
+    /// [`Session::unlock_inner`]. `clicked` is [`Session::lock_epoch`] as the
+    /// click read it.
+    #[cfg(feature = "sync")]
+    pub(crate) fn unlock_with_part(
+        &self,
+        id: u64,
+        clicked: u64,
+        part: impl FnOnce(&Path) -> Result<KeyFileKey, UnlockMessage>,
+    ) -> Result<UnlockResult, LarsalError> {
+        let Some((path, epoch)) = self.begin(id, Some(clicked))? else {
+            return Ok(UnlockResult::Ignored);
+        };
+        let attempt = match part(&path) {
+            Ok(key) => self.run_open(&path, None, (Some((key, String::new())), None), None),
+            Err(message) => Attempt::Failed(message),
+        };
+        let result = self.finish(id, epoch, attempt);
+        self.auto_open_after(id, result.as_ref());
+        result
+    }
+
     /// SYN-03.12 (C1R4-01): with the part unread, `open` runs only when the file
     /// at `path` holds the bytes a link of it last synced (those went up keyed by
     /// the part), and what it opened stands only when it opened those bytes too;
