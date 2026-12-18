@@ -99,11 +99,27 @@
     "placeholders": { "quality_word": { "content": "$1" }, "bits": { "content": "$2" } }
   },
   "MI11_47": { "message": "Fill on page" },
+  "MI11_48": {
+    "message": "Larsal · $VAULT$ · $N$ matches",
+    "placeholders": { "vault": { "content": "$1" }, "n": { "content": "$2" } }
+  },
+  "MI11_48_b": {
+    "message": "Larsal · $VAULT$ · 1 match",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_48_c": { "message": "Larsal" },
+  "MI11_49": { "message": "Fill one-time code next" },
+  "MI11_50": {
+    "message": "Search $VAULT$…",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_51": { "message": "Larsal · one-time code" },
   "MI11_60": {
     "message": "This browser is too old for Larsal. Update $BROWSER$ to version $VERSION$ or later.",
     "placeholders": { "browser": { "content": "$1" }, "version": { "content": "$2" } }
   },
   "MI11_61": { "message": "Larsal did not allow this connection." },
+  "MI11_63": { "message": "Larsal closed its menu on this page because something covered it. Fill from here instead." },
   "MI11_64": { "message": "No vault is open in Larsal." },
   "MI11_65": { "message": "Stopped in Larsal. Nothing was filled." },
   "MI11_66": { "message": "Larsal has no entry for this page." },
@@ -159,6 +175,10 @@
   "MI11_98_l": { "message": "Open the Larsal popup" },
   "MI11_98_m": { "message": "Fill the best match" },
   "MI11_98_n": { "message": "Generate a password" },
+  "MI11_99": {
+    "message": "Click the Larsal button in $BROWSER$'s toolbar.",
+    "placeholders": { "browser": { "content": "$1" } }
+  },
   "MI11_100_a": { "message": "Larsal · Options" },
   "MI11_100_b": { "message": "Open" },
   "MI11_100_c": { "message": "Username" },
@@ -170,9 +190,14 @@
   "MI11_100_m": { "message": "Leave out look-alikes l I 1 O 0" },
   "MI11_100_n": { "message": "Copy" },
   "MI11_100_o": { "message": "New password" },
+  "MI11_100_p": {
+    "message": "$N$ s",
+    "placeholders": { "n": { "content": "$1" } }
+  },
   "MI11_101_a": { "message": "Larsal" },
   "MI11_101_b": { "message": "Search entries" },
   "MI11_101_c": { "message": "Password generator" },
+  "MI11_101_d": { "message": "Fill from Larsal" },
   "MI11_101_i": { "message": "Inline menu" },
   "MI11_101_j": { "message": "Autofill on load" },
   "MI11_101_k": { "message": "Save prompt" },
@@ -188,6 +213,10 @@
   },
   "MI11_104": {
     "message": "Unlock $VAULT$ in Larsal, then disconnect again.",
+    "placeholders": { "vault": { "content": "$1" } }
+  },
+  "MI11_105": {
+    "message": "Unlock $VAULT$ in Larsal, then try again.",
     "placeholders": { "vault": { "content": "$1" } }
   }
 }

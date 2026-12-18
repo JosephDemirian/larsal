@@ -7,7 +7,9 @@
 // pairing words (words.js); E7-S7e adds the Safari route (INT-11.9): in the
 // Safari build each message goes alone with sendNativeMessage to Larsal's app
 // extension, through the stand-in port of nativeMessages(); E7-S7f adds the
-// popup's and the options page's requests to Larsal (lookup.js).
+// popup's and the options page's requests to Larsal (lookup.js); E7-S7g adds
+// what Larsal does on a page: the badge, the in-page frames, Fill and the
+// keyboard commands (menu.js).
 //
 // What it holds (INT-11 "Parts"): the port; the session (its non-extractable
 // keys, `sid` and requests in flight) until it ends (the port closes, a new
@@ -20,6 +22,7 @@
 import * as channel from './channel.js';
 import { forget, identification } from './idkey.js';
 import { lookups } from './lookup.js';
+import { menus } from './menu.js';
 import { classify } from './routes.js';
 import { target } from './target.js';
 import { Requests, decode, encode, same } from './wire.js';
@@ -303,6 +306,7 @@ async function unbox(message) {
   }
   const what = s.requests.match(content, nonce);
   if (what === 'notice') {
+    if (content.event === 'locked') menu.locked(); // the ids of the last filled entries go (menu.js)
     tell(); // INT-11.10: nothing else is done
   } else if (what) {
     finish(s, what, content);
@@ -388,31 +392,17 @@ function unlock() {
   return unlocking;
 }
 
-/**
- * `fields.found` from a content script: `logins.find` for its top frame with
- * the URLs of MessageSender only (INT-11.11: nothing of the body is used), and
- * the tab's badge (INT-11.42).
- */
-async function fieldsFound(message, who) {
-  if (who.frameId !== 0) return {};
-  const s = await ready();
-  if (!s.proven) await request('check', {}, { prove: true });
-  if (!s.proven || s !== session) return {};
-  const found = await request('logins.find', { url: who.url, top_url: who.topUrl });
-  const n = Array.isArray(found.entries) ? found.entries.length : 0;
-  await browser.action.setBadgeText({ tabId: who.tabId, text: n ? String(n) : '' });
-  return {};
-}
+const menu = menus({ request, ready }); // E7-S7g: the page's fields and frames, the popup's Fill, the commands
 
 // INT-11.12: each internal route, the sender classes it takes and what the background does.
 const ROUTES = new Map([
-  ['popup.status', [['P'], state]],
+  ['popup.status', [['P'], async () => ({ ...(await state()), ...(await menu.opened()) })]],
   ['options.status', [['P'], state]],
   ['popup.connect', [['P'], pair]],
   ['popup.cancel', [['P'], cancel]],
   ['popup.unlock', [['P'], unlock]],
-  ['fields.found', [['C'], fieldsFound]],
   ...lookups({ request, ready, forget }),
+  ...menu.rows,
 ]);
 
 browser.runtime.onMessage.addListener((message, sender, reply) => {

@@ -33,6 +33,9 @@ FILES = (
     "popup/fonts/ibm-plex-sans-latin-600-normal.woff2", "popup/fonts/ibm-plex-mono-latin-400-normal.woff2",
     "popup/fonts/ibm-plex-mono-latin-500-normal.woff2", "popup/fonts/Phosphor.woff2", "popup/fonts/Phosphor-Fill.woff2",
     "options/options.html", "options/options.css", "options/options.js",
+    "menu.js", "content/fields.js", "content/host.js", "content/page.js",
+    "frames/fill-menu.html", "frames/fill-menu.js", "frames/one-time-code.html", "frames/one-time-code.js",
+    "frames/frame.css", "frames/frame.js",
 )
 # The fonts' licences (OFL 1.1 and MIT ask that each copy carries them).
 LICENCES = ("popup/fonts/IBM-Plex-OFL.txt", "popup/fonts/Phosphor-LICENSE.txt")

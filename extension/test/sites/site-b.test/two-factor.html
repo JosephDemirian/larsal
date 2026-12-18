@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>site-b.test two-factor</title>
+<style>
+  body { margin: 20px; font: 14px/20px sans-serif; }
+  label { display: block; width: 320px; margin-bottom: 14px; }
+  input { display: block; box-sizing: border-box; width: 320px; height: 34px; }
+</style>
+<!-- The page after a sign-in that asks for a one-time code (E7-S7g), with a field the code does not belong in. -->
+<form id="form" action="/verify">
+  <label>Authentication code <input id="code" name="code" autocomplete="one-time-code" inputmode="numeric"></label>
+  <label>Name this device <input id="device" name="device"></label>
+  <button>Verify</button>
+</form>
+<script>
+  document.getElementById('form').addEventListener('submit', (e) => e.preventDefault());
+</script>

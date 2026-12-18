@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>site-a.test with a frame</title>
+<style>body { margin: 10px; font: 14px/20px sans-serif; } iframe { width: 700px; height: 480px; border: 1px solid; }</style>
+<!-- A page with another page in a frame (E7-S7g): `?page` names the page, `&host` its host (site-b.test when not
+     named), `&sandbox` gives the frame an opaque origin. The frame lies in div#box. -->
+<p>site-a.test page with a frame.</p>
+<script>
+  const asked = new URLSearchParams(location.search);
+  const frame = document.createElement('iframe');
+  frame.id = 'frame';
+  if (asked.has('sandbox')) frame.sandbox = 'allow-scripts allow-forms';
+  frame.src = 'https://' + (asked.get('host') ?? 'site-b.test') + ':' + location.port + '/' + asked.get('page') + '.html';
+  const box = document.createElement('div');
+  box.id = 'box';
+  box.append(frame);
+  document.body.append(box);
+</script>

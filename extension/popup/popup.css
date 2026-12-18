@@ -240,3 +240,8 @@ button.who { text-align: left; }
 .xcenter { overflow-wrap: anywhere; }
 .btn.others { max-width: 100%; height: auto; min-height: 32px; white-space: normal; }
 .xh .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A long host wraps beside the header's buttons, so its end, the real domain, always shows (C2R4-2). */
+.xh small, .xsec, .xp p.none, .help.outside { overflow-wrap: anywhere; }
+
+/* E7-S7g, not drawn by Option A (D-INT11-2): MI11-63 above whichever frame shows (INT-11.23). */
+.xp p.covered { margin: 12px 14px 0; }

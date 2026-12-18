@@ -336,6 +336,21 @@ FRAMES = {  # frame: (the mockup's title, the popup's view)
     "extension-popup-search-everything": ("Popup · search everything", "search"),
     "extension-popup-generator": ("Popup · generator", "generator"),
 }
+# C2R4-3 (a): every store of the extension's origin, as text (a key that cannot be exported is an empty object).
+STORES = """(async () => {
+  const out = [await chrome.storage.local.get(null), await chrome.storage.session.get(null)];
+  for (const { name } of await indexedDB.databases()) {
+    const db = await new Promise((r, f) => { const q = indexedDB.open(name); q.onsuccess = () => r(q.result); q.onerror = f; });
+    for (const store of db.objectStoreNames) {
+      const all = (get) => new Promise((r, f) => { const q = db.transaction(store).objectStore(store)[get](); q.onsuccess = () => r(q.result); q.onerror = f; });
+      out.push(name, store, await all('getAllKeys'), await all('getAll'));
+    }
+    db.close();
+  }
+  for (const key of await caches.keys()) for (const r of await (await caches.open(key)).matchAll()) out.push(key, r.url, await r.text());
+  if (globalThis.localStorage) out.push({ ...localStorage }, { ...sessionStorage }, document.cookie);
+  return JSON.stringify(out);
+})()"""
 # INT-11.15's copy in a test: a trusted click is the driver's own mouse events (Input.dispatchMouseEvent); the
 # copy recorder (test_extension's seam "copy-recorder") keeps each write instead of the system pasteboard.
 CENTER = """(() => { const r = document.querySelector(%s).getBoundingClientRect();
@@ -951,12 +966,13 @@ class PopupWithLarsal(unittest.TestCase):
         self.open_entry(popup)
         password = lambda: popup.eval("document.getElementById('password').textContent")  # noqa: E731
         self.assertEqual(password(), "•" * 18)
-        self.assertNotIn("demo-site-a-password", popup.eval("document.documentElement.outerHTML"))
+        self.assertNotIn("demo-site-a-password", popup.eval("document.documentElement.textContent"))  # C2R4-3 (c)
         popup.eval("document.getElementById('show').click(); 1")
         self.assertTrue(ext.wait_for(lambda: password() == "demo-site-a-password", 5))
+        self.assertIn("demo-site-a-password", popup.eval("document.documentElement.textContent"))  # the search sees it
         popup.eval("document.getElementById('show').click(); 1")
         self.assertTrue(ext.wait_for(lambda: password() == "•" * 18, 5))
-        self.assertNotIn("demo-site-a-password", popup.eval("document.documentElement.outerHTML"))
+        self.assertNotIn("demo-site-a-password", popup.eval("document.documentElement.textContent"))  # C2R4-3 (c)
         popup.eval("globalThis.copied = []; 1")
         trusted_click(popup, "[data-view=entry] [data-copy=password]")
         popup.eval("document.querySelector('[data-view=entry] [data-copy=password]').click(); 1", gesture=True)
@@ -1054,6 +1070,35 @@ class PopupWithLarsal(unittest.TestCase):
             self.assertFalse(page.eval("document.getElementById('connected').hidden"))
             self.assertEqual(page.eval(FROM_MESSAGES.replace("MI11_101_a", "MI11_100_a")), [])
         finally:
+            page.close()
+
+    def test_18_c2r4_3_no_store_holds_the_password_the_popup_handled(self):
+        # C2R4-3 (a), INT-11.15: after Show and Copy in the entry frame, and once the popup closed, no store of the
+        # extension holds the password, the user name or the title: storage.local and storage.session, each IndexedDB
+        # store, the caches, localStorage and the cookies, read in an extension page. Control: the same search finds a
+        # value the test puts into storage.session.
+        if popup_gone(self.chrome, self.id):
+            self.show("ready")
+        popup = self.ready_popup()
+        self.open_entry(popup)
+        popup.eval("document.getElementById('show').click(); 1")
+        self.assertTrue(ext.wait_for(lambda: popup.eval("document.getElementById('password').textContent")
+                                     == "demo-site-a-password", 5))
+        trusted_click(popup, "[data-view=entry] [data-copy=password]")
+        time.sleep(0.5)
+        while_open = self.chrome.worker(self.id).eval(STORES)
+        popup.eval("window.close(); 1")
+        self.assertTrue(ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5))
+        page = self.chrome.open("chrome-extension://%s/%s" % (self.id, OPTIONS))
+        try:
+            for held in (while_open, page.eval(STORES)):
+                self.assertIn("last_app_version", held)  # the search read the stores
+                for secret in ("demo-site-a-password", "Site A demo", '"demo"'):
+                    self.assertNotIn(secret, held)
+            page.eval("chrome.storage.session.set({ probe: 'demo-site-a-password' }).then(() => 1)")
+            self.assertIn("demo-site-a-password", page.eval(STORES))
+        finally:
+            page.eval("chrome.storage.session.remove('probe').then(() => 1)")
             page.close()
 
 
@@ -2113,6 +2158,126 @@ class PopupParity(unittest.TestCase):
             finally:
                 popup.eval("window.close(); 1")
                 ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
+
+    LOCKED = {"reach": "ok", "check": {"error": 8}, "status": {"vaults": [dict(VAULT, state="locked")]}}
+    LISTS = "['found', 'recent', 'results', 'codes'].map((id) => document.getElementById(id).textContent)"
+
+    def test_c2r4_1_a_reply_after_the_lock_puts_no_title_back(self):
+        # C2R4-1, R4-2's rule for the matches and the recent entries: the popup opens on a page whose one match has no
+        # code; popup.matches and popup.recent are held back; the vault locks and the locked frame shows; then the
+        # replies come: the page's lists stay empty.
+        state = self.ready_state({"code": "123456", "generated": "x", "rows": []})
+        popup = open_popup(self.chrome, self.id)
+        try:
+            popup.eval("(() => { window.late = []; window.fed = %s; for (const [k, v] of [['popup.matches', [%s]], "
+                       "['popup.recent', [%s]]]) fed.replies[k] = () => new Promise((r) => late.push(() => r({ entries: v })));"
+                       " window.redraw(); return 1; })()" % (json.dumps(state), json.dumps(BOT), json.dumps(GOOGLE)))
+            wait_shown(popup, "ready")
+            self.assertTrue(ext.wait_for(lambda: popup.eval("late.length") >= 1, 5))
+            popup.eval("window.fed = %s; window.redraw(); 1" % json.dumps(self.LOCKED))
+            wait_shown(popup, "locked")
+            for _ in range(2):  # the second held reply is asked for only after the first came, if at all
+                popup.eval("(async () => { while (late.length) late.shift()(); await new Promise((r) => setTimeout(r, 200));"
+                           " return 1; })()")
+            self.assertEqual(popup.eval(self.LISTS), [""] * 4)
+        finally:
+            popup.eval("window.close(); 1")
+            ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
+
+    def test_c2r4_3_titles_and_user_names_leave_the_page_on_lock(self):
+        # C2R4-3 (b), drop()'s own words ("its summaries"): with the matches, the recent entries and the search's
+        # results drawn, the lock empties each list in the page, not only its frame's look.
+        data = {"code": "907315", "generated": "x", "rows": [["GitHub", "alex-dev"], ["Netlify", "alex"]]}
+        popup = self.popup(self.ready_state(data), False)
+        try:
+            wait_shown(popup, "ready")
+            self.go(popup, "matches")
+            self.go(popup, "search", 2)
+            self.assertTrue(all(popup.eval(self.LISTS)), popup.eval(self.LISTS))
+            popup.eval("window.fed = %s; window.redraw(); 1" % json.dumps(self.LOCKED))
+            wait_shown(popup, "locked")
+            self.assertEqual(popup.eval(self.LISTS), [""] * 4)
+            text = popup.eval("document.documentElement.textContent")
+            self.assertEqual([t for t in ("GitHub", "alex-dev", "morgan-labs-ci", "alex.morgan", "Netlify") if t in text], [])
+        finally:
+            popup.eval("window.close(); 1")
+            ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
+
+    def test_c2r4_2_a_long_host_shows_its_end_beside_the_headers_buttons(self):
+        # C2R4-2: a page's host of 60 characters, and one of 212, in each line of the popup that names it: the matches
+        # header, "For ‹host›", "No entry for ‹host›", the entry's header, the search's "do not match ‹host›". Every
+        # character lies inside the panel, the header's before its buttons, so the real domain (the end) shows.
+        ends = """((id, before) => {
+          const el = document.getElementById(id) ?? document.querySelector(id);
+          const r = document.createRange(), panel = document.querySelector('.xp').getBoundingClientRect();
+          r.selectNodeContents(el);
+          const edge = before ? document.querySelector(before).getBoundingClientRect().left : panel.right;
+          return { text: el.textContent, over: [...r.getClientRects()].filter((b) => b.right > edge + .5).length,
+                   wide: [document.documentElement.scrollWidth, document.querySelector('.xp').scrollWidth] };
+        })(%s, %s)"""
+        for host in ("accounts.google.com.signin.session7f3a9c2e.example.evil.test", "a" * 60 + "." + "b" * 60 + "." + "c" * 60 + ".evil.test"):
+            state = self.ready_state({"code": "123456", "generated": "x", "rows": [["GitHub", "alex-dev"]]},
+                                     {"url": "https://%s/login" % host, "host": host})
+            none = dict(state, replies=dict(state["replies"], **{"popup.matches": {"error": 15}}))
+            popup = self.popup(state, False)
+            try:
+                wait_shown(popup, "ready")
+                self.go(popup, "matches")
+                seen = [("sub", popup.eval(ends % ('"sub"', '"#head .open"'))), ("for", popup.eval(ends % ('"#for-part .xsec"', "null")))]
+                self.go(popup, "entry")
+                seen.append(("entry", popup.eval(ends % ('"entry-host"', '"[data-view=entry] .xh .open"'))))
+                popup.eval("document.getElementById('back').click(); 1")
+                self.go(popup, "search", 1)
+                seen.append(("search", popup.eval(ends % ('".help.outside"', "null"))))
+            finally:
+                popup.eval("window.close(); 1")
+                ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
+            popup = self.popup(none, False)
+            try:
+                wait_shown(popup, "ready")
+                self.assertTrue(ext.wait_for(lambda: not popup.eval("document.getElementById('none').hidden"), 5))
+                seen.append(("none", popup.eval(ends % ('"none"', "null"))))
+            finally:
+                popup.eval("window.close(); 1")
+                ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
+            for where, got in seen:
+                self.assertIn(host, got["text"], where)
+                self.assertEqual((got["over"], max(got["wide"])), (0, 360), (where, len(host), got["wide"]))
+
+    def test_c2r4_4_a_code_that_ended_never_shows_again(self):
+        # C2R4-4 (probe h3): an entry opened from the search shows its code; Back, and a first click on its Copy password,
+        # which holds logins.get's answer; its period ends; opened again, while Larsal's new code is on its way, the old
+        # one is nowhere in the popup, neither code.get's nor logins.get's copy of it (so Copy code has nothing old to
+        # write); then the new one shows.
+        state = self.ready_state({"code": "111222", "generated": "x", "rows": []})
+        state["replies"]["popup.search"] = {"entries": [GITHUB]}
+        state["replies"]["popup.matches"] = {"error": 15}
+        popup = self.popup(state, False)
+        shown = "document.getElementById('otp-code').textContent.replace(/\\D/g, '')"
+        try:
+            wait_shown(popup, "ready")
+            self.go(popup, "search", 1)
+            popup.eval("document.querySelector('#results .who').click(); 1")
+            self.assertTrue(ext.wait_for(lambda: popup.eval(shown) == "111222", 5))
+            popup.eval("document.getElementById('back').click(); 1")
+            trusted_click(popup, "#results [data-copy=password]")
+            self.assertTrue(ext.wait_for(lambda: popup.eval("document.querySelectorAll('#results .armed').length") == 1, 5))
+            popup.eval("(() => { const now = Date.now; Date.now = () => now.call(Date) + 60000; globalThis.late = []; "
+                       "for (const route of ['popup.code', 'popup.get']) window.fed.replies[route] = "
+                       "() => new Promise((r) => late.push([route, r])); return 1; })()")
+            popup.eval("document.querySelector('#results .who').click(); 1")
+            self.assertTrue(ext.wait_for(lambda: popup.eval("late.length") == 2, 5))
+            for _ in range(3):  # ticks() draws every 250 ms
+                self.assertEqual(popup.eval(shown), "")
+                time.sleep(0.3)
+            self.assertNotIn("111222", popup.eval("document.documentElement.textContent").replace("\u2009", ""))
+            new = {"popup.code": {"code": "333444", "period": 30, "remaining": 20},
+                   "popup.get": {"entries": [dict(GITHUB, password="x", code="333444")]}}
+            popup.eval("for (const [route, reply] of late) reply((%s)[route]); 1" % json.dumps(new))
+            self.assertTrue(ext.wait_for(lambda: popup.eval(shown) == "333444", 5))
+        finally:
+            popup.eval("window.close(); 1")
+            ext.wait_for(lambda: popup_gone(self.chrome, self.id), 5)
 
 
 if __name__ == "__main__":

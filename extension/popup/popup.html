@@ -12,6 +12,8 @@
      sets each element's text from the message its data-msg names (INT-11.22), with textContent only. -->
 <body>
 <div class="xp" role="dialog" data-label="MI11_101_a">
+<!-- INT-11.18, INT-11.23: above whichever frame shows, once after Larsal closed its menu on this tab's page (E7-S7g). -->
+<p class="help bad covered" id="covered" data-msg="MI11_63" hidden></p>
 
 <div class="xcenter" data-frame="not-reachable" hidden>
   <span class="tile lg gray"><i class="ph-fill ph-plugs-connected" aria-hidden="true"></i></span>
@@ -123,8 +125,8 @@
         </div>
       </div>
       <div class="fills">
-        <button class="btn lg primary fill" aria-disabled="true"><i class="ph ph-key-return" aria-hidden="true"></i><span data-msg="MI11_40"></span></button>
-        <button class="btn lg fill" id="fill-code" aria-disabled="true" data-msg="MI11_28"></button>
+        <button class="btn lg primary fill" id="fill-entry"><i class="ph ph-key-return" aria-hidden="true"></i><span data-msg="MI11_40"></span></button>
+        <button class="btn lg fill" id="fill-code" data-msg="MI11_28"></button>
       </div>
       <p class="help" data-msg="MI11_17"></p>
     </div>
@@ -158,12 +160,12 @@
 <template id="row">
   <div class="xr"><span class="logo letter" aria-hidden="true"></span><button class="who"><b></b><small></small></button></div>
 </template>
-<template id="fill"><button class="btn sm fill" aria-disabled="true" data-msg="MI11_25"></button></template>
+<template id="fill"><button class="btn sm fill" data-msg="MI11_25"></button></template>
 <template id="copy-password"><button class="ibtn sm copy" data-copy="password" data-label="MI11_26"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></template>
 <template id="copy-username"><button class="ibtn sm copy" data-copy="username" data-label="MI11_37"><i class="ph ph-user" aria-hidden="true"></i><span class="again"></span></button></template>
 <!-- One code section: MI11-27 with the entry's title, the code, its bar, Fill code and Copy code. -->
 <template id="code">
-  <div><h2 class="xsec"></h2><div class="xr"><span class="who"><span class="code num"></span><div class="bar tick"><i></i></div></span><button class="btn sm fill" aria-disabled="true" data-msg="MI11_28"></button><button class="ibtn sm copy" data-copy="code" data-label="MI11_29"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></div></div>
+  <div><h2 class="xsec"></h2><div class="xr"><span class="who"><span class="code num"></span><div class="bar tick"><i></i></div></span><button class="btn sm fill" data-msg="MI11_28"></button><button class="ibtn sm copy" data-copy="code" data-label="MI11_29"><i class="ph ph-copy" aria-hidden="true"></i><span class="again"></span></button></div></div>
 </template>
 
 </div>

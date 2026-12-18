@@ -1,0 +1,39 @@
+/* The in-page frames' look (INT-11.17; story E7-S7g): Option A's `.xi` box (design/option-a, locked by the owner
+   2026-10-27), the rules popup.css does not hold, copied from design/option-a/app.css with the same values. The page
+   links popup.css first, for its tokens, fonts, tiles, rows and letter tiles. The rules stand in app.css's order (both
+   `.mi .k` and `.xi .k` fit the item's hint: the later wins). The box's shadow lies outside the frame: content/host.js
+   draws it on the iframe. */
+body { width: auto; background: none; }
+.mi { width: 100%; height: 30px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; text-align: left; white-space: nowrap; }
+.mi:hover { background: var(--accent); color: #fff; }
+.mi .ph { color: var(--muted); }
+.mi:hover .ph { color: inherit; }
+.mi .k { margin-left: auto; padding-left: 24px; color: var(--muted); font-size: 13px; }
+.mi:hover .k { color: inherit; opacity: .8; }
+.msep { height: 1px; margin: 6px 4px; background: var(--rule); }
+.xi { padding: 6px; border-radius: 10px; background: var(--surface); color: var(--text); }
+.xi .xih { display: flex; align-items: center; gap: 8px; padding: 6px 8px 8px; font-size: 12px; color: var(--muted); }
+.xi .xih .tile { width: 18px; height: 18px; border-radius: 5px; }
+.xi .xih .tile .ph-fill { font-size: 11px; }
+.xi .xr { min-height: 46px; border-radius: 8px; padding: 6px 8px; }
+.xi .xr.on { background: var(--accent); color: #fff; }
+.xi .xr.on small { color: rgba(255,255,255,.8); }
+.xi .k { font-size: 12px; color: var(--muted); }
+.xi .xr.on .k { color: inherit; opacity: .8; }
+@media (prefers-color-scheme: dark) {
+  .xi { background: #1c1c1f; }
+  .xi .xr.on { color: #06181d; }
+  .xi .xr.on small { color: rgba(6,24,29,.75); }
+  .mi:hover { color: #06181d; }
+  .msep { background: #2a2a2e; }
+}
+
+/* What Option A does not draw (D-INT11-2): the rows are buttons, so a key picks as a click does; ⏎ stands on the
+   selected row; the focus ring of app.css's `.win :focus-visible`; a long list scrolls, long names end with an
+   ellipsis, and a failed request's words lie under the header (INT-11.33). */
+button.xr { width: 100%; text-align: left; }
+.xr:not(.on) .k { display: none; }
+.xi :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rows.many { max-height: 276px; overflow-y: auto; }
+.xih span:last-child, .mi span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xi p.failed { margin: 0 8px 8px; overflow-wrap: anywhere; }

@@ -3,7 +3,8 @@
 // (the sender classes), words.js (the pairing words' step, T68),
 // popup/state.js (the popup frame of INT-11.23, T51; INT-11.24's marks; E7-S7f's views, error words,
 // quality bands, codes and countdowns), lookup.js (E7-S7f's routing rows: P senders only, the proof first,
-// at most 256 search characters, Disconnect's key deletion) and
+// at most 256 search characters, Disconnect's key deletion), content/fields.js (E7-S7g's field rules, T34), menu.js
+// where the browser names no document (E7-S7g, Safari) and
 // target.js (which build a manifest is, INT-11.2). No
 // browser and no outside package. Run:
 //
@@ -17,6 +18,7 @@ import { classify, webOrigin } from '../routes.js';
 import { PAIRING, WORDS, pairingWords } from '../words.js';
 import {
   choose, coded, countdown, entries, failure, isolated, marks, quality, runs, spaced, strength, vaultNames, view,
+  letter,
 } from '../popup/state.js';
 import { MAX_SEARCH, clip, generation, lookups, webPage } from '../lookup.js';
 import { target } from '../target.js';
@@ -426,6 +428,163 @@ test('lookup.js: P senders only; the proof first; each request with its fields a
   eq(sent.slice(5).map((s) => s[0]), ['disconnect', 'disconnect', 'disconnect']);
   eq(sent.length, 8); // no request for an empty search or a page that is not http or https
   eq(forgets, [1, 0, 1]); // INT-11.40 (R4-4): the reply deletes the key, error 1 keeps it, error 8 deletes it
+});
+
+// E7-S7g: content/fields.js is a classic file (a content script cannot import), so load() runs it.
+load('../content/fields.js');
+const { sort, visible } = globalThis.larsalFields;
+const input = (type, autocomplete = '', group = 'form', seen = true) =>
+  ({ type, tokens: autocomplete.split(' '), group, visible: seen });
+
+test('INT-11.16: one password field is a sign-in, its user name the named field, else the nearest before it', () => {
+  eq(sort([input('text'), input('email'), input('password')]), { signIns: [{ user: 1, password: 2 }], newPasswords: [], codes: [] });
+  eq(sort([input('text', 'username'), input('text'), input('password')]).signIns, [{ user: 0, password: 2 }]);
+  eq(sort([input('email', 'section-a email'), input('text'), input('password', 'current-password')]).signIns, [{ user: 0, password: 2 }]);
+  eq(sort([input('password'), input('text')]).signIns, [{ user: null, password: 0 }]); // after it: not its user name
+  eq(sort([input('search'), input('checkbox'), input('password')]).signIns, [{ user: null, password: 2 }]);
+  eq(sort([input('text', '', 'other form'), input('password')]).signIns, [{ user: null, password: 1 }]);
+  eq(sort([input('text', '', 'a'), input('password', '', 'a'), input('text', '', 'b'), input('password', '', 'b')]).signIns,
+     [{ user: 0, password: 1 }, { user: 2, password: 3 }]);
+  eq(sort([input('text'), input('checkbox')]), { signIns: [], newPasswords: [], codes: [] });
+});
+
+test('INT-11.16: a new password by its word or by a second password field; a code by its word alone', () => {
+  eq(sort([input('text'), input('password', 'new-password')]), { signIns: [], newPasswords: [1], codes: [] });
+  eq(sort([input('text'), input('password'), input('password')]), { signIns: [], newPasswords: [1, 2], codes: [] });
+  for (const type of ['text', 'tel', 'number', 'password']) {
+    eq(sort([input(type, 'one-time-code')]), { signIns: [], newPasswords: [], codes: [0] });
+  }
+  eq(sort([input('hidden', 'one-time-code')]).codes, []);
+  eq(sort([input('text', 'one-time-code'), input('password')]).signIns, [{ user: null, password: 1 }]); // never a user name
+  eq(sort([input('password'), input('password', 'one-time-code')]), { signIns: [{ user: null, password: 0 }], newPasswords: [], codes: [1] });
+});
+
+test('INT-11.16, T34: a hidden field is no field, and takes no part in what the others are', () => {
+  eq(sort([input('text'), input('password', '', 'form', false)]), { signIns: [], newPasswords: [], codes: [] });
+  eq(sort([input('text', 'username', 'form', false), input('password')]).signIns, [{ user: null, password: 1 }]);
+  eq(sort([input('password'), input('password', '', 'form', false)]).signIns, [{ user: null, password: 0 }]);
+  eq(sort([input('text', 'one-time-code', 'form', false)]).codes, []);
+  const at = { shown: true, box: [10, 20, 300, 30], page: [800, 2000] };
+  eq(visible(at), true);
+  eq(visible({ ...at, box: [10, 1900, 300, 30] }), true); // further down the page
+  eq(visible({ ...at, shown: false }), false); // opacity 0, display none, visibility hidden (its own or around it)
+  for (const box of [[10, 20, 0, 0], [10, 20, 300, 1], [-400, 20, 300, 30], [10, -90, 300, 30], [900, 20, 300, 30], [10, 2100, 300, 30]]) {
+    eq(visible({ ...at, box }), false);
+  }
+  eq(visible({ ...at, hit: false }), false); // clipped away by what is around it
+});
+
+test('F-459, T77: a frame page is F by the static origin Chromium reports (test_fill.py), never by a dynamic one', () => {
+  const dynamic = 'chrome-extension://2f0c3b1e-5a4d-4c6b-9e8f-0123456789ab';
+  const frame = { id: SELF.id, url: page('/frames/fill-menu.html#00'), origin: SELF.origin, tab: { id: 3 }, frameId: 5 };
+  eq(kind(frame), 'F');
+  eq(kind({ ...frame, origin: dynamic }), null);
+  eq(kind({ ...frame, url: `${dynamic}/frames/fill-menu.html#00` }), null);
+  eq(kind({ ...frame, url: `${dynamic}/frames/fill-menu.html#00`, origin: dynamic }), null);
+});
+
+test("Option A's letter tile: its hue and first letter from the title alone", () => {
+  eq(letter('GitHub'), [...'GitHub'].reduce(([h], c) => [(h * 31 + c.charCodeAt(0)) % 360, 'G'], [0]));
+  eq(letter(''), [0, '']);
+  eq(letter(undefined), [0, '']);
+  eq(letter('😀 x')[1], '😀');
+});
+
+// menu.js where MessageSender names no document (Safari): a stand-in browser with one tab, whose content script takes
+// every fill, and a stand-in Larsal with one entry for every page.
+const told = []; // [type, options, message] of each message to the tab
+const events = () => {
+  const all = [];
+  return { addListener: (f) => all.push(f), fire: (...args) => Promise.all(all.map((f) => f(...args))) };
+};
+let random = 0;
+globalThis.crypto = { getRandomValues: (b) => b.fill(++random) };
+globalThis.browser = {
+  action: { getBadgeText: async () => '', setBadgeText: async () => {}, openPopup: async () => {} },
+  commands: { onCommand: events() },
+  runtime: { onInstalled: events() },
+  storage: { local: { get: async () => ({ options: { load: true } }) }, onChanged: events() },
+  tabs: {
+    onActivated: events(), onRemoved: events(), onUpdated: events(), query: async () => [{ id: 1 }], get: async () => ({ active: true }),
+    sendMessage: async (id, m, to) => {
+      told.push([m.type, to, m]);
+      return { filled: true, ok: true, shown: true, codes: 1 };
+    },
+  },
+};
+const { menus } = await import('../menu.js');
+const larsal = {
+  ready: async () => ({ proven: true }),
+  request: async (type) => ({ entries: [{ vault: 'V', id: 'I', title: 'T', username: 'u', access: 'allowed', password: 'p' }], vaults: [], type }),
+};
+const started = (more = {}) => new Map(menus({ ...larsal, ...more }).rows.map(([name, [, act]]) => [name, act]));
+const url = 'https://site-a.test/login';
+const pageSide = { kind: 'C', tabId: 1, frameId: 0, url, origin: 'https://site-a.test', topUrl: url };
+const frameSide = (frameId) => ({ kind: 'F', tabId: 1, frameId, topUrl: url });
+const turns = async () => {
+  for (let i = 0; i < 50; i++) await null;
+};
+let menu = started();
+const fills = []; // how many `fill`s went out after each step
+const step = async (act) => {
+  await act();
+  await turns();
+  fills.push(told.filter(([type]) => type === 'fill').length);
+};
+const oneForm = { signIns: 1, newPasswords: 0, codes: 0, forms: {} };
+await step(() => menu.get('fields.found')(oneForm, pageSide));
+await step(() => menu.get('fields.found')(oneForm, pageSide)); // the same document again
+await step(() => browser.tabs.onUpdated.fire(1, { status: 'loading' }, { url }));
+await step(() => menu.get('fields.found')(oneForm, pageSide)); // the page loaded again
+const { token: ticket } = await menu.get('menu.open')({ kind: 'signIn' }, pageSide);
+const readied = await menu.get('frame.ready')({ token: ticket }, frameSide(5));
+await step(() => menu.get('frame.pick')({ token: ticket, index: 0, x: 1, y: 1 }, frameSide(6))); // another frame
+const taken = await menu.get('frame.ready')({ token: ticket }, frameSide(5));
+const second = await menu.get('menu.open')({ kind: 'signIn' }, pageSide);
+await menu.get('frame.ready')({ token: second.token }, frameSide(7));
+menu = started(); // the background was started anew under the open menu
+told.length = 0;
+await step(() => menu.get('frame.pick')({ token: second.token, index: 0, x: 1, y: 1 }, frameSide(7)));
+const undead = told.map(([type, to, m]) => [type, to ?? null, m.token]);
+test('menu.js in a browser that names no document: one fill a page load, a token for one frame, no dead menu', () => {
+  eq(fills, [1, 1, 1, 2, 2, 0]);
+  eq([ticket.length, readied.entries], [32, [{ title: 'T', username: 'u', code: false }]]);
+  eq(taken, undefined); // the other frame's message ended the token (INT-11.19)
+  eq(undead, [['frame.hide', null, second.token]]); // to the whole tab
+});
+
+// The page has a code field too: after a pick in the menu, for an entry in each state.
+const shows = [];
+for (const access of ['ask', 'allowed']) {
+  menu = started({ request: async (type) => ({
+    vaults: [], entries: [{ vault: 'V', id: 'I', title: 'T', username: 'u', access, password: 'p', code: type === 'logins.get' ? '123456' : true }],
+  }) });
+  const { token } = await menu.get('menu.open')({ kind: 'signIn' }, pageSide);
+  await menu.get('frame.ready')({ token }, frameSide(8));
+  told.length = 0;
+  await menu.get('frame.pick')({ token, index: 0, x: 1, y: 1 }, frameSide(8));
+  await turns();
+  shows.push(told.map(([type]) => type).filter((type) => type !== 'frame.hide'));
+}
+test('INT-11.31, INT-11.32: after a pick the code frame comes by itself only for an entry Larsal gives without asking', () => {
+  eq(shows, [['menu.check', 'fill'], ['menu.check', 'fill', 'frame.show']]);
+});
+
+// The browser is done with a frame's page: one that asked for its content, and one the web page's policy kept out.
+const badges = [];
+browser.action.setBadgeText = async ({ text }) => void badges.push(text);
+const ends = [];
+for (const loads of [true, false]) {
+  menu = started();
+  told.length = badges.length = 0;
+  const { token } = await menu.get('menu.open')({ kind: 'signIn' }, pageSide);
+  if (loads) await menu.get('frame.ready')({ token }, frameSide(9));
+  await menu.get('frame.close')({ token, silent: true }, pageSide);
+  await turns();
+  ends.push([badges.join(), told.map(([type, , m]) => [type, m.token === token])]);
+}
+test('INT-11.18: a menu whose frame page never loads closes, and the toolbar says so', () => {
+  eq(ends, [['', []], ['!', [['frame.hide', true]]]]);
 });
 
 if (failed.length) throw new Error(`pure: ${failed.length} failed: ${failed.join('; ')}`);

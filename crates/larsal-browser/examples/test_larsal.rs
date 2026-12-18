@@ -32,13 +32,20 @@
 //!   dialog's 120 s of INT-01.45 without the wait; E7-S7e's T17 and T78), and
 //!   `hold`, which stops it where it is, so from then on only `skip` moves it
 //!   (E7-S7e R2-5: a test of a time limit does not race the wall clock); its
-//!   end quits.
+//!   end quits. `answer <type> <n>` gives the next request of that type the
+//!   boxed error `n`, and `wait <type>` holds the next one (it says `waiting
+//!   <type>`) until `go`, each once (E7-S7g).
+//!
+//!   With a file `FOLDER/demo.json` the vault holds its entries in place of
+//!   the one above (E7-S7g): a list of objects with `title`, `username`,
+//!   `password`, `url`, `allow` (the hosts in the entry's Allow list,
+//!   INT-02.17) and `code` (true: it has a one-time code, FEA-04).
 //! - `test_larsal vectors`: prints larsal-crypto's channel values of
 //!   INT-01.50 (C, A, CV-4, CV-5, CV-6, CV-9) as one JSON object, so the
 //!   test compares them byte for byte with the extension's WebCrypto.
 
 use larsal_browser::{
-    ADDON_ID, Answer, BRIDGE_SOCKET, Bridge, Browser, Changed, Clock, Manifests, OpenVault,
+    ADDON_ID, Answer, BRIDGE_SOCKET, Bridge, Browser, Changed, Clock, Lists, Manifests, OpenVault,
     Options, Prompts, Question, Request, Route, SAFARI_SOCKET, Server, SharedHandler, VaultSide,
     Vaults,
 };
@@ -47,6 +54,7 @@ use larsal_crypto::bridge::{self, Secret};
 use larsal_crypto::secret::{SecretBytes, SecretString};
 use larsal_model::json::{self, Map, Value};
 use larsal_model::{Entry, Field, Group, Time, Uuid, Vault};
+use std::collections::HashMap;
 use std::error::Error;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
@@ -143,10 +151,54 @@ fn demo_vault(site: &str) -> Vault {
     vault
 }
 
+/// The entries of `FOLDER/demo.json`; none without that file (E7-S7g).
+fn demo_entries(folder: &Path) -> Result<Vec<Entry>> {
+    let Ok(file) = std::fs::read(folder.join("demo.json")) else {
+        return Ok(Vec::new());
+    };
+    let list = json::from_slice(&file).map_err(|_| "demo.json: no JSON")?;
+    let t = now();
+    let mut entries = Vec::new();
+    for (id, demo) in (0x21u8..).zip(list.as_array().ok_or("demo.json: no list")?) {
+        let text = |key: &str| demo.get(key).and_then(Value::as_str).unwrap_or("");
+        let mut entry = Entry::new(Uuid([id; 16]), t);
+        let mut fields = vec![
+            ("Title", text("title")),
+            ("UserName", text("username")),
+            ("Password", text("password")),
+            ("URL", text("url")),
+        ];
+        if demo.get("code").and_then(Value::as_bool) == Some(true) {
+            fields.push(("TimeOtp-Secret-Base32", "JBSWY3DPEHPK3PXP"));
+        }
+        for (name, value) in fields {
+            let field = Field {
+                value: SecretString::new(value.into()),
+                protected: name == "Password",
+            };
+            entry.set_field(name.into(), field);
+        }
+        let hosts = demo.get("allow").and_then(Value::as_array);
+        let hosts = hosts.into_iter().flatten().filter_map(Value::as_str);
+        let hosts: Vec<String> = hosts.map(String::from).collect();
+        if !hosts.is_empty() {
+            let mut lists = Lists::default();
+            lists.add(&hosts, true);
+            lists.write(&mut entry, t);
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// What the next request of one type gets (E7-S7g): `Some(n)`: the error `n`;
+/// `None`: it waits until `go`.
+type Script = Arc<Mutex<HashMap<String, Option<u8>>>>;
+
 /// The vault side, with each request written to standard output (the
 /// test's request log): its type, the URLs it names and the identity the
 /// session proved. Demo data only.
-struct Logged(VaultSide);
+struct Logged(VaultSide, Script, Arc<AtomicU64>);
 
 impl SharedHandler for Logged {
     fn handle(&self, r: &Request<'_>) -> std::result::Result<Map, u8> {
@@ -155,13 +207,29 @@ impl SharedHandler for Logged {
             .identity
             .map(|k| base64::encode(Form::Padded, k))
             .unwrap_or_default();
+        let form = match field("form_url") {
+            "" => String::new(),
+            url => format!(" form_url={url}"),
+        };
         say(&format!(
-            "request {} url={} top_url={} identity={identity}",
+            "request {} url={} top_url={} identity={identity}{form}",
             r.kind,
             field("url"),
             field("top_url")
         ));
-        let result = self.0.handle(r);
+        let step = self.1.lock().ok().and_then(|mut s| s.remove(&*r.kind));
+        let result = match step {
+            Some(Some(n)) => Err(n),
+            Some(None) => {
+                let gone = self.2.load(Ordering::SeqCst);
+                say(&format!("waiting {}", r.kind));
+                while self.2.load(Ordering::SeqCst) == gone {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.0.handle(r)
+            }
+            None => self.0.handle(r),
+        };
         match &result {
             Ok(_) => say(&format!("reply {} ok", r.kind)),
             Err(n) => say(&format!("reply {} error {n}", r.kind)),
@@ -199,12 +267,19 @@ fn run(folder: &str, site: &str) -> Result<()> {
         stopped.get().copied().unwrap_or_else(Instant::now)
             + Duration::from_secs(ahead.load(Ordering::SeqCst))
     });
+    let mut vault = demo_vault(site);
+    let entries = demo_entries(folder)?;
+    if !entries.is_empty() {
+        vault.root.entries = entries;
+    }
+    let (script, gone) = (Script::default(), Arc::new(AtomicU64::new(0)));
     let demo = Arc::new(Demo {
-        vault: Mutex::new(demo_vault(site)),
+        vault: Mutex::new(vault),
         unlocked: AtomicBool::new(true),
     });
     let prompts = Arc::new(Prompts::new(clock.clone(), Box::new(|| {})));
-    let handler = Arc::new(Logged(VaultSide::new(demo.clone(), prompts.clone())));
+    let side = VaultSide::new(demo.clone(), prompts.clone());
+    let handler = Arc::new(Logged(side, script.clone(), gone.clone()));
     let bridge = Arc::new(Mutex::new(Bridge::shared(
         env!("CARGO_PKG_VERSION"),
         handler,
@@ -300,6 +375,20 @@ fn run(folder: &str, site: &str) -> Result<()> {
             ["hold"] => {
                 let _ = held.set(Instant::now());
                 say("held");
+            }
+            ["answer", kind, error] => {
+                let step = (String::from(*kind), Some(error.parse()?));
+                script.lock().map_err(|_| "script")?.extend([step]);
+                say(&format!("answers {kind} {error}"));
+            }
+            ["wait", kind] => {
+                let step = (String::from(*kind), None);
+                script.lock().map_err(|_| "script")?.extend([step]);
+                say(&format!("holds {kind}"));
+            }
+            ["go"] => {
+                gone.fetch_add(1, Ordering::SeqCst);
+                say("gone");
             }
             _ => say(&format!("unknown {line}")),
         }

@@ -37,7 +37,10 @@ the background makes it on the shipped path, and the tests only read its record 
 SafariParity: the three frames from fed demo states, light and dark, against the same frames of
 design/option-a/mockup.html in the same WKWebView, as test_popup.PopupParity does in Chrome (items 3, 4, 5
 and 7 of BUILD-AND-VERIFY.md; item 7 from the DOM only: WebKit has no DevTools accessibility tree here).
-Images and the table go to $LARSAL_PARITY_DIR when set, else to the run's folder.
+Images and the table go to $LARSAL_PARITY_DIR when set, else to the run's folder. E7-S7g: WebKit has no
+Intersection Observer version 2, so it shows no in-page frame and no mark (R3-2): the test of that, with the fills
+the popup's Fill and the keyboard command send, and the two in-page frames' parity, each frame page drawn by itself
+at the mockup's own box, light and dark; the content scripts on real pages are proven in Chromium (test_fill.py).
 
 No window is ever ordered front, focus never moves, no network beyond 127.0.0.1, nothing outside /tmp but
 the parity folder (AGENTS.md rules 5, 7, 10, 11); Safari itself is never started.
@@ -66,6 +69,7 @@ import build  # noqa: E402
 import driver  # noqa: E402
 import test_extension as ext  # noqa: E402
 import test_popup as popup_tests  # noqa: E402  (its "fed-state" seam, SPEC, COMPARE, CONTROLS and FED)
+import test_fill as fill_tests  # noqa: E402  (its "fed-frame" seam, the in-page frames' parity and WAYS)
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 # The app extension's sources; a mutant run names a private copy of the folder (the test seam of the mutants).
@@ -189,6 +193,7 @@ SHIM = r"""(() => {
         });
       },
       connectNative() { throw new Error('Safari has no connectNative'); },
+      onInstalled: event(new Set()),
     },
     storage: { local: {
       get: async (keys) => {
@@ -197,11 +202,15 @@ SHIM = r"""(() => {
         return into(window, Object.fromEntries(names.filter((n) => n in all).map((n) => [n, all[n]])));
       },
       set: async (items) => { Object.assign(bus.storage, JSON.parse(JSON.stringify(items))); },
-    } },
+    }, onChanged: event(new Set()) },
     i18n: { getMessage, getUILanguage: () => 'en' },
-    commands: { getAll: async () => [] },
-    action: { setBadgeText: async (d) => { bus.badge.push(JSON.parse(JSON.stringify(d))); } },
-    tabs: { create: async (p) => { bus.tabs.push(JSON.parse(JSON.stringify(p))); return {}; }, query: async () => [] },
+    commands: { getAll: async () => [], onCommand: event(new Set()) },
+    action: { setBadgeText: async (d) => { bus.badge.push(JSON.parse(JSON.stringify(d))); }, getBadgeText: async () => '',
+              openPopup: async () => {} },
+    tabs: { create: async (p) => { bus.tabs.push(JSON.parse(JSON.stringify(p))); return {}; }, query: async () => [],
+            get: async () => ({}), sendMessage: async () => undefined, onActivated: event(new Set()),
+            onRemoved: event(new Set()), onUpdated: event(new Set()) },
+    scripting: { executeScript: async () => [] },
   };
   Object.defineProperty(window, 'browser', { value: api, configurable: true, writable: true });
   Object.defineProperty(window, 'chrome', { value: api, configurable: true, writable: true });
@@ -449,7 +458,8 @@ class Harness:
             raise driver.DriverError("window guard did not start: %r" % ready)
         self.front_before, self.hits = int(ready[1]), []
         driver.RUN_PIDS.add(self.guard.pid)
-        threading.Thread(target=self._guard, daemon=True).start()
+        self.reader = threading.Thread(target=self._guard, daemon=True)
+        self.reader.start()
         env = {"HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": os.path.join(folder, "tmp"),
                "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "LARSAL_TEST_INSTANCE_DIR": instance}
         profile = harness_profile((folder, instance), pages is not None)
@@ -516,12 +526,16 @@ class Harness:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(10)
+        self.process.stdin.close()
+        self.process.stdout.close()  # F-1160
         self.stderr.close()
         with open(self.stderr.name) as f:  # WebKit names the keychain when it asks it (its WebCrypto master key)
             if "eychain" in f.read():
                 raise driver.DriverError("STOP: the harness asked the keychain: see %s" % self.stderr.name)
         self.guard.stdin.close()
         self.guard.wait(10)
+        self.reader.join(10)  # the guard's last line, its "done"
+        self.guard.stdout.close()  # F-1160
         if self.hits:
             raise driver.OwnerFilesChanged("STOP (rule 10): the window guard saw %s" % self.hits)
         after = getattr(self, "front_after", None)
@@ -632,8 +646,9 @@ class HandlerChecks(unittest.TestCase):
     def test_one_frame_each_way_byte_for_byte(self):
         # INT-01.13, INT-01.2: the message's text as one frame, its exact UTF-8 bytes; the reply frame's bytes
         # back as the request's reply, unchanged (odd spacing, key order, escapes and characters past the BMP).
-        sent = '{ "type" :"hello","v" : 1,  "browser":"Safari", "x":"\\u00e9\u00e9 \u2028 \U0001F600 \\" " }'
-        reply = '{"type":"hello" ,"sid":"AAAA",  "v":1, "y":"\u00e9\\u00e9 \U0001F600"}'.encode()
+        # F-1159 (m10, m13): the spaces and line ends around the object too.
+        sent = ' \n{ "type" :"hello","v" : 1,  "browser":"Safari", "x":"\\u00e9\u00e9 \u2028 \U0001F600 \\" " }\r\n '
+        reply = '\t {"type":"hello" ,"sid":"AAAA",  "v":1, "y":"\u00e9\\u00e9 \U0001F600"} \n '.encode()
         self.bridge = Bridge(self.group, lambda n, body: frame(reply))
         got = self.harness.handle(sent)
         self.assertEqual(got, reply.decode())
@@ -746,6 +761,15 @@ class HandlerChecks(unittest.TestCase):
         start = time.monotonic()
         self.assertEqual(self.harness.handle('{"type":"box"}'), '{"type":"box","late":true}')
         self.assertGreaterEqual(time.monotonic() - start, 2)
+
+    def test_f_1159_a_reply_after_6_s_is_relayed(self):
+        # F-1159 (m11), INT-01.13: no poll of the reply wait is shorter than the wait itself: a reply that takes
+        # longer than 5 s (Larsal's dialogs do) still comes through.
+        def late(n, got):
+            time.sleep(6)
+            return frame(b'{"type":"box","late":true}')
+        self.bridge = Bridge(self.group, late)
+        self.assertEqual(self.harness.handle('{"type":"box"}'), '{"type":"box","late":true}')
 
     def test_r2_3_a_launch_not_started_by_a_test_answers_44_or_45_by_the_running_app(self):
         # R2-3 (C1-03), INT-01.5, INT-01.13: the launch Safari makes (no LARSAL_TEST_INSTANCE_DIR). Its group
@@ -944,6 +968,10 @@ class HandlerSource(unittest.TestCase):
         # the reply wait until that deadline. Nothing else names the constant.
         code = "\n".join(line.strip() for line in self.lines(HANDLER))
         self.assertEqual(re.findall(r"static let replyWait = (\S+)", code), ["600_000"])
+        # F-1159 (h05), INT-01.5: one try to reach Larsal waits 1 s, and nothing but `open` uses that constant.
+        self.assertEqual(re.findall(r"static let connectWait = (\S+)", code), ["1_000"])
+        self.assertEqual(re.findall(r".*\bconnectWait\b.*", code)[1:], [
+            "&& wait(link, POLLOUT, until: now() + UInt64(connectWait) * 1_000_000) && failure(link) == 0))"])
         self.assertEqual(re.findall(r"\breplyWait\b", code), ["replyWait"] * 2)
         relay = code[code.index("static func relay("):code.index("static func unreachable(")]
         self.assertEqual(re.findall(r"let deadline = .*", relay),
@@ -958,7 +986,10 @@ class HandlerSource(unittest.TestCase):
         # only through BrowserLaunch (R2-2): no Signing.container, Signing.groupFolder or containerURL of its own.
         with open(os.path.join(ROOT, "macos", "Larsal", "AppDelegateLaunch.swift")) as f:
             launch = "\n".join(re.sub(r"//.*", "", line) for line in f.read().splitlines())
-        self.assertEqual(re.findall(r"\bSigning\.(?:container|groupFolder)\b|containerURL", launch), [])
+        ways = r"\bSigning\b|containerURL"  # F-1160: the type in any form (`let signing = Signing.self`, a typealias)
+        self.assertEqual(re.findall(ways, launch), [])
+        for way in ("let signing = Signing.self", "typealias S = Signing", "Signing.groupFolder(team: t)"):
+            self.assertEqual(re.findall(ways, way), ["Signing"], way)
         self.assertIn("BrowserLaunch.browsers(settings: settings)", launch)
         # C1R2-05: the bundle ids the handler's running-app lookup asks for (INT-01.5), Debug and Release, are the
         # Larsal target's PRODUCT_BUNDLE_IDENTIFIER in the project, read (no Release build, F-1109).
@@ -1001,6 +1032,9 @@ class SafariPackage(unittest.TestCase):
         with open(os.path.join(build.HERE, "idkey.js"), "rb") as f:
             source = f.read()
         self.assertEqual((source.count(b"const WRAPPED = false;"), source.count(b"WRAPPED = true")), (1, 0))
+        # F-1159 (k12): and nothing beside it looks at the browser: its code names no object that tells one.
+        code = re.sub(rb"(?m)//.*$|/\*.*?\*/", b"", source)
+        self.assertEqual(re.findall(rb"(?i)navigator|useragent|globalThis|window|safari|chrome|browser", code), [])
         chrome = self.files(build.build("chrome", os.path.join(self.folder, "chrome")))
         safari = self.files(build.build("safari", os.path.join(self.folder, "safari")))
         self.assertEqual(chrome["idkey.js"], source)
@@ -1033,7 +1067,8 @@ class SafariPackage(unittest.TestCase):
         """What a content security policy lets script do beyond the package's own files: each source but 'self'
         or 'none' (a host, a scheme, *, 'unsafe-eval', 'wasm-unsafe-eval', 'unsafe-inline', a nonce or a hash)
         in a directive that governs script or plugins (script-src, else default-src; script-src-elem,
-        script-src-attr, worker-src, object-src), and "no script-src" when nothing governs script."""
+        script-src-attr, worker-src, child-src, which governs a worker where worker-src is absent (F-1158), object-src),
+        and "no script-src" when nothing governs script."""
         directives = {}
         for part in policy.split(";"):
             words = part.split()
@@ -1041,7 +1076,7 @@ class SafariPackage(unittest.TestCase):
                 directives.setdefault(words[0].lower(), words[1:])
         script = "script-src" if "script-src" in directives else "default-src"
         found = [] if script in directives else ["no script-src"]
-        for name in (script, "script-src-elem", "script-src-attr", "worker-src", "object-src"):
+        for name in (script, "script-src-elem", "script-src-attr", "worker-src", "child-src", "object-src"):
             found += ["%s %s" % (name, w) for w in directives.get(name, []) if w.lower() not in ("'self'", "'none'")]
         return found
 
@@ -1060,7 +1095,8 @@ class SafariPackage(unittest.TestCase):
                     "script-src 'self' 'sha256-AA='",
                     "object-src 'self'", "default-src *", "script-src 'self'; script-src-elem data:",
                     "script-src 'self'; script-src-attr 'unsafe-inline'", "script-src 'self'; worker-src blob:",
-                    "script-src 'self'; object-src https://x.test"):
+                    "script-src 'self'; object-src https://x.test",
+                    "script-src 'self'; object-src 'self'; child-src 'self' blob:"):
             self.assertNotEqual(self.lets_in(bad), [], bad)
         self.assertEqual(self.lets_in("script-src 'self'; object-src 'self'"), [])
 
@@ -1417,7 +1453,7 @@ class SafariParity(unittest.TestCase):
         os.makedirs(os.path.join(cls.instance, "group"), 0o700)
         # E7-S7f: the copy recorder too, so no click here could reach the pasteboard (AGENTS.md rule 10);
         # SafariRoute keeps the package exactly as build.py ships it (R2-1).
-        cls.pages = Pages(safari_package(cls.folder, "copy-recorder", *popup_tests.FED_SEAMS,
+        cls.pages = Pages(safari_package(cls.folder, "copy-recorder", "fed-frame", *popup_tests.FED_SEAMS,
                                          *popup_tests.OPTIONS_SEAMS))
         cls.addClassCleanup(cls.pages.close)
         os.makedirs(os.path.join(cls.folder, "bin"))
@@ -1426,6 +1462,7 @@ class SafariParity(unittest.TestCase):
         cls.addClassCleanup(cls.harness.close)
         cls.rows = []
         cls.ring_rows = []
+        cls.in_page = []
 
     @classmethod
     def tearDownClass(cls):
@@ -1463,6 +1500,8 @@ class SafariParity(unittest.TestCase):
                     "taken out of the mockup's frame first. No copy runs here (the copy recorder is in the package "
                     "all the same).\n\n"
                     + "\n".join(rows) + "\n")
+        fill_tests.table(cls.out, cls.in_page, "In an offscreen WKWebView (macOS's WebKit, the engine Safari uses), pictures "
+                                               "in device pixels.", host=False)
 
     def rings(self, root, frame="main"):
         """R2-7: the focus ring of each control under `root` (RINGS); the page has at least one :focus-visible rule."""
@@ -1768,6 +1807,162 @@ class SafariParity(unittest.TestCase):
 
     def test_extension_options_dark(self):
         self.compare_options(True)
+
+    # ---- E7-S7g: no in-page frame in WebKit (R3-2), and the in-page frames' parity ----
+
+    def host_scripts(self):
+        """The package's own field and host scripts, for the page that the test's next `eval` runs in."""
+        text = ""
+        for name in ("content/fields.js", "content/host.js"):
+            with open(os.path.join(self.pages.package, name)) as f:
+                text += f.read() + "\n"
+        return text + "globalThis.larsalHost = larsalHost;\n"
+
+    def compare_in_page(self, frame, dark):
+        # R3-2: WebKit shows no in-page frame (the test below), so the parity here is the frame page's own, drawn by
+        # itself: in an iframe the test lays at the mockup's own box, its place and its width, over the mockup's page
+        # with the mockup's box hidden (test_fill.judge with host False: content/host.js's shadow and marks are drawn in
+        # Chromium alone, test_fill.FrameParity).
+        title, name, fed = fill_tests.IN_PAGE[frame]
+        theme, path, box = "dark" if dark else "light", "/frames/%s.html" % name, "document.getElementById('frame')"
+        h = self.harness
+        h.call("appearance", dark=dark)
+        self.mockup_frame(title, dark, at=popup_tests.T0, words=())
+        theirs = h.eval("return " + popup_tests.SPEC_READY % ", ".join([fill_tests.XI] * 3))
+        locked = h.eval("return " + fill_tests.LOCKED)
+        logos = h.eval("return " + popup_tests.LOGOS % fill_tests.XI)
+        their_rings = self.rings(fill_tests.XI)
+        rect, scale = locked["box"], h.eval("return devicePixelRatio")
+        b = self.shot(rect, os.path.join(self.out, "%s-%s-mockup.png" % (frame, theme)))
+        self.assertEqual(h.eval("%s.style.visibility = 'hidden'; const f = window.own = document.createElement('iframe'); "
+                                "f.style.cssText = 'position:fixed;left:%fpx;top:%fpx;width:%fpx;height:0;border:0;"
+                                "color-scheme:light dark'; f.src = %s; document.body.append(f); return 1" % (
+                                    fill_tests.XI, rect[0], rect[1], rect[2], json.dumps(path + "#" + "0" * 32))), 1)
+
+        def there():
+            try:
+                return h.eval("return document.readyState === 'complete'", path)
+            except AssertionError:
+                return False  # the frame page has not started
+        self.assertTrue(ext.wait_for(there, 10))
+        compare = lambda a, masks: h.eval("return " + popup_tests.COMPARE_MASKED % {  # noqa: E731
+            "a": json.dumps(a), "b": json.dumps(b), "scale": scale, "masks": json.dumps(masks)}, timeout=120)
+        empty = compare(self.shot(rect, os.path.join(self.folder, "empty.png")), [])
+        h.eval(fill_tests.FEED % json.dumps(fed(locked["code"])) + "return 1", path)
+        self.assertTrue(ext.wait_for(lambda: h.eval(
+            "return document.querySelectorAll('button:not([hidden])').length > 0 && "
+            "document.getElementById('head').textContent > ''", path), 10))
+        height = h.eval("await document.fonts.ready; return document.getElementById('frame').offsetHeight", path)
+        drawn = h.eval("own.style.height = '%dpx'; const r = own.getBoundingClientRect(); "
+                       "return { box: [r.x, r.y, r.width, r.height], tiles: [] }" % height)
+        drawn["radius"] = h.eval("return getComputedStyle(%s).borderTopLeftRadius" % box, path)
+        h.eval("await new Promise((r) => setTimeout(r, 400)); return 1")
+        a = self.shot(rect, os.path.join(self.out, "%s-%s-extension.png" % (frame, theme)))
+        mine = h.eval("return " + popup_tests.SPEC_READY % ", ".join([box] * 3), path)
+        names = h.eval("return " + fill_tests.NAMES, path)
+        rings = {r[0]: r[2:] for r in self.rings(box, path)}
+        got = compare(a, logos + h.eval("return " + popup_tests.LOGOS % box, path))
+        with open(os.path.join(self.out, "%s-%s-diff.png" % (frame, theme)), "wb") as f:
+            f.write(base64.b64decode(got["diff"]))
+        fill_tests.judge(self, frame, theme, got, empty, mine, theirs, drawn, locked, names, host=False)
+        self.assertEqual({r[0]: {popup_tests.BARE(k): v for k, v in rings.items()}.get(r[0]) for r in their_rings},
+                         {r[0]: r[2:] for r in their_rings}, "%s %s: focus ring" % (frame, theme))
+
+    def test_in_page_fill_menu_light(self):
+        self.compare_in_page("extension-in-page-fill-menu", False)
+
+    def test_in_page_fill_menu_dark(self):
+        self.compare_in_page("extension-in-page-fill-menu", True)
+
+    def test_in_page_one_time_code_light(self):
+        self.compare_in_page("extension-in-page-one-time-code", False)
+
+    def test_in_page_one_time_code_dark(self):
+        self.compare_in_page("extension-in-page-one-time-code", True)
+
+    def test_r3_2_webkit_shows_no_in_page_frame_or_mark_and_the_backgrounds_fill_fills(self):
+        # R3-2 (C1R2-02): WebKit has no Intersection Observer version 2 (`isVisible`), so content/host.js shows no
+        # in-page frame there, on the top page and in an iframe of the page's own origin alike: `room` is false and
+        # `show` puts nothing in the page. page.js on a page with a sign-in form and a code field, the background's
+        # stand-in saying the menu's option is on: no mark comes (no shadow root is made), the background's frame.show of
+        # a code frame shows none, and the fill and the code fill that the popup's Fill and the keyboard command send
+        # fill the page (their background part is engine-free and proven in Chromium, test_fill.py). Control: with a
+        # stand-in for version 2, the same scripts show the menu on the top page.
+        h = self.harness
+        h.call("load", url="about:blank")
+        with open(os.path.join(self.pages.package, "content/page.js")) as f:
+            scripts = self.host_scripts() + f.read()
+        got = h.eval("""
+          const bus = top.__larsalSafari, heard = [];
+          bus.frames.set(-1, { window, ports: new Set(), path: '/background', listeners: { connect: new Set(), message: new Set([
+            (m, sender, reply) => { heard.push(m.route); if (m.route !== 'fields.found') return false; reply({ menu: true }); return true; },
+          ]) } });
+          let shadows = 0;
+          const attach = Element.prototype.attachShadow;
+          Element.prototype.attachShadow = function (init) { shadows++; return attach.call(this, init); };
+          document.body.innerHTML = '<form><input id=user autocomplete=username><input id=pass type=password></form>'
+            + '<input id=code autocomplete=one-time-code>';
+          for (const el of document.querySelectorAll('input')) el.style.cssText = 'display:block;width:300px;height:32px';
+          %s
+          await new Promise((r) => setTimeout(r, 800));
+          const show = (host, field) => host.show({ url: 'about:blank', name: 'x', field, doubt: () => {}, gone: () => {} });
+          const f = document.createElement('iframe');
+          await new Promise((r) => { f.onload = r; f.srcdoc = '<input id=user style="width:300px;height:32px">'; document.body.append(f); });
+          const w = f.contentWindow;
+          if (!w.browser) w.browser = {};
+          const s = w.document.createElement('script'); s.textContent = %s; w.document.head.append(s);
+          const me = [...bus.frames].find(([k, x]) => k !== -1 && x.window === window)[1];
+          const ask = (m) => new Promise((done) => {
+            let waits = false;
+            for (const l of me.listeners.message) waits = l(m, { id: browser.runtime.id }, done) === true || waits;
+            if (!waits) setTimeout(() => done('none'), 100);
+          });
+          const origin = location.origin, last = () => document.documentElement.lastElementChild.localName;
+          const before = [larsalHost.room(), show(larsalHost, document.getElementById('user')), w.larsalHost.room(),
+                          show(w.larsalHost, w.document.getElementById('user')), heard.includes('fields.found'), shadows, last()];
+          const code = await ask({ type: 'frame.show', token: '0'.repeat(32), page: 'one-time-code', origin });
+          const filled = [await ask({ type: 'fill', origin, username: 'u', password: 'p' }),
+                          await ask({ type: 'fill.code', origin, code: '123456' })];
+          const values = ['user', 'pass', 'code'].map((id) => document.getElementById(id).value);
+          const after = [shadows, last()];
+          Object.defineProperty(IntersectionObserverEntry.prototype, 'isVisible', { get: () => true, configurable: true });
+          const control = [larsalHost.room(), show(larsalHost, document.getElementById('user')),
+                           document.documentElement.lastElementChild.matches('div[popover]')];
+          larsalHost.hide();
+          return { before, code, filled, values, after, control };""" % (scripts, json.dumps(self.host_scripts())))
+        self.assertEqual(got, {"before": [False, False, False, False, True, 0, "body"], "code": {"shown": False},
+                               "filled": [{"filled": True, "codes": 1}, {"filled": True, "codes": 1}],
+                               "values": ["u", "p", "123456"], "after": [0, "body"], "control": [True, True, True]})
+
+    def test_r2_7h_the_content_script_takes_no_message_from_a_sender_in_a_tab(self):
+        # C1's F4 (h), INT-11.12: page.js takes a message only from the extension's own background, so a sender in a
+        # tab (a page of the extension in a tab, where the browser names that tab) fills nothing; the background's own
+        # fill is taken (the control). The stand-in gives page.js the sender as the test names it: Chromium names no
+        # tab for a message sent to a tab, so there the rule has nothing to tell apart (proposed-findings.md).
+        h = self.harness
+        h.call("load", url="about:blank")
+        with open(os.path.join(self.pages.package, "content/page.js")) as f:
+            scripts = self.host_scripts() + f.read()
+        got = h.eval("""
+          for (const [id, type] of [['user', 'text'], ['pass', 'password']]) {
+            const el = document.createElement('input');
+            Object.assign(el, { id, type });
+            el.style.cssText = 'display:block;width:300px;height:32px';
+            document.body.append(el);
+          }
+          %s
+          const me = [...top.__larsalSafari.frames.values()].find((f) => f.window === window);
+          const fill = { type: 'fill', origin: location.origin, username: 'u', password: 'p' };
+          const ask = (sender) => new Promise((done) => {
+            let waits = false;
+            for (const l of me.listeners.message) waits = l(fill, sender, done) === true || waits;
+            if (!waits) setTimeout(() => done('none'), 100);
+          });
+          const values = () => ['user', 'pass'].map((id) => document.getElementById(id).value);
+          const tab = await ask({ id: browser.runtime.id, tab: { id: 1 }, url: browser.runtime.getURL('options/options.html') });
+          const before = values();
+          return [tab, before, await ask({ id: browser.runtime.id }), values()];""" % scripts)
+        self.assertEqual(got, ["none", ["", ""], {"filled": True, "codes": 0}, ["u", "p"]])
 
     def test_r3_4_the_vaults_line_shows_names_holding_replacement_patterns_exactly(self):
         # R3-4 (C1R2-4; Checker 1's probe test_zz_w_r2_2_vault_names), MI11-89, as test_popup.py's test of this name:

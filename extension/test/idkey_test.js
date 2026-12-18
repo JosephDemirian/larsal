@@ -6,7 +6,7 @@
 //     /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc -m <package>/test/idkey_test.js
 //
 // It prints "scheme pair" (the card's CryptoKeyPair) or "scheme wrapped" (the Safari package), one line
-// per check, and "idkey: all passed" (exit 0), or throws at the end naming each failed check (exit 3).
+// per check, and "idkey: all passed" (exit 0), or throws at the end naming each failed check (exit 3, F-1160).
 // The pair checks are the base's idkey.js behaviour, call for call, but for a record of the other shape.
 
 const calls = [];
@@ -97,6 +97,7 @@ globalThis.indexedDB = {
 };
 
 const failed = [];
+const NAMES = Object.getOwnPropertyNames(globalThis); // the module may add none (F-1159, k01)
 let identification;
 async function check(name, body) {
   calls.length = 0;
@@ -183,7 +184,8 @@ async function main() {
       const record = store.get('identification');
       // The made private key is in no record, never exported; the record's one key is the non-extractable wrap.
       eq([...reach(record)].filter((o) => o.fake).map((o) => [o.fake, o.extractable]), [['AES-GCM', false]]);
-      eq([record.iv.length, record.public.length, record.wrapped.byteLength], [12, 32, 64]);
+      eq([record.iv.join(), record.public.length, record.wrapped.byteLength], [Array(12).fill(9).join(), 32, 64]); // k02
+      eq(Object.getOwnPropertyNames(globalThis).filter((n) => !NAMES.includes(n)), []);
       eq([got.privateKey.fake, got.privateKey.extractable, got.publicKey.fake], ['unwrapped private', false,
         'imported public']);
     });
@@ -213,4 +215,4 @@ async function main() {
   print('idkey: all passed');
 }
 
-main().catch((e) => print(`FAIL ${e}`));
+await main();

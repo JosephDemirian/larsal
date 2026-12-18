@@ -95,6 +95,14 @@ export function spaced(code) {
   return text.length > 4 ? `${text.slice(0, half)}\u2009${text.slice(half)}` : text;
 }
 
+/** Option A's letter tile for an entry with no brand mark: its hue (0 to 359) and its letter. */
+export function letter(title) {
+  const text = String(title ?? '');
+  let hue = 0;
+  for (const c of text) hue = (hue * 31 + c.charCodeAt(0)) % 360;
+  return [hue, [...text][0] ?? ''];
+}
+
 /**
  * A value cut into runs for Option A's colours (`.pw .d` and `.pw .s`, as the locked frame draws a value): each
  * digit "d" and each other sign "s" alone, letters and white space together ""; each run [class, text].

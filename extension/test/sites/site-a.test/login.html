@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>site-a.test sign-in</title>
+<style>
+  body { margin: 20px; font: 14px/20px sans-serif; }
+  label { display: block; width: 320px; margin-bottom: 14px; }
+  input { display: block; box-sizing: border-box; width: 320px; height: 34px; }
+</style>
+<!-- A plain sign-in form (E7-S7g). It records what a page sees of a fill, and no page load follows its submit. -->
+<form id="form" action="/welcome">
+  <label>User name <input id="user" name="user" autocomplete="username"></label>
+  <label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label>
+  <button>Sign in</button>
+</form>
+<p id="text">Text of the page.</p>
+<script>
+  window.seen = [];
+  window.submits = 0;
+  for (const type of ['input', 'change']) {
+    addEventListener(type, (e) => seen.push([type, e.target.id, e.isTrusted]), true);
+  }
+  document.getElementById('form').addEventListener('submit', (e) => { submits++; e.preventDefault(); });
+</script>

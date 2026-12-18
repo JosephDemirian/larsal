@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title></title>
+<link rel="stylesheet" href="../popup/popup.css">
+<link rel="stylesheet" href="frame.css">
+<script type="module" src="one-time-code.js"></script>
+</head>
+<!-- Option A's frame extension-in-page-one-time-code (INT-11.32; story E7-S7g), shown by content/host.js in an iframe
+     inside a closed shadow root: one entry's code. Its words come from the messages file, as in fill-menu.html. -->
+<body>
+<div class="xi" id="frame">
+  <div class="xih"><span class="tile teal"><i class="ph-fill ph-keyhole" aria-hidden="true"></i></span><span id="head" data-msg="MI11_51"></span></div>
+  <p class="help bad failed" id="failed" role="alert" hidden></p>
+  <button class="xr on" id="pick" hidden><span class="logo letter" id="logo" aria-hidden="true"></span><span class="who"><b class="code num" id="code"></b><small id="entry"></small></span><span class="k num" id="secs"></span></button>
+</div>
+</body>
+</html>

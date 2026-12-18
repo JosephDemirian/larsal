@@ -46,6 +46,9 @@ LARSAL = os.path.join(TARGET, "debug", "examples", "test_larsal")
 JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
 CARD = os.path.join(os.path.dirname(EXTENSION), "spec", "integrations", "INT-11-browser-extension.md")
 BINARY = (".woff2",)  # the fonts: no text to search
+# E7-S7g: the content scripts in the manifest's order, and the in-page frames.
+CONTENT = ["content/fields.js", "content/host.js", "content/page.js"]
+FRAMES = ["frames/fill-menu.html", "frames/one-time-code.html"]
 
 # INT-11.1 and its test T01: what no file of a package may hold.
 BANNED = (
@@ -389,7 +392,7 @@ def test_package(folder, *seams, test_page=True):
     pkg = package(folder, dev=True)
     if test_page:
         shutil.copyfile(os.path.join(HERE, "page", "options.html"), os.path.join(pkg, "options", "options.html"))
-        os.makedirs(os.path.join(pkg, "frames"))
+        os.makedirs(os.path.join(pkg, "frames"), exist_ok=True)
         shutil.copyfile(os.path.join(HERE, "page", "options.html"), os.path.join(pkg, "frames", "probe.html"))
     for name in ("copy-recorder",) + seams:
         file, old, new = SEAMS[name]
@@ -433,8 +436,12 @@ class PackageChecks(unittest.TestCase):
         self.assertEqual(m["permissions"], ["nativeMessaging", "storage", "activeTab", "scripting"])
         self.assertEqual(m["host_permissions"], ["http://*/*", "https://*/*"])
         for absent in ("optional_permissions", "optional_host_permissions", "externally_connectable", "key",
-                       "content_scripts", "sandbox", "update_url"):
+                       "sandbox", "update_url"):
             self.assertNotIn(absent, m)
+        # E7-S7g, INT-11.3: classic files in a fixed order, at document_start, in every http and https frame, in the
+        # browser's isolated world (no "world": "MAIN"); about:blank frames get none (T35).
+        self.assertEqual(m["content_scripts"], [{
+            "matches": ["http://*/*", "https://*/*"], "js": list(CONTENT), "run_at": "document_start", "all_frames": True}])
         self.assertEqual((m["manifest_version"], m["name"], m["default_locale"]), (3, "Larsal", "en"))
         self.assertEqual(m["version"], build.larsal_version())
         self.assertEqual(m["minimum_chrome_version"], "133")
@@ -460,6 +467,7 @@ class PackageChecks(unittest.TestCase):
         # The service worker and the popup, and every file they load: modules they import, the popup's
         # script and stylesheet, the stylesheet's fonts; words.txt, which the background reads (INT-11.39).
         used, todo = set(), ["background.js", "popup/popup.html", "options/options.html"]
+        todo += CONTENT + FRAMES  # E7-S7g: the manifest's content scripts, and the frame pages content/page.js shows
         while todo:
             name = todo.pop()
             used.add(name)
@@ -468,7 +476,7 @@ class PackageChecks(unittest.TestCase):
             with open(os.path.join(EXTENSION, name)) as f:
                 text = f.read()
             found = re.findall(r"^import .* from '(\.\.?/[\w./]+)';$", text, re.M)
-            found += re.findall(r'<(?:script|link)\b[^>]*\b(?:src|href)="([\w./]+)"', text)
+            found += re.findall(r'<(?:script|link)\b[^>]*\b(?:src|href)="([\w./-]+)"', text)
             found += re.findall(r'url\("([\w./-]+)"\)', text)
             for ref in found:
                 ref = os.path.normpath(os.path.join(os.path.dirname(name), ref))
@@ -585,6 +593,32 @@ class PackageChecks(unittest.TestCase):
                      "el.setHTMLUnsafe(x)", "el.setAttribute('title', x)", "el.textContent += x"):
             self.assertNotEqual(writers(text), [], text)  # the search sees each other way in
 
+    def test_the_in_page_frames_take_every_word_from_a_message_and_no_content_script_writes_text(self):
+        # E7-S7g; INT-11.1, INT-11.15, INT-11.22, ruling (4): the two frame pages hold no text but the key mark; their
+        # scripts set text only with textContent, aria-label and the title; content scripts (and the background's
+        # module) set no text at all: the page's document gets elements, styles, the iframe's URL and its name.
+        with open(os.path.join(EXTENSION, "_locales", "en", "messages.json")) as f:
+            messages = json.load(f)
+        code = {}
+        for name in CONTENT + ["menu.js", "frames/frame.js"] + [n.replace(".html", ".js") for n in FRAMES]:
+            with open(os.path.join(EXTENSION, name)) as f:
+                code[name] = f.read()
+            self.assertEqual(writers(code[name]), [], name)
+            said = set(re.findall(r"(?:say|getMessage)\('(\w+)'|: '(MI11_\w+)'", code[name]))
+            self.assertEqual(sorted(set(filter(None, sum(said, ()))) - set(messages)), [], name)
+        for name in CONTENT:
+            self.assertNotIn("textContent", code[name], name)
+            self.assertIn("var larsal", code[name], name)  # one global each, kept when the file runs twice (INT-11.3)
+        self.assertEqual(["frames/%s.html" % n for n in re.findall(r"'([\w-]+)': 'MI11_", code["content/page.js"])], FRAMES)
+        for name, texts in zip(FRAMES, ([("span", "\u23ce")], [])):
+            self.assertEqual(popup_text(os.path.join(EXTENSION, name)), texts, name)
+            with open(os.path.join(EXTENSION, name)) as f:
+                page = f.read()
+            script = os.path.basename(name).replace(".html", ".js")
+            self.assertEqual(re.findall(r"<script[^>]*>", page), ['<script type="module" src="%s">' % script])
+            self.assertEqual(re.findall(r"\son\w+=|\sstyle=", page), [])
+            self.assertEqual(sorted(set(re.findall(r'data-(?:msg|label)="(\w+)"', page)) - set(messages)), [])
+
     def test_each_message_is_int_11s_text_under_its_id(self):
         # INT-11.22: a message's name is its MI11 id with "_" for "-" and the space; its text is the card's,
         # with each placeholder a substitution ($NAME$ for the card's ‹name›).
@@ -684,6 +718,7 @@ class Larsal:
             except subprocess.TimeoutExpired:
                 os.kill(self.process.pid, signal.SIGKILL)
                 self.process.wait(10)
+        self.process.stdin.close()  # F-1160: also after it ended by itself
         self.process.stdout.close()
 
 
@@ -895,7 +930,8 @@ class ChromeWithLarsal(unittest.TestCase):
         # a web page's URL and the fields each takes, so a row that took the sender would ask Larsal.
         for route in ("popup.status", "popup.connect", "popup.cancel", "popup.unlock", "options.status",
                       "popup.matches", "popup.recent", "popup.search", "popup.get", "popup.code", "popup.generate",
-                      "popup.lock", "options.disconnect", "no.such.route"):
+                      "popup.lock", "options.disconnect", "no.such.route",
+                      "popup.fill"):  # E7-S7g's row of the popup
             mark = self.larsal.mark()
             body = json.dumps({"route": route, "url": self.site, "origin": "chrome-extension://" + self.id,
                                "text": "a", "vault": "v", "id": "i", "kind": "passphrase"})

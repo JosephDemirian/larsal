@@ -18,7 +18,7 @@
 // isolated, without its direction controls (state.js isolated(), R4-3).
 
 import { target } from '../target.js';
-import { choose, coded, countdown, entries, failure, isolated, quality, runs, spaced, strength, view } from './state.js';
+import { choose, coded, countdown, entries, failure, isolated, letter, quality, runs, spaced, strength, view } from './state.js';
 
 globalThis.browser ??= chrome;
 
@@ -67,6 +67,7 @@ let searches = 0; // the newest search
 let gens = 0; // the newest generated value
 let opened = 0; // the entry frame's number: leave() moves it, and an older logins.get reply is dropped (R4-2)
 let searching = null; // the search's timer (INT-11.29)
+let want = null; // E7-S7g: the view an in-page frame or a key command asked for (INT-11.31, INT-11.41)
 
 /** The state reply of the background, with `last_app_version` (INT-11.24's MI11-04). */
 async function read() {
@@ -102,6 +103,8 @@ function show(frame) {
 
 function draw(state) {
   const view = choose(state);
+  if (state.covered) $('covered').hidden = false; // INT-11.18: the background says so once; it stays while this popup is open
+  want = state.view ?? want;
   if (view.frame === 'again') return void refresh();
   if (view.frame !== 'locked') unlockRefused = false;
   const was = document.body.dataset.shown;
@@ -175,6 +178,7 @@ function drop() {
   codes.clear();
   generated = null;
   clearTimeout(searching);
+  loads++; // C2R4-1: a reply still on its way after a lock draws nothing
 }
 
 /**
@@ -199,7 +203,10 @@ function ready(view, first) {
   $('lock').setAttribute('aria-label', say('MI11_22', isolated(view.vault)));
   $('text').placeholder = say('MI11_23', isolated(view.vault));
   shown.vault = view.vault;
+  if (want === 'generator') ui.tab = 'gen';
   pick();
+  if (want === 'search') $('text').focus();
+  want = null;
   if (first) load();
 }
 
@@ -266,7 +273,7 @@ function drawMatches() {
   $('for-part').hidden = codesOnly || !found?.length;
   $('none').hidden = codesOnly || !page || !found || found.length > 0;
   $('none').textContent = say('MI11_72', host);
-  list($('found'), found ?? [], (e, i) => [fillButton(i === 0), copyButton('password', e)], 0);
+  list($('found'), found ?? [], (e, i) => [fillButton(i === 0, e), copyButton('password', e)], 0);
   clear($('codes'));
   for (const e of coded(found ?? [])) $('codes').appendChild(codeSection(e));
   $('recent-part').hidden = codesOnly || !shown.recent?.length;
@@ -301,17 +308,29 @@ function clone(id) {
 
 /** Option A's letter tile for an entry with no brand mark (Larsal sends no icon, INT-02.20). */
 function tile(el, title) {
-  const text = String(title ?? '');
-  let h = 0;
-  for (const c of text) h = (h * 31 + c.charCodeAt(0)) % 360;
-  el.style.setProperty('--h', String(h));
-  el.textContent = [...text][0] ?? '';
+  const [hue, first] = letter(title);
+  el.style.setProperty('--h', String(hue));
+  el.textContent = first;
 }
 
-function fillButton(primary) {
-  const b = clone('fill'); // Fill (MI11-25): E7-S7g's content scripts fill; until then it does nothing
+function fillButton(primary, e) {
+  const b = clone('fill'); // Fill (MI11-25)
   if (primary) b.classList.add('primary');
+  b.addEventListener('click', (event) => fill(event, e, 'sign-in'));
   return b;
+}
+
+/**
+ * Fill, Fill sign-in and Fill code (INT-11.13; E7-S7g): the background asks Larsal for entry `e` and fills the page;
+ * no value passes through here. The popup closes once it is done. A page with no field for it has no words of its own
+ * in INT-11.22, so MI11-71 shows.
+ */
+async function fill(event, e, what) {
+  if (!event.isTrusted) return;
+  const reply = await send('popup.fill', { vault: e.vault, id: e.id, what });
+  if (problem(reply)) return;
+  if (reply.filled) window.close();
+  else fail(say('MI11_71'));
 }
 
 function copyButton(kind, e) {
@@ -327,6 +346,7 @@ function codeSection(e) {
   part.dataset.code = key(e);
   const b = part.querySelector('.copy');
   b.addEventListener('click', (event) => copyFrom(event, b, 'code', e));
+  part.querySelector('.fill').addEventListener('click', (event) => fill(event, e, 'code'));
   ticks(part);
   return part;
 }
@@ -371,6 +391,10 @@ function ticks(root) {
 /** INT-11.28: the entry frame for summary `e`; its fields come from logins.get, asked now. */
 function openEntry(e) {
   ui.entry = e;
+  if (codes.get(key(e))?.deadline <= Date.now()) {
+    codes.delete(key(e)); // C2R4-4: a code of an ended period never shows again, nor logins.get's copy of it
+    held = null;
+  }
   if (held?.key !== key(e)) held = null;
   revealed = false;
   pick();
@@ -586,6 +610,8 @@ $('show').addEventListener('click', async () => {
   revealed = !revealed;
   drawEntry();
 });
+$('fill-entry').addEventListener('click', (event) => ui.entry && fill(event, ui.entry, 'sign-in'));
+$('fill-code').addEventListener('click', (event) => ui.entry && fill(event, ui.entry, 'code'));
 for (const b of document.querySelectorAll('[data-view] .copy')) {
   // The entry frame's and the generator's Copy buttons: the value is held (logins.get or password.generate).
   b.addEventListener('click', (event) => copyFrom(event, b, b.dataset.copy === 'generated' ? 'generated' : b.dataset.copy, ui.entry));
