@@ -1236,7 +1236,7 @@ impl Session {
         Ok(got
             .map_err(|f| failure(f, &base))?
             .into_iter()
-            .map(|d| SyncDevice {
+            .map(|(d, _)| SyncDevice {
                 device_id: d.device_id.to_string(),
                 name: d.name,
                 added: d.added,

@@ -1685,7 +1685,7 @@ fn left_behind(a: &Mac, address: &str, old: &Account, old_client: &Arc<Mutex<Cli
     assert_eq!(kept_stop(a, address, &old.account), Some(vec![1]));
     assert!(!key_removed(old));
     let listed = old_client.lock().unwrap().devices().unwrap();
-    assert!(listed.iter().any(|d| d.device_id == old.device));
+    assert!(listed.iter().any(|(d, _)| d.device_id == old.device));
 }
 
 /// R3-7 (C1R2-08, F-990's own proof): a sign-up that fails, or whose
