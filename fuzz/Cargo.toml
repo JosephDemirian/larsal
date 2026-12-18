@@ -402,3 +402,11 @@ path = "fuzz_targets/proto_webauthn.rs"
 test = false
 doc = false
 bench = false
+
+# Credential exchange: a CXF passkey batch fed to the bounded reader, reviewed and committed (INT-04.E24.16; E24-S5).
+[[bin]]
+name = "exchange_read"
+path = "fuzz_targets/exchange_read.rs"
+test = false
+doc = false
+bench = false

@@ -38,7 +38,7 @@ enum MenuCard {
             [
                 ("Lock Personal", "⌘L"), ("Lock Everything", "⇧⌘L"), ("-", ""), ("Vault Settings…", "⇧⌘,"),
                 ("Change Credentials…", ""), ("Reports", "⇧⌘R"), ("Passkeys…", ""), ("Import Passkey…", ""),
-                ("Merge Another Vault…", ""),
+                ("Move Passkeys…", ""), ("Merge Another Vault…", ""),
             ]
         ),
         (

@@ -70,6 +70,13 @@ pub fn handler(session: Weak<Session>) -> Arc<dyn SharedHandler> {
     ))
 }
 
+/// [`handler`]'s vault side with its dialogs on `line` instead of the
+/// app's: E24-S5's sign-in seam (exchange.rs) answers its verify panel there.
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) fn handler_on(session: Weak<Session>, line: Arc<Prompts>) -> Arc<dyn SharedHandler> {
+    Arc::new(VaultSide::new(Arc::new(SessionVaults(session)), line))
+}
+
 /// Larsal's open vaults as the bridge reaches them.
 struct SessionVaults(Weak<Session>);
 
@@ -609,6 +616,18 @@ pub struct PasskeyFileLines {
     pub account: String,
 }
 
+/// INT-04.48's Import, done.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasskeyImported {
+    /// The entry's id, 32 lowercase hex digits.
+    pub entry: String,
+    /// R4-1 (c): the words that name the new entry whose user name stayed
+    /// empty (the file's account name is a placeholder or a reference, which
+    /// the browser save guard refuses, MOD-08.28; the passkey keeps it);
+    /// `None` otherwise.
+    pub held: Option<String>,
+}
+
 /// Where INT-04.48's Import puts the passkey.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum PasskeyPlace {
@@ -739,7 +758,8 @@ impl Session {
 
     /// INT-04.48's Import: the file at `path` is read and checked again,
     /// then its passkey goes into vault `vault` at `place`; one change of
-    /// the vault. Returns the entry's id.
+    /// the vault. Returns the entry's id, and the words that name it when its
+    /// user name stayed empty (R4-1 (c)).
     ///
     /// # Errors
     /// `Refused` with INT-04.47's message; `UnknownVault`, `Locked`,
@@ -749,7 +769,7 @@ impl Session {
         vault: u64,
         path: String,
         place: PasskeyPlace,
-    ) -> Result<String, LarsalError> {
+    ) -> Result<PasskeyImported, LarsalError> {
         use larsal_core::import::passkey::{self, Place};
         self.read_passkey_file(path.clone())?;
         let file = passkey::read_file(std::path::Path::new(&path))
@@ -763,13 +783,38 @@ impl Session {
             }
             PasskeyPlace::Imported => Place::Imported,
         };
-        let id = self.change(vault, |v, now| {
+        let new = !matches!(at, Place::Entry(_));
+        let (id, held) = self.change(vault, |v, now| {
+            let held = new && file.account_held(v, now);
             let id = passkey::place(v, &file, at, now).map_err(|e| crate::edit::refused(&e))?;
-            Ok((id, vec![id]))
+            let title = held.then(|| {
+                let title = crate::views::live(v)
+                    .into_iter()
+                    .find(|e| e.uuid == id)
+                    .map(|e| {
+                        let flag = v.meta.memory_protection.for_field("Title");
+                        larsal_core::health::shown_title(e, flag).to_owned()
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "The account name in this file is a placeholder or a reference, so Larsal left the user name of \u{201c}{title}\u{201d} empty. The passkey keeps the name."
+                )
+            });
+            Ok(((id, title), vec![id]))
         })?;
         session::changed();
-        Ok(larsal_browser::entry_id(id))
+        Ok(PasskeyImported {
+            entry: larsal_browser::entry_id(id),
+            held,
+        })
     }
+}
+
+/// APP-06.31's check of a typed password for vault `id`, as the verify
+/// panel's (credential exchange, E24-S5: the fresh verification for one
+/// export or import, INT-04.E24.14).
+pub(crate) fn verify_user(s: &Arc<Session>, id: u64, password: &SecretString) -> Verified {
+    SessionVaults(Arc::downgrade(s)).verify(id, password)
 }
 
 /// Tests (F-278): the bridge's door to a vault, as the bridge uses it.
@@ -1089,7 +1134,9 @@ mod tests {
             }
         );
         assert!(!unsaved(&s, v));
-        let id = s.import_passkey(v, path, PasskeyPlace::Imported).unwrap();
+        let done = s.import_passkey(v, path, PasskeyPlace::Imported).unwrap();
+        assert_eq!(done.held, None, "a plain account name");
+        let id = done.entry;
         assert!(unsaved(&s, v));
         let (title, be) = s
             .with_vault(v, |vault| {
@@ -1820,5 +1867,93 @@ mod tests {
             s.answer_browser_question(id, false);
         });
         assert_eq!(got, Outcome::Answered(Answer::Deny { remember: false }));
+    }
+
+    /// Lead ruling R4-1 (c) through the session: a file whose account name
+    /// is a reference keeps it only in the passkey; the entry's user name is
+    /// empty and the result names the entry by its title as the list shows
+    /// it. Checker 2's C2-P1 key (an RS256 modulus whose last byte is XOR 2)
+    /// in a file is refused with MI04-24 and nothing is saved.
+    #[test]
+    fn r4_1_c_a_held_account_name_is_named_and_a_file_key_that_is_no_pair_saves_nothing() {
+        use larsal_crypto::base64::{self, Form};
+        use larsal_crypto::sign::{PasskeyAlg, PasskeyKey};
+        let (s, v, folder, _) = unlocked("r41c-import", "password-only", "demo-pass-1");
+        let json = |pem: &str, user: &str| {
+            format!(
+                r#"{{"credentialId":"oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8","privateKey":"{}","relyingParty":"example.com","url":"https://example.com","userHandle":"ZGVtby11c2VyLTE","username":"{user}"}}"#,
+                pem.replace('\n', "\\n")
+            )
+        };
+        let k1 = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFO0mBiERh5J1d0+Z\nGtQqZRub8OxZ2f2ES/PiR8GdzBmhRANCAAS6B148QyqG2wZnYQS6trlr6Z5GLMH8\nQrizCy9u7t9LQw48eo88I5vZRshTQUzcJGCcuQ5FKOfhfj447uQxVgK7\n-----END PRIVATE KEY-----\n";
+        let name = "{REF:P@T:Login only}";
+        let file = folder.join("held.passkey");
+        std::fs::write(&file, json(k1, name)).unwrap();
+        let done = s
+            .import_passkey(
+                v,
+                file.to_string_lossy().into_owned(),
+                PasskeyPlace::Imported,
+            )
+            .unwrap();
+        assert_eq!(
+            done.held.as_deref(),
+            Some(
+                "The account name in this file is a placeholder or a reference, so Larsal left the user name of \u{201c}example.com (Passkey)\u{201d} empty. The passkey keeps the name."
+            )
+        );
+        let (user, kept) = s
+            .with_vault(v, |vault| {
+                let e = vault
+                    .root
+                    .all_entries()
+                    .find(|e| larsal_browser::entry_id(e.uuid) == done.entry)
+                    .unwrap();
+                Ok((
+                    e.value("UserName").to_owned(),
+                    e.value("KPEX_PASSKEY_USERNAME").to_owned(),
+                ))
+            })
+            .unwrap();
+        assert_eq!((user.as_str(), kept.as_str()), ("", name));
+        // C2-P1 in a file.
+        let pem = PasskeyKey::generate(PasskeyAlg::Rs256)
+            .unwrap()
+            .to_pem()
+            .unwrap();
+        let body: String = pem
+            .expose()
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let mut der = base64::decode(Form::Padded, &body).unwrap();
+        let e = der
+            .windows(5)
+            .position(|w| w == [0x02, 0x03, 0x01, 0x00, 0x01])
+            .unwrap();
+        der[e - 1] ^= 2;
+        let broken = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::encode(Form::Padded, &der)
+        );
+        let bad = folder.join("bad.passkey");
+        std::fs::write(&bad, json(&broken, "alice")).unwrap();
+        let count = || {
+            s.with_vault(v, |vault| Ok(vault.root.all_entries().count()))
+                .unwrap()
+        };
+        let n = count();
+        let changed = s.save_status(v).unwrap().changes;
+        let got = s.import_passkey(
+            v,
+            bad.to_string_lossy().into_owned(),
+            PasskeyPlace::Imported,
+        );
+        assert!(
+            matches!(&got, Err(LarsalError::Refused(t)) if t.ends_with("does not hold a usable private key.")),
+            "{got:?}"
+        );
+        assert_eq!(count(), n, "nothing saved");
+        assert_eq!(s.save_status(v).unwrap().changes, changed);
     }
 }

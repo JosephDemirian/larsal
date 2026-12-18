@@ -695,6 +695,19 @@ impl VaultSide {
         answer(self.sign_in(r, o, &uses))
     }
 
+    /// MOD-08.28's test (D-08-5) for `text` in every vault of `uses`, as
+    /// `logins.save` asks it before its questions.
+    fn refused_anywhere(&self, uses: &[Use], now: Time, text: &str) -> bool {
+        let mut refused = false;
+        for u in uses {
+            self.vaults.with(u.id, &mut |v, _| {
+                refused |= larsal_core::refs::browser_refuses(v, text, now);
+                Changed::Nothing
+            });
+        }
+        refused
+    }
+
     #[allow(clippy::too_many_lines)]
     fn register(&self, r: &Request<'_>, o: &Options, uses: &[Use]) -> Result<Map, End> {
         // Step 1.
@@ -766,13 +779,16 @@ impl VaultSide {
                     .collect()
             })
             .unwrap_or_default();
+        // R4-1 (b), MOD-08.28 (D-08-5): a site name the browser save guard
+        // refuses in a usable vault gives the title with the RP ID in its
+        // place (INT-04.7's form).
         let reg = Registration {
             origin,
             challenge,
             rp_name: rp
                 .and_then(|m| text(m, "name"))
                 .map(str::trim)
-                .filter(|n| !n.is_empty())
+                .filter(|n| !n.is_empty() && !self.refused_anywhere(uses, now, n))
                 .unwrap_or(&rp_id)
                 .to_owned(),
             rp_id,
@@ -787,6 +803,17 @@ impl VaultSide {
             excluded,
             page,
         };
+        // R4-1 (b), (e): a user name, origin or RP ID the guard refuses would
+        // be a live reference or placeholder in the new entry's user name,
+        // URL or title, which the fill, Auto-Type and search resolve: error
+        // 34 before any question, as `logins.save` gives a login with one.
+        // make() asks again inside the vault's hold.
+        if [reg.user_name.as_str(), reg.origin, reg.rp_id.as_str()]
+            .iter()
+            .any(|t| self.refused_anywhere(uses, now, t))
+        {
+            return Err(Boxed(code::PLACEHOLDER));
+        }
         // Step 4: the exclude list, in every usable vault.
         let hit = self.excluded_anywhere(uses, &reg.rp_id, &reg.excluded);
         let _wait = r.session.wait().ok_or(Boxed(code::BUSY))?;
@@ -1010,6 +1037,20 @@ impl VaultSide {
         pass: Pass,
     ) -> Result<Map, End> {
         let _ = pass;
+        // R4-1 (b): the guard asked again inside the vault's hold, as
+        // `logins.save` asks it; nothing is saved.
+        let texts = [
+            reg.user_name.as_str(),
+            reg.origin,
+            reg.rp_id.as_str(),
+            reg.rp_name.as_str(),
+        ];
+        if texts
+            .iter()
+            .any(|t| larsal_core::refs::browser_refuses(v, t, now))
+        {
+            return Err(Boxed(code::PLACEHOLDER));
+        }
         let failed = |_| Inside(pk::FAILED);
         let key = PasskeyKey::generate(reg.alg).map_err(failed)?;
         let id = larsal_crypto::sign::passkey_credential_id().map_err(failed)?;

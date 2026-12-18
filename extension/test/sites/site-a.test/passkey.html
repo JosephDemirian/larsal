@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>site-a.test passkey sign-in</title>
+<h1>site-a.test passkey sign-in</h1>
+<!-- E24-S5: a fixed demo challenge (32 bytes, base64url). Rust's exchange sign-in check reads it from here. -->
+<button id="sign-in" data-challenge="c2l0ZS1hLnRlc3QgRTI0LVM1IGRlbW8gc2lnbi1pbiE">Sign in with a passkey</button>
+<script>
+  // Records the assertion the page gets; the in-page path through the extension is E7-S7i's.
+  window.signIn = null;
+  const bytes = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  document.getElementById('sign-in').addEventListener('click', async () => {
+    const challenge = bytes(document.getElementById('sign-in').dataset.challenge);
+    try {
+      const got = await navigator.credentials.get({ publicKey: { challenge, rpId: 'site-a.test', userVerification: 'required' } });
+      window.signIn = { id: got.id, type: got.type };
+    } catch (error) {
+      window.signIn = { error: error.name };
+    }
+  });
+</script>

@@ -1179,3 +1179,143 @@ fn f_130_reads_protected_uses_the_masked_flag() {
         ("Target", false)
     );
 }
+
+/// Lead ruling R4-1 (a) (MOD-08.28): Checker 2's round 3 probe
+/// t5-r1-autotype-2 (builds/e24s5/r3/c2), adopted. An exchanged passkey's
+/// account name that the browser save guard refuses never becomes the
+/// entry's user name, so Auto-Type types no other entry's value into the
+/// passkey's site, and no private key. It plans; it types nothing.
+mod r4_1_imported_account_names {
+    use larsal_autotype::{Action, Layout, Open, Options, Picker, Scope, Settings, plan};
+    use larsal_core::exchange::{Part, Reader, Target, VERSION};
+    use larsal_core::refs::Context;
+    use larsal_core::time::Utc;
+    use larsal_crypto::base64::{self, Form};
+    use larsal_crypto::secret::SecretString;
+    use larsal_crypto::sign::{PasskeyAlg, PasskeyKey};
+    use larsal_model::times::Civil;
+    use larsal_model::{Entry, Field, Group, Time, Uuid, Vault};
+
+    /// A vault with the entry "Bank" (user name dana@example.com) takes an
+    /// exchanged passkey of site-b.test whose account name is `account`; the
+    /// page of site-b.test names its own window; what Auto-Type would type
+    /// there, default settings, in the context a run's plan uses.
+    fn typed(account: &str, held: u32) -> String {
+        let now = Time::from_civil(Civil {
+            year: 2026,
+            month: 12,
+            day: 13,
+            hour: 10,
+            minute: 0,
+            second: 0,
+        })
+        .unwrap();
+        let mut bank = Entry::new(Uuid([1; 16]), now);
+        for (n, v, protected) in [
+            ("Title", "Bank", false),
+            ("UserName", "dana@example.com", false),
+            ("Password", "demo-bank-pass", true),
+        ] {
+            bank.set_field(
+                n.into(),
+                Field {
+                    value: SecretString::from(v),
+                    protected,
+                },
+            );
+        }
+        let mut root = Group::new(Uuid([0x0F; 16]), "R".into(), now);
+        root.entries.push(bank);
+        let mut vault = Vault::new(root, now);
+        let pem = PasskeyKey::generate(PasskeyAlg::Es256)
+            .unwrap()
+            .to_pem()
+            .unwrap();
+        let body: String = pem
+            .expose()
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let der = base64::decode(Form::Padded, &body).unwrap();
+        let mut r = Reader::new(VERSION).unwrap();
+        r.open().unwrap();
+        r.passkey("site-b.test", account, "Dana Demo").unwrap();
+        r.bytes(Part::CredentialId, &[0x5A; 20]).unwrap();
+        r.bytes(Part::UserHandle, b"demo user").unwrap();
+        r.bytes(Part::Key, &der).unwrap();
+        r.close().unwrap();
+        let staged = r.finish().unwrap();
+        let review = staged.review(&vault, now).unwrap();
+        assert_eq!(review.held, held, "{account}: the review counts it");
+        let made = staged
+            .commit(&mut vault, Target::Imported, review, now)
+            .unwrap()
+            .entries[0];
+        let settings = Settings::default();
+        let open = [Open {
+            id: 1,
+            vault: &vault,
+            dir: "",
+        }];
+        let scope = Scope {
+            vaults: &open,
+            now,
+            zone: &Utc,
+            settings: &settings,
+        };
+        let picker = Picker::open("site-b.test (Passkey) - Browser", &scope);
+        let row = picker
+            .matched()
+            .iter()
+            .find(|r| r.entry == made)
+            .expect("the entry is offered for the window of the page");
+        let e = vault.root.all_entries().find(|e| e.uuid == made).unwrap();
+        let layout = Layout::new([]);
+        let options = Options {
+            layout: &layout,
+            shortcut: None,
+            start_delay_ms: 500,
+            key_pause_ms: 25,
+        };
+        let p = plan(&row.sequence, e, &Context::new(Some(&vault), now), &options).unwrap();
+        p.actions()
+            .iter()
+            .filter_map(|a| match a {
+                Action::Text { text, .. } => Some(text.expose().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The control: a plain account name is typed as it is.
+    #[test]
+    fn r4_1_a_auto_type_control() {
+        assert_eq!(typed("dana", 0), "dana");
+    }
+
+    #[test]
+    fn r4_1_a_auto_type_never_types_another_entrys_password_into_the_passkeys_site() {
+        assert!(
+            !typed("{REF:P@T:Bank}", 1).contains("demo-bank-pass"),
+            "site-b.test receives the password of the entry Bank"
+        );
+    }
+
+    /// No title to guess: the site knows its user by the e-mail address.
+    #[test]
+    fn r4_1_a_auto_type_never_types_the_password_of_the_first_entry_with_the_users_address() {
+        assert!(
+            !typed("{REF:P@U:dana@example.com}", 1).contains("demo-bank-pass"),
+            "site-b.test receives the password of the first entry whose user name is dana@example.com"
+        );
+    }
+
+    /// INT-04.E24.20: no private key outside the two calls.
+    #[test]
+    fn r4_1_a_auto_type_never_types_the_imported_private_key() {
+        assert!(
+            !typed("{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}", 1).contains("PRIVATE KEY"),
+            "the imported private key is typed into the page"
+        );
+    }
+}

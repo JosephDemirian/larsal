@@ -372,7 +372,11 @@ impl PasskeyKey {
         let [p, q] = key.primes() else {
             return Err(Error::Unsupported);
         };
-        let qinv = zeroize::Zeroizing::new(key.crt_coefficient().ok_or(Error::Unsupported)?);
+        // q⁻¹ mod p as the key's own CRT step computed it, which sizes p and
+        // q alike; `crt_coefficient` does not, and a key read from outside
+        // whose primes differ in size would reach crypto-bigint's precision
+        // assertion through it (R3-1 runs this on such keys).
+        let qinv = zeroize::Zeroizing::new(key.qinv().ok_or(Error::Unsupported)?.retrieve());
         let dp = key.dp().ok_or(Error::Unsupported)?;
         let dq = key.dq().ok_or(Error::Unsupported)?;
         let parts = [key.n().as_ref(), key.e(), key.d(), p, q, dp, dq, &*qinv]
@@ -717,6 +721,85 @@ impl PasskeyKey {
     }
 }
 
+/// The fixed message [`PasskeyKey::check_pair`] signs.
+const PAIR_MESSAGE: &[u8] = b"Larsal passkey key pair check";
+
+/// E24-S5, lead ruling R3-1: a passkey key from outside Larsal is checked as
+/// a key pair before Larsal keeps it or hands it on.
+impl PasskeyKey {
+    /// Proves that a key read from outside Larsal is a key pair
+    /// (INT-04.E24.16 "key/public consistency"; lead ruling R3-1):
+    /// - (a) RS256: the private key's own consistency, as the arithmetic part
+    ///   of OpenSSL's `RSA_check_key` and of the RSA key-pair validation of
+    ///   NIST SP 800-56B Rev. 2 checks it: the rsa crate's validation (the
+    ///   primes multiply to the modulus; the private exponent inverts the
+    ///   public one modulo each prime minus one), and the stored CRT values
+    ///   (d mod p−1, d mod q−1, q⁻¹ mod p) are the ones the key gives, so a
+    ///   provider that signs with them signs as Larsal does. Left out (lead
+    ///   ruling R4-14 (b)): p and q are not tested for being prime. A key
+    ///   whose p or q is not prime (a prime power, say) can pass (a); (b)
+    ///   then signs right for some blinding draws only, so such a key's
+    ///   verdict can differ from one call to the next;
+    /// - (b) every algorithm: a signature of a fixed message verifies with
+    ///   the public key the key carries (the pair-wise consistency test of
+    ///   FIPS 140-3). ES256 and EdDSA keys read with their public key derived
+    ///   from the private one (an embedded one must equal it), so (b) runs
+    ///   for them as for RS256 and cannot fail for a key that read.
+    ///
+    /// Keys Larsal makes itself are not checked here (E7-S5 ruling (12)).
+    ///
+    /// # Errors
+    /// [`Error::KeyLength`] when the key is no pair, [`Error::SignatureInvalid`]
+    /// when the signature does not verify, [`Error::Unsupported`] when an RSA
+    /// value is outside what Larsal reads or the worker thread cannot start,
+    /// [`Error::RandomSource`] when the OS random source fails for RS256's
+    /// blinding.
+    pub fn check_pair(&self) -> Result<(), Error> {
+        if matches!(self.alg, PasskeyAlg::Rs256) {
+            rsa_consistent(&self.private)?;
+        }
+        let signature = self.sign_with(PAIR_MESSAGE, crate::random::os_unfailing())?;
+        self.verify_own(PAIR_MESSAGE, &signature)
+    }
+
+    /// Checks `signature` over `message` with the public key the key carries.
+    fn verify_own(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+        match self.alg {
+            PasskeyAlg::Es256 => p256_verify(&self.point(), message, signature),
+            PasskeyAlg::EdDsa => ed25519_verify(&self.public, message, signature),
+            PasskeyAlg::Rs256 => {
+                use rsa::signature::Verifier as _;
+                let public = rsa::RsaPublicKey::new(
+                    rsa::BoxedUint::from_be_slice_vartime(&self.public),
+                    rsa::BoxedUint::from_be_slice_vartime(RSA_E),
+                )
+                .map_err(|_| Error::SignatureInvalid)?;
+                let signature = rsa::pkcs1v15::Signature::try_from(signature)
+                    .map_err(|_| Error::SignatureInvalid)?;
+                rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(public)
+                    .verify(message, &signature)
+                    .map_err(|_| Error::SignatureInvalid)
+            }
+        }
+    }
+}
+
+/// R3-1 (a): the rsa crate's checked key of the stored PKCS#1 values
+/// ([`rsa_value`]: n = p·q, d·e ≡ 1 modulo p−1 and q−1), written back as
+/// PKCS#1 with the CRT values that key computes ([`PasskeyKey::from_rsa`]),
+/// is the stored key byte for byte (compared in constant time). On a worker
+/// thread of its own, as [`rsa_sign`].
+fn rsa_consistent(pkcs1: &SecretBytes) -> Result<(), Error> {
+    crate::secret::scrubbed_thread(Error::Unsupported, move || {
+        let again = PasskeyKey::from_rsa(&rsa_value(pkcs1.expose())?)?;
+        if again.private == *pkcs1 {
+            Ok(())
+        } else {
+            Err(Error::KeyLength)
+        }
+    })?
+}
+
 /// RS256 on a worker thread of its own: the PKCS#1 values become the rsa
 /// crate's checked key, which signs through its blinded private operation
 /// (`try_sign_with_rng`, never the unblinded `try_sign`), as `ssh.rs`
@@ -765,8 +848,21 @@ fn rsa_value(pkcs1: &[u8]) -> Result<rsa::RsaPrivateKey, Error> {
     if key.small()? != 0 {
         return Err(Error::Unsupported);
     }
-    let mut next = || key.uint().map(rsa::BoxedUint::from_be_slice_vartime);
-    let (n, e, d, p, q) = (next()?, next()?, next()?, next()?, next()?);
+    let n = rsa::BoxedUint::from_be_slice_vartime(key.uint()?);
+    let e = rsa::BoxedUint::from_be_slice_vartime(key.uint()?);
+    // R4-4: d is read straight into n's precision (or its own, when longer),
+    // as crypto-bigint asks for a secret value. The rsa crate's private
+    // operation runs at d's precision: a d one word shorter than n cut some
+    // inputs, so a right key failed check_pair now and then.
+    let raw = key.uint()?;
+    let bits = u32::try_from(raw.len())
+        .ok()
+        .and_then(|len| len.checked_mul(8))
+        .ok_or(Error::KeyLength)?
+        .max(n.bits_precision());
+    let d = rsa::BoxedUint::from_be_slice(raw, bits).map_err(|_| Error::KeyLength)?;
+    let p = rsa::BoxedUint::from_be_slice_vartime(key.uint()?);
+    let q = rsa::BoxedUint::from_be_slice_vartime(key.uint()?);
     rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]).map_err(|_| Error::KeyLength)
 }
 
@@ -2028,6 +2124,232 @@ mod passkey_tests {
                 }
                 let _ = PasskeyKey::from_der(&der[..cut % der.len()]);
             }
+        }
+    }
+}
+
+/// E24-S5, lead ruling R3-1: [`PasskeyKey::check_pair`]. Demo keys only.
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod r3_1_tests {
+    use super::*;
+
+    /// An RSA 2048 demo key written by another tool (as `passkey_tests`).
+    const RSA_OTHER: &str = include_str!("../tests/data/passkey/rs256-demo-other-tool.pem");
+
+    /// The content ranges of the eight INTEGERs after the version of an RS256
+    /// key's PKCS#1: n, e, d, p, q, d mod p−1, d mod q−1, q⁻¹ mod p.
+    fn values(pkcs1: &[u8]) -> Vec<core::ops::Range<usize>> {
+        let mut outer = Reader(pkcs1);
+        let mut seq = Reader(outer.take(0x30).unwrap());
+        seq.small().unwrap();
+        (0..8)
+            .map(|_| {
+                let v = seq.uint().unwrap();
+                let start = v.as_ptr() as usize - pkcs1.as_ptr() as usize;
+                start..start + v.len()
+            })
+            .collect()
+    }
+
+    /// The PKCS#1 of `key` with the last byte of value `at` XORed with 2 (an
+    /// odd modulus stays odd; every value keeps its length).
+    fn changed(key: &PasskeyKey, at: usize) -> Vec<u8> {
+        let mut pkcs1 = key.private.expose().to_vec();
+        let end = values(&pkcs1)[at].end;
+        pkcs1[end - 1] ^= 2;
+        pkcs1
+    }
+
+    /// (b) alone: the trial signature, verified with the carried public key.
+    fn trial(key: &PasskeyKey) -> Result<(), Error> {
+        let signature = key.sign_with(PAIR_MESSAGE, crate::random::os_unfailing())?;
+        key.verify_own(PAIR_MESSAGE, &signature)
+    }
+
+    fn es256() -> PasskeyKey {
+        PasskeyKey::es256(crate::random::bytes(32).unwrap()).unwrap()
+    }
+
+    fn eddsa() -> PasskeyKey {
+        PasskeyKey::eddsa(crate::random::bytes(32).unwrap()).unwrap()
+    }
+
+    fn rs256() -> PasskeyKey {
+        PasskeyKey::rs256_with(crate::random::os_unfailing()).unwrap()
+    }
+
+    /// Key pairs pass: one written by another tool, and new ES256, EdDSA
+    /// and RS256 keys read back from their PEM.
+    #[test]
+    fn r3_1_key_pairs_pass() {
+        PasskeyKey::from_pem(RSA_OTHER)
+            .unwrap()
+            .check_pair()
+            .unwrap();
+        for key in [es256(), eddsa(), rs256()] {
+            let again = PasskeyKey::from_pem(key.to_pem().unwrap().expose()).unwrap();
+            again.check_pair().unwrap();
+        }
+    }
+
+    /// An RS256 key whose values disagree is no pair: Checker 2's C2-P1 key
+    /// (n XOR 2: the modulus is not the primes' product), a changed private
+    /// exponent, and each changed CRT value. (a) finds every one; (b) finds
+    /// n and d, while the CRT values only (a) finds, as the rsa crate signs
+    /// with values it computes itself. A changed public exponent is refused
+    /// when read (only 65537 is read); built past the reader, (a) finds it.
+    #[test]
+    fn r3_1_an_rs256_key_whose_values_disagree_is_no_pair() {
+        let key = PasskeyKey::from_pem(RSA_OTHER).unwrap();
+        for (what, at, signs) in [
+            ("n (C2-P1)", 0, false),
+            ("d", 2, false),
+            ("d mod p-1", 5, true),
+            ("d mod q-1", 6, true),
+            ("q^-1 mod p", 7, true),
+        ] {
+            let broken = PasskeyKey::read_rsa(&changed(&key, at)).unwrap();
+            assert_eq!(
+                rsa_consistent(&broken.private),
+                Err(Error::KeyLength),
+                "{what}: (a)"
+            );
+            assert_eq!(trial(&broken).is_ok(), signs, "{what}: (b)");
+            assert!(broken.check_pair().is_err(), "{what}");
+        }
+        assert_eq!(
+            PasskeyKey::read_rsa(&changed(&key, 1)).map(|_| ()),
+            Err(Error::Unsupported),
+            "e"
+        );
+        let past = PasskeyKey {
+            alg: PasskeyAlg::Rs256,
+            private: SecretBytes::new(changed(&key, 1)),
+            public: key.public.clone(),
+        };
+        assert_eq!(
+            rsa_consistent(&past.private),
+            Err(Error::KeyLength),
+            "e: (a)"
+        );
+        assert!(past.check_pair().is_err(), "e");
+    }
+
+    /// (b): a key whose "prime" is the product of two primes passes the rsa
+    /// crate's validation, which tests no primality, and so passes (a); its
+    /// trial signature fails.
+    #[test]
+    fn r3_1_a_composite_prime_passes_a_and_fails_the_trial_signature() {
+        use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
+        let e = rsa::BoxedUint::from_be_slice_vartime(RSA_E);
+        // About one try in 65,537 has a modulus minus one that e divides
+        // (the rsa crate's primes already avoid it); another pair is drawn
+        // then.
+        let made = (0..4)
+            .find_map(|_| {
+                let mut rng = crate::random::os_unfailing();
+                let one = rsa::RsaPrivateKey::new(&mut rng, 2048).ok()?;
+                let two = rsa::RsaPrivateKey::new(&mut rng, 2048).ok()?;
+                let composite = one.n().as_ref().clone();
+                let prime = two.primes().first()?.clone();
+                rsa::RsaPrivateKey::from_p_q(composite, prime, e.clone()).ok()
+            })
+            .unwrap();
+        let key = PasskeyKey::from_rsa(&made).unwrap();
+        let read = PasskeyKey::read_rsa(key.private.expose()).unwrap();
+        assert_eq!(read.public.len(), 384, "3072 bits: read as any RS256 key");
+        assert_eq!(rsa_consistent(&read.private), Ok(()), "(a) passes");
+        assert!(trial(&read).is_err(), "(b) fails");
+        assert!(read.check_pair().is_err());
+    }
+
+    /// A pair whose primes differ in size (another tool may write one; here
+    /// 1024 and 1536 bits, either first) passes (a) and (b), and nothing
+    /// panics: (a) takes q⁻¹ mod p from the rsa crate's own CRT step.
+    #[test]
+    fn r3_1_a_pair_whose_primes_differ_in_size_passes() {
+        use rsa::traits::PrivateKeyParts as _;
+        let e = rsa::BoxedUint::from_be_slice_vartime(RSA_E);
+        let mut rng = crate::random::os_unfailing();
+        let small = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let large = rsa::RsaPrivateKey::new(&mut rng, 3072).unwrap();
+        let (a, b) = (
+            small.primes().first().unwrap(),
+            large.primes().first().unwrap(),
+        );
+        for (p, q) in [(a, b), (b, a)] {
+            let made = rsa::RsaPrivateKey::from_p_q(p.clone(), q.clone(), e.clone()).unwrap();
+            let key = PasskeyKey::from_rsa(&made).unwrap();
+            let read = PasskeyKey::read_rsa(key.private.expose()).unwrap();
+            assert_eq!(rsa_consistent(&read.private), Ok(()), "(a)");
+            assert_eq!(read.check_pair(), Ok(()));
+        }
+    }
+
+    /// R4-4 (Checker 2's F6, Checker 1's C1R3-2): a right key whose d is a
+    /// word shorter than n passes check_pair 60 times of 60: n of 2050 bits
+    /// from two 1025-bit primes (before R4-4 it passed 22 to 28 times of
+    /// 60), and n of 2049, 2052 and 3073 bits. The same key with n changed
+    /// (Checker 2's C2-P1) fails 60 times of 60.
+    #[test]
+    fn r4_4_a_short_d_gives_one_verdict_every_time() {
+        let mut rng = crate::random::os_unfailing();
+        let words = |v: &rsa::BoxedUint| magnitude(&v.to_be_bytes()).len().div_ceil(8);
+        for bits in [2050, 2049, 2052, 3073] {
+            let made = (0..200)
+                .find_map(|_| {
+                    use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
+                    let k = rsa::RsaPrivateKey::new(&mut rng, bits).ok()?;
+                    (words(k.d()) < words(k.n().as_ref())).then_some(k)
+                })
+                .unwrap();
+            let made = PasskeyKey::from_rsa(&made).unwrap();
+            let key = PasskeyKey::read_rsa(made.private.expose()).unwrap();
+            let broken = PasskeyKey::read_rsa(&changed(&key, 0)).unwrap();
+            for _ in 0..60 {
+                assert_eq!(key.check_pair(), Ok(()), "{bits} bits");
+                assert!(broken.check_pair().is_err(), "{bits} bits, n changed");
+            }
+        }
+    }
+
+    /// R4-4: Checker 1's right keys of 2049, 2050 and 2052 bits pass
+    /// check_pair and sign 12 times of 12, each signature verifying.
+    #[test]
+    fn r4_4_right_keys_of_odd_sizes_pass_and_sign_every_time() {
+        let mut rng = crate::random::os_unfailing();
+        for bits in [2049, 2050, 2052] {
+            let made = rsa::RsaPrivateKey::new(&mut rng, bits).unwrap();
+            let made = PasskeyKey::from_rsa(&made).unwrap();
+            let key = PasskeyKey::read_rsa(made.private.expose()).unwrap();
+            for _ in 0..12 {
+                assert_eq!(key.check_pair(), Ok(()), "{bits} bits");
+                let signature = key.sign(b"R4-4").unwrap();
+                assert_eq!(key.verify_own(b"R4-4", &signature), Ok(()), "{bits} bits");
+            }
+        }
+    }
+
+    /// (b) checks with the public key the key carries, for every algorithm:
+    /// a key carrying another key's public key fails. Reading never makes
+    /// such a key (ES256 and EdDSA derive the public key; RS256 carries its
+    /// own modulus); it is built here.
+    #[test]
+    fn r3_1_a_carried_public_key_not_its_own_fails_the_trial_signature() {
+        for (one, two) in [(es256(), es256()), (eddsa(), eddsa()), (rs256(), rs256())] {
+            let crossed = PasskeyKey {
+                alg: one.alg,
+                private: SecretBytes::new(one.private.expose().to_vec()),
+                public: two.public.clone(),
+            };
+            assert_eq!(
+                crossed.check_pair(),
+                Err(Error::SignatureInvalid),
+                "{:?}",
+                one.alg
+            );
+            one.check_pair().unwrap();
         }
     }
 }

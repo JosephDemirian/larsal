@@ -1088,6 +1088,51 @@ fn fea08_42_bw_invalid_key_leaves_no_pem() {
     );
 }
 
+/// LD-143 (4b), lead ruling R5-2 (C1R4-3): an `rpId` that is no host name as
+/// a WebAuthn RP ID is (the exchange import's test) leaves no relying party
+/// field, also when an earlier credential set one, as LD-143 (4) leaves no
+/// PEM; the login matcher resolves that field (INT-04.8). The login itself
+/// imports as before. A plain `rpId` is the control. R6-3 (Checker 2's
+/// MC2a): two refused `rpId`s that hold no reference (an empty label, an IP
+/// address) leave none either, so a check for braces alone fails here.
+#[test]
+fn fea08_42_ld143_4b_r5_2_an_rp_id_reference_leaves_no_relying_party() {
+    let r = bw(r#"{"folders":[],"items":[
+        {"name":"Ref","login":{"username":"u","password":"p","uris":[{"uri":"https://site-a.test"}],"fido2Credentials":[
+            {"credentialId":"aa","keyValue":"AAAA","rpId":"{REF:P@T:Plain}","userName":"u","userHandle":"h"}]}},
+        {"name":"Later ref","login":{"fido2Credentials":[
+            {"credentialId":"aa","keyValue":"AAAA","rpId":"site-a.test","userName":"u","userHandle":"h"},
+            {"credentialId":"bb","keyValue":"AAAA","rpId":"{REF:P@T:Plain}","userName":"v","userHandle":"i"}]}},
+        {"name":"Dots","login":{"fido2Credentials":[
+            {"credentialId":"aa","keyValue":"AAAA","rpId":"a..b","userName":"u","userHandle":"h"}]}},
+        {"name":"Ip","login":{"fido2Credentials":[
+            {"credentialId":"aa","keyValue":"AAAA","rpId":"1.2.3.4","userName":"u","userHandle":"h"}]}},
+        {"name":"Plain","login":{"password":"site-b.test","fido2Credentials":[
+            {"credentialId":"aa","keyValue":"AAAA","rpId":"site-a.test","userName":"u","userHandle":"h"}]}}]}"#);
+    for t in ["Ref", "Later ref", "Dots", "Ip"] {
+        let e = find(&r.vault, t);
+        assert!(e.field("KPEX_PASSKEY_RELYING_PARTY").is_none(), "{t}");
+        assert!(e.field("KPEX_PASSKEY_PRIVATE_KEY_PEM").is_some(), "{t}");
+        assert_eq!(e.tags(), ["Passkey"], "{t}");
+    }
+    let e = find(&r.vault, "Ref");
+    assert_eq!(
+        (
+            e.value("UserName"),
+            e.value("Password"),
+            e.value("URL"),
+            e.value("KPEX_PASSKEY_USERNAME")
+        ),
+        ("u", "p", "https://site-a.test", "u"),
+        "the login imports as before"
+    );
+    assert_eq!(
+        find(&r.vault, "Plain").value("KPEX_PASSKEY_RELYING_PARTY"),
+        "site-a.test"
+    );
+    ok(&r.vault);
+}
+
 #[test]
 fn fea08_67_result_limits() {
     // The FMT-08.12 counts of the result (FEA-08.67), lowered for the test.

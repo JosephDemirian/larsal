@@ -14,6 +14,7 @@ mod browser_seam;
 pub mod cli;
 pub mod copies;
 pub mod edit;
+pub mod exchange;
 pub mod export;
 pub mod files;
 pub mod folders;

@@ -6,7 +6,10 @@
 //! (D-INT04-13: over 1 MiB is MI04-21); the private key, the credential id
 //! and the user handle are read straight into wiping memory and never sit
 //! in a plain string; a key that does not parse or cannot sign (INT-04.3)
-//! is refused before any placement; a refused placement changes nothing.
+//! is refused before any placement; a relying party that is no host name as
+//! a WebAuthn RP ID is reads as missing (MI04-23, R5-1), so no `{` reaches
+//! `KPEX_PASSKEY_RELYING_PARTY`, which the login matcher reads as one of
+//! the entry's URLs (INT-04.8); a refused placement changes nothing.
 
 use crate::edit;
 use larsal_crypto::secret::SecretString;
@@ -81,7 +84,7 @@ impl Problem {
 
 /// A `.passkey` file that passed every check.
 pub struct PasskeyFile {
-    /// The RP ID (MI04-07's line).
+    /// The RP ID, its ASCII letters lowered (MI04-07's line; R6-2).
     pub relying_party: String,
     /// The entry URL, used only for a new entry.
     pub url: String,
@@ -90,6 +93,18 @@ pub struct PasskeyFile {
     credential_id: SecretString,
     user_handle: SecretString,
     private_key: SecretString,
+}
+
+impl PasskeyFile {
+    /// R4-1 (c), MOD-08.28: the file's user name would be a live reference
+    /// or placeholder as a new entry's user name (the browser save guard
+    /// refuses it in `vault`): that entry's user name then stays empty and
+    /// the passkey's own field keeps the name exactly (INT-04.48's result
+    /// names the entry).
+    #[must_use]
+    pub fn account_held(&self, vault: &Vault, now: Time) -> bool {
+        crate::refs::browser_refuses(vault, &self.username, now)
+    }
 }
 
 impl core::fmt::Debug for PasskeyFile {
@@ -158,10 +173,18 @@ pub fn read(bytes: &[u8]) -> Result<PasskeyFile, Problem> {
     if plain.is_empty() && secrets.is_empty() {
         return Err(Problem::NoData);
     }
+    // R5-1 (D-INT04-13): a relying party that is no host name as a WebAuthn
+    // RP ID is (the exchange import's test) reads as missing.
     let missing: Vec<&str> = MEMBERS
         .iter()
         .copied()
-        .filter(|m| !plain.contains_key(*m) && !secrets.contains_key(*m))
+        .filter(|m| match *m {
+            "relyingParty" => !plain
+                .get(*m)
+                .and_then(Value::as_str)
+                .is_some_and(crate::exchange::rp_ok),
+            _ => !plain.contains_key(*m) && !secrets.contains_key(*m),
+        })
         .collect();
     if !missing.is_empty() {
         return Err(Problem::Missing(missing.join(", ")));
@@ -185,12 +208,19 @@ pub fn read(bytes: &[u8]) -> Result<PasskeyFile, Problem> {
         return Err(Problem::BadKey);
     }
     // D-INT04-13: Larsal also refuses a key that does not parse or cannot
-    // sign (INT-04.3); no private operation runs here (LD-724, ruling 12).
-    if PasskeyKey::from_pem(private_key.expose()).is_err() {
+    // sign (INT-04.3). C1R3-4 (lead ruling R4-1 (c), amending E7-S5's ruling
+    // (12)): a key from a file comes from outside, so it must be a key pair
+    // larsal-crypto proves (`check_pair`: RS256's own values agree and a
+    // trial signature verifies), else MI04-24.
+    let key = PasskeyKey::from_pem(private_key.expose()).map_err(|_| Problem::BadKey)?;
+    if key.check_pair().is_err() {
         return Err(Problem::BadKey);
     }
+    drop(key);
     Ok(PasskeyFile {
-        relying_party: text("relyingParty"),
+        // R6-2: its ASCII letters lowered, as the exchange import stores an
+        // RP ID: passkey.get compares it with the request's, lowered.
+        relying_party: crate::exchange::lowered(&text("relyingParty")),
         url: text("url"),
         username: text("username"),
         credential_id: secret("credentialId"),
@@ -269,13 +299,36 @@ pub fn place(
             }
         }
     };
+    // R4-1 (c), (e): no text of the file becomes a live reference or
+    // placeholder in a field the fill, Auto-Type or search resolve: the RP
+    // ID in the title, the user name and the URL each go only when the
+    // browser save guard takes them (MOD-08.28). The passkey's user name
+    // field above keeps the name exactly, and nothing resolves it; the
+    // relying party passed `rp_ok` in [`read`] (R5-1), so its field, which
+    // the login matcher resolves (INT-04.8), holds no `{`.
+    let kept = |text: &str| !crate::refs::browser_refuses(vault, text, now);
+    let site = if kept(&file.relying_party) {
+        file.relying_party.as_str()
+    } else {
+        ""
+    };
+    let user = if kept(&file.username) {
+        file.username.as_str()
+    } else {
+        ""
+    };
+    let url = if kept(&file.url) {
+        file.url.as_str()
+    } else {
+        ""
+    };
     let mut e = edit::new_entry(vault, group, false)?;
     let protect = vault.meta.memory_protection.clone();
-    let title = format!("{} (Passkey)", file.relying_party);
+    let title = format!("{site} (Passkey)");
     for (name, value) in [
         ("Title", title.as_str()),
-        ("UserName", file.username.as_str()),
-        ("URL", file.url.as_str()),
+        ("UserName", user),
+        ("URL", url),
         ("Password", ""),
     ] {
         e.set_field(

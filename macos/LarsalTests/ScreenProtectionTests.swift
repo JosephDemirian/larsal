@@ -48,7 +48,10 @@ struct ScreenProtectionTests {
     }
 
     /// The window subclasses Larsal sets up, each adopted before it shows.
-    static let adopted = ["AutoTypePicker.swift", "BrowserUnlock.swift", "BrowserVerify.swift", "PasskeyImport.swift"]
+    static let adopted = [
+        "AutoTypePicker.swift", "BrowserUnlock.swift", "BrowserVerify.swift", "PasskeyImport.swift",
+        "PasskeyExchangeView.swift",
+    ]
 
     /// Every kind of window Larsal can show (APP-10.3). Source that makes a
     /// window in a way not listed fails `listIsComplete`: add its kind here

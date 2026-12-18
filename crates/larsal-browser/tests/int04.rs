@@ -3606,3 +3606,429 @@ fn r3_2_int04_28_a_turns_end_reads_the_screen_again_once() {
     drop(quiet);
     assert_eq!(reads.load(Ordering::SeqCst), before, "no prompt, no read");
 }
+
+/// E24-S5 (INT-04.E24.15, INT-04.E24.18; lead ruling (6)): a demo passkey
+/// another provider registered, imported through the exchange core into V,
+/// answers a `passkey.get` for E7-S7b's demo page site-a.test with that
+/// page's challenge (extension/test/sites/site-a.test/passkey.html) over
+/// E7-S5's route, and the assertion verifies with the public key the other
+/// provider registered; the signature counter is zero and the authenticator
+/// data starts with SHA-256 of the RP ID (R2-15). It imports through
+/// larsal-core's Reader, not the Swift custody (LarsalTests
+/// r21ExactIdAndHandle covers that path). The in-page path through the
+/// extension is E7-S7i's (carried).
+#[test]
+fn e24_18_r2_15_exchanged_passkey_signs_in_on_the_demo_page_with_the_original_key() {
+    use larsal_core::exchange::{Part, Reader, Review, Target, VERSION};
+    use larsal_crypto::sign::PasskeyAlg;
+    let f = Fixture::new();
+    let page = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../extension/test/sites/site-a.test/passkey.html"
+    ))
+    .unwrap();
+    let challenge = page
+        .split("data-challenge=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_owned();
+    // The other provider's registration: its key, credential id and handle.
+    let theirs = PasskeyKey::generate(PasskeyAlg::Es256).unwrap();
+    let pem = theirs.to_pem().unwrap();
+    let body: String = pem
+        .expose()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let der = base64::decode(Form::Padded, &body).unwrap();
+    let cred = [0x5Au8; 20];
+    let handle = b"site-a demo user";
+    let mut r = Reader::new(VERSION).unwrap();
+    r.open().unwrap();
+    r.passkey("site-a.test", "dana", "Dana Demo").unwrap();
+    r.bytes(Part::CredentialId, &cred).unwrap();
+    r.bytes(Part::UserHandle, handle).unwrap();
+    r.bytes(Part::Key, &der).unwrap();
+    r.close().unwrap();
+    let staged = r.finish().unwrap();
+    let entry = f.v(|v| {
+        let review = staged.review(v, time(T)).unwrap();
+        assert_eq!(
+            review,
+            Review {
+                new: 1,
+                duplicates: 0,
+                others: 0,
+                unsupported: 0,
+                held: 0
+            }
+        );
+        let done = staged.commit(v, Target::Imported, review, time(T)).unwrap();
+        done.entries[0]
+    });
+    let id = base64::encode(Form::Url, &cred);
+    let Value::Object(mut request) = obj(&format!(
+        r#"{{"origin":"https://site-a.test","public_key":{{
+        "challenge":"{challenge}","rpId":"site-a.test",
+        "allowCredentials":[{{"id":"{id}","type":"public-key"}}],
+        "userVerification":"required","timeout":60000}}}}"#
+    )) else {
+        unreachable!()
+    };
+    // The entry the extension's list gave for the page (E7-S5).
+    request.insert("entry".into(), f.place(0, "id", &entry_id(entry)));
+    let screen = f.confirm();
+    let reply = f.get(&request);
+    screen.done();
+    let c = credential(&reply);
+    assert_eq!(member(c, &["id"]).as_str(), Some(id.as_str()));
+    assert_eq!(bytes(c, &["response", "userHandle"]), handle.to_vec());
+    let data = bytes(c, &["response", "authenticatorData"]);
+    // R2-15: the authenticator data starts with SHA-256 of the RP ID.
+    assert_eq!(
+        &data[..32],
+        larsal_crypto::hash::sha256(&[b"site-a.test"]).expose(),
+        "R2-15: rpIdHash"
+    );
+    assert_eq!(&data[33..37], &[0, 0, 0, 0], "the counter is zero");
+    let client = bytes(c, &["response", "clientDataJSON"]);
+    let client = String::from_utf8(client.clone()).unwrap();
+    assert!(
+        client.contains(&format!("\"challenge\":\"{challenge}\"")),
+        "{client}"
+    );
+    assert!(
+        client.contains("\"origin\":\"https://site-a.test\""),
+        "{client}"
+    );
+    let mut message = data.clone();
+    message.extend_from_slice(
+        larsal_crypto::hash::sha256(&[&bytes(c, &["response", "clientDataJSON"])]).expose(),
+    );
+    // The original relying party's public key: the SEC1 point at the end of
+    // the SPKI the other provider registered.
+    let spki = theirs.spki().unwrap();
+    let point = &spki[spki.len() - 65..];
+    assert_eq!(
+        larsal_crypto::sign::p256_verify(point, &message, &bytes(c, &["response", "signature"])),
+        Ok(())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lead ruling R4-1 (MOD-08.28, MOD-08's note "References can exfiltrate"):
+// no text from a site or another provider becomes a live reference in an
+// entry. Checker 2's round 3 probes t5-r1-import and t5-r1-base, adopted
+// (builds/e24s5/r3/c2): the vault V holds "Login only" with the password
+// "pw-demo"; no fill may send it to the passkey's site.
+
+/// Allows every access question (Checker 2's `c2_allow`).
+fn r41_allow(q: &Question) -> Option<Answer> {
+    match q {
+        Question::Access(a) => Some(Answer::Allow {
+            checked: vec![true; a.rows.len()],
+            remember: false,
+        }),
+        _ => confirm(q),
+    }
+}
+
+/// The user name the browser gets for a sign-in on `site` from entry `id`:
+/// `logins.find`, then `logins.get` with the question allowed (Checker 2's
+/// `c2_sign_in`).
+fn r41_sign_in(f: &Fixture, site: &str, id: Uuid) -> String {
+    let url = format!(r#""url":"https://{site}/","top_url":"https://{site}/""#);
+    let Value::Object(find) = obj(&format!("{{{url}}}")) else {
+        unreachable!()
+    };
+    let _ = f.send_on(&f.live, "logins.find", &find);
+    let Value::Object(get) = obj(&format!(
+        r#"{{"ids":[{{"vault":"{}","id":"{}"}}],{url}}}"#,
+        f.vid(0),
+        entry_id(id)
+    )) else {
+        unreachable!()
+    };
+    let screen = f.screen(r41_allow);
+    let got = f.send_on(&f.live, "logins.get", &get);
+    screen.done();
+    got.unwrap()["entries"].as_array().unwrap()[0]
+        .as_object()
+        .unwrap()["username"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// One passkey of `site` for `user`, imported and committed as the
+/// exchange does (Checker 2's `c2_import`); its review counts `held`.
+fn r41_import(f: &Fixture, site: &str, user: &str, held: u32) -> Uuid {
+    use larsal_core::exchange::{Part, Reader, Target, VERSION};
+    use larsal_crypto::sign::PasskeyAlg;
+    let pem = PasskeyKey::generate(PasskeyAlg::Es256)
+        .unwrap()
+        .to_pem()
+        .unwrap();
+    let body: String = pem
+        .expose()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let der = base64::decode(Form::Padded, &body).unwrap();
+    let mut r = Reader::new(VERSION).unwrap();
+    r.open().unwrap();
+    r.passkey(site, user, "Dana Demo").unwrap();
+    r.bytes(Part::CredentialId, &[0x5A; 20]).unwrap();
+    r.bytes(Part::UserHandle, b"demo user").unwrap();
+    r.bytes(Part::Key, &der).unwrap();
+    r.close().unwrap();
+    let staged = r.finish().unwrap();
+    f.v(|v| {
+        let review = staged.review(v, time(T)).unwrap();
+        assert_eq!(review.held, held, "{user}: the review counts it");
+        let done = staged.commit(v, Target::Imported, review, time(T)).unwrap();
+        done.entries[0]
+    })
+}
+
+/// R4-1 (a), t5-r1-import: an account name from another provider that the
+/// browser save guard refuses stays in the passkey's own field; the entry's
+/// user name is empty, so `logins.get` sends no other entry's value. A
+/// plain name is the control.
+#[test]
+fn r4_1_a_an_imported_account_name_never_sends_another_entrys_password() {
+    let f = Fixture::new();
+    let id = r41_import(&f, "site-a.test", "dana", 0);
+    assert_eq!(r41_sign_in(&f, "site-a.test", id), "dana", "control");
+    for (site, name) in [
+        ("site-b.test", "{REF:P@T:Login only}"),
+        ("site-c.test", "{REF:P@I:02020202020202020202020202020202}"),
+        ("site-d.test", "{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}"),
+    ] {
+        let id = r41_import(&f, site, name, 1);
+        let got = r41_sign_in(&f, site, id);
+        assert_ne!(got, "pw-demo", "{site} receives the password of Login only");
+        assert_eq!(got, "", "{name}: the entry's user name stays empty");
+        f.v(|v| {
+            let e = find(v, id).unwrap();
+            assert_eq!(e.value("UserName"), "");
+            assert_eq!(e.value("KPEX_PASSKEY_USERNAME"), name, "kept exactly");
+        });
+    }
+}
+
+/// R4-1 (b), t5-r1-base: `passkey.create` with a user name the guard
+/// refuses gets error 34 before any question, as `logins.save` gives a
+/// login with one: no key pair is made and nothing is saved.
+#[test]
+fn r4_1_b_a_pages_account_name_the_guard_refuses_gets_34_and_nothing_saved() {
+    let f = Fixture::new();
+    let before = f.v(|v| all_entries(v));
+    for name in [
+        "{REF:P@T:Login only}",
+        "{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}",
+        "{USERNAME}",
+        "carol {REF:P@T:Login only}",
+    ] {
+        let screen = f.confirm();
+        let reply = f.create(&with_pk(
+            r1(),
+            "user",
+            obj(&format!(r#"{{"id":"ZGVtby11c2VyLTM","name":"{name}"}}"#)),
+        ));
+        let seen = screen.done();
+        assert_eq!(reply.map(|_| ()), Err(34), "{name}");
+        assert!(seen.is_empty(), "{name}: before any question");
+    }
+    assert_eq!(f.v(|v| all_entries(v)), before, "nothing saved");
+    assert_eq!(f.made(), 0, "no key pair made");
+}
+
+/// R4-1 (b): a site name (`rp.name`) the guard refuses gives the title with
+/// the RP ID in its place (INT-04.7's form); the sign-in still works.
+#[test]
+fn r4_1_b_a_site_name_the_guard_refuses_gives_the_rp_id_title() {
+    let f = Fixture::new();
+    let before = f.v(|v| all_entries(v));
+    let screen = f.confirm();
+    let reply = f.create(&with_pk(
+        r1(),
+        "rp",
+        obj(r#"{"id":"example.com","name":"{REF:P@T:Login only}"}"#),
+    ));
+    screen.done();
+    credential(&reply);
+    let (made, _) = new_entry(&f, 0, &before);
+    f.v(|v| {
+        let e = find(v, made).unwrap();
+        assert_eq!(e.value("Title"), "example.com (Passkey)");
+        assert_eq!(e.value("UserName"), "carol");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Lead ruling R5-1 (C1R4-1): a `.passkey` file's relying party is asked
+// `rp_ok` (INT-04.47), as the exchange import asks it. Checker 1's round 4
+// probe (builds/e24s5/r4/c1/tools/probe_r41.rs.txt), adopted: at round 4's
+// head a file whose `relyingParty` is a reference to "Login only"'s
+// password was stored as it came, and `logins.find` offered the imported
+// passkey on a page whose host is that password (the matcher resolves the
+// relying party field, INT-04.8). Here that password is a dotted host (demo
+// data).
+
+/// A `.passkey` file (INT-04.49's six members) with `relying_party` and a
+/// fresh ES256 key (Checker 1's `c1r4_file`).
+fn r51_file(relying_party: &str) -> Vec<u8> {
+    use larsal_crypto::sign::PasskeyAlg;
+    r62_file(
+        relying_party,
+        &PasskeyKey::generate(PasskeyAlg::Es256).unwrap(),
+    )
+}
+
+/// [`r51_file`] with `key` (R6-2).
+fn r62_file(relying_party: &str, key: &PasskeyKey) -> Vec<u8> {
+    let pem = key.to_pem().unwrap();
+    let pem_json = pem.expose().replace('\n', "\\n");
+    format!(
+        "{{\"relyingParty\":\"{relying_party}\",\"url\":\"\",\"username\":\"dana\",\"credentialId\":\"AAECAwQFBgcICQoLDA0ODw\",\"userHandle\":\"ZGVtbw\",\"privateKey\":\"{pem_json}\"}}"
+    )
+    .into_bytes()
+}
+
+/// The Import button into V's root (INT-04.47, INT-04.48): the file is read,
+/// and placed only when it reads (Checker 1's `c1r4_place`).
+fn r51_import(f: &Fixture, file: &[u8]) -> Result<Uuid, larsal_core::import::passkey::Problem> {
+    use larsal_core::import::passkey::{Place, place, read};
+    let file = read(file)?;
+    Ok(f.v(|v| {
+        let root = v.root.uuid;
+        place(v, &file, Place::New(root), time(T)).unwrap()
+    }))
+}
+
+/// R5-1 (d): the file is refused (MI04-23 naming `relyingParty`), the vault
+/// is unchanged, and `logins.find` on the secret's host offers nothing. A
+/// plain relying party is the control: imported, and offered on its own
+/// host only.
+#[test]
+fn r5_1_a_files_relying_party_reference_is_refused_and_never_offered() {
+    use larsal_core::import::passkey::Problem;
+    let f = Fixture::new();
+    f.e(2, |e| set(e, "Password", "secret-oracle.example", true));
+    let reference = "{REF:P@T:Login only}";
+    assert!(
+        f.v(|v| larsal_core::refs::browser_refuses(v, reference, time(T))),
+        "the save guard refuses this relying party"
+    );
+    let before = f.v(|v| v.duplicate());
+    assert_eq!(
+        r51_import(&f, &r51_file(reference)),
+        Err(Problem::Missing("relyingParty".into()))
+    );
+    assert!(f.v(|v| *v == before), "the vault is unchanged");
+    for url in [
+        "https://secret-oracle.example/login",
+        "https://secret-oracle.example/",
+    ] {
+        let offered = offered(&f, url);
+        assert!(offered.is_empty(), "{url}: {offered:?}");
+    }
+    let id = r51_import(&f, &r51_file("plain-file.example")).unwrap();
+    f.v(|v| assert_eq!(find(v, id).unwrap().value(RP), "plain-file.example"));
+    let mine = ("plain-file.example (Passkey)".to_owned(), true);
+    assert!(
+        offered(&f, "https://plain-file.example/login").contains(&mine),
+        "control: offered on its own host"
+    );
+    assert!(
+        offered(&f, "https://secret-oracle.example/login").is_empty(),
+        "control: not on the secret's host"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lead ruling R6-2 (C1R5-2): an RP ID that came in capitals from a
+// `.passkey` file or from another provider's JSON export is stored with its
+// ASCII letters lowered, as the exchange import stores one (R3-4), so
+// `passkey.get`, which lowers the request's RP ID (INT-04.11), finds it.
+// Before, such a passkey imported and never signed.
+
+/// `passkey.get` on https://example.com (the card's A1) for entry `entry`
+/// and the stored credential id `cred`: answered, its authenticator data
+/// starts with SHA-256 of "example.com", and the signature verifies with
+/// `key`'s public key.
+fn r62_signs(f: &Fixture, entry: Uuid, cred: &str, key: &PasskeyKey) {
+    let allow = obj(&format!(r#"[{{"id":"{cred}","type":"public-key"}}]"#));
+    let mut request = with_pk(a1(), "allowCredentials", allow);
+    request.insert("entry".into(), f.place(0, "id", &entry_id(entry)));
+    let screen = f.confirm();
+    let reply = f.get(&request);
+    screen.done();
+    let c = credential(&reply);
+    assert_eq!(member(c, &["id"]).as_str(), Some(cred));
+    let data = bytes(c, &["response", "authenticatorData"]);
+    assert_eq!(
+        &data[..32],
+        larsal_crypto::hash::sha256(&[b"example.com"]).expose(),
+        "rpIdHash"
+    );
+    let mut message = data.clone();
+    message.extend_from_slice(
+        larsal_crypto::hash::sha256(&[&bytes(c, &["response", "clientDataJSON"])]).expose(),
+    );
+    let spki = key.spki().unwrap();
+    assert_eq!(
+        larsal_crypto::sign::p256_verify(
+            &spki[spki.len() - 65..],
+            &message,
+            &bytes(c, &["response", "signature"])
+        ),
+        Ok(())
+    );
+}
+
+/// R6-2 (INT-04.47, FEA-08.47): a passkey whose RP ID came as EXAMPLE.COM
+/// from a `.passkey` file, and one that came as Example.COM in another
+/// provider's JSON export, sign on example.com with the key the file or the
+/// export carried (before, `passkey.get` answered with an error), and are
+/// stored as example.com.
+#[test]
+fn r6_2_an_rp_id_in_capitals_from_each_reader_signs_on_example_com() {
+    use larsal_core::import::{Context, bitwarden, into_group};
+    use larsal_crypto::sign::PasskeyAlg;
+    static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+    let f = Fixture::new();
+    let key = PasskeyKey::generate(PasskeyAlg::Es256).unwrap();
+    let id = r51_import(&f, &r62_file("EXAMPLE.COM", &key)).unwrap();
+    r62_signs(&f, id, "AAECAwQFBgcICQoLDA0ODw", &key);
+    f.v(|v| assert_eq!(find(v, id).unwrap().value(RP), "example.com"));
+    let key = PasskeyKey::generate(PasskeyAlg::Es256).unwrap();
+    let pem = key.to_pem().unwrap();
+    let body: String = pem
+        .expose()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let der = base64::decode(Form::Padded, &body).unwrap();
+    let json = format!(
+        r#"{{"folders":[],"items":[{{"name":"Caps provider","login":{{"fido2Credentials":[
+            {{"credentialId":"101112131415161718191a1b1c1d1e1f","keyValue":"{}","rpId":"Example.COM","userName":"dana","userHandle":"ZGVtbw"}}]}}}}]}}"#,
+        base64::encode(Form::Url, &der)
+    );
+    let ctx = Context::new(time(T), &larsal_core::time::Utc, &NO_CANCEL);
+    let imported = bitwarden::read(json.as_bytes(), None, &ctx).unwrap();
+    let id = f.v(|v| {
+        let root = v.root.uuid;
+        into_group(v, root, imported, time(T)).unwrap();
+        v.root
+            .all_entries()
+            .find(|e| e.value("Title") == "Caps provider")
+            .unwrap()
+            .uuid
+    });
+    let cred: Vec<u8> = (0x10..0x20).collect();
+    r62_signs(&f, id, &base64::encode(Form::Url, &cred), &key);
+    f.v(|v| assert_eq!(find(v, id).unwrap().value(RP), "example.com"));
+}

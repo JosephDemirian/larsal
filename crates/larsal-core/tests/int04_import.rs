@@ -263,3 +263,212 @@ fn t73_int04_49_p1_exports_the_cards_469_bytes() {
     assert_eq!(file.expose().len(), 469);
     assert_eq!(export::passkey::file_name(&p1), "Example (Passkey).passkey");
 }
+
+/// P1's file with `member`'s text `from` replaced by `to`.
+fn p1_with(member: &str, from: &str, to: &str) -> Vec<u8> {
+    let file = String::from_utf8(p1_file()).unwrap();
+    let old = format!("\"{member}\": \"{from}\"");
+    assert!(file.contains(&old), "{old}");
+    file.replace(&old, &format!("\"{member}\": \"{to}\""))
+        .into_bytes()
+}
+
+/// Lead ruling R4-1 (c), (e) (MOD-08.28; Checker 2's R1 by the file): a
+/// file's user name or URL that the browser save guard refuses never
+/// becomes the new entry's user name or URL, where the fill, Auto-Type and
+/// search resolve it; the passkey's user name field keeps the name exactly
+/// (INT-04.48), and `account_held` tells the bridge to name the entry. A
+/// relying party with a reference never reads (R5-1, below). A plain file
+/// is the control.
+#[test]
+fn r4_1_c_a_files_reference_stays_in_the_passkeys_own_fields() {
+    let plain = read(&p1_file()).unwrap();
+    let mut v = vault();
+    assert!(!plain.account_held(&v, time()));
+    for (member, from, to) in [
+        ("username", "alice", "{REF:P@T:Login only}"),
+        ("username", "alice", "{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}"),
+        ("url", "https://example.com", "{REF:P@T:Login only}"),
+        ("url", "https://example.com", "{PASSWORD}"),
+    ] {
+        let file = read(&p1_with(member, from, to)).unwrap();
+        assert_eq!(
+            file.account_held(&v, time()),
+            member == "username",
+            "{member} {to}"
+        );
+        let id = place(&mut v, &file, Place::Imported, time()).unwrap();
+        let g = v.root.groups.iter().find(|g| g.name == IMPORTED).unwrap();
+        let e = g.entries.iter().find(|e| e.uuid == id).unwrap();
+        let (user, url) = match member {
+            "username" => ("", "https://example.com"),
+            _ => ("alice", ""),
+        };
+        assert_eq!(
+            (e.value("UserName"), e.value("Title"), e.value("URL")),
+            (user, "example.com (Passkey)", url),
+            "{member} {to}"
+        );
+        if member == "username" {
+            assert_eq!(e.value("KPEX_PASSKEY_USERNAME"), to, "kept exactly");
+        }
+        assert!(!e.value("UserName").contains('{') && !e.value("URL").contains('{'));
+    }
+    let id = place(&mut v, &plain, Place::Imported, time()).unwrap();
+    let g = v.root.groups.iter().find(|g| g.name == IMPORTED).unwrap();
+    let e = g.entries.iter().find(|e| e.uuid == id).unwrap();
+    assert_eq!(
+        (e.value("UserName"), e.value("URL")),
+        ("alice", "https://example.com"),
+        "control"
+    );
+}
+
+/// Lead ruling R4-1 (c) (C1R3-4, amending E7-S5's ruling (12)): a key from a
+/// file comes from outside, so it must be a key pair larsal-crypto proves.
+/// Checker 2's C2-P1 key in a file (an RS256 modulus whose last byte is XOR
+/// 2): it parses, it is no pair, MI04-24, nothing is read to place. The
+/// same key unchanged is the control.
+#[test]
+fn r4_1_c_a_file_key_that_is_no_key_pair_is_refused() {
+    use larsal_crypto::base64::{self, Form};
+    use larsal_crypto::sign::{PasskeyAlg, PasskeyKey};
+    let pem = PasskeyKey::generate(PasskeyAlg::Rs256)
+        .unwrap()
+        .to_pem()
+        .unwrap();
+    let body: String = pem
+        .expose()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let mut der = base64::decode(Form::Padded, &body).unwrap();
+    // The modulus ends just before e = 65537 (02 03 01 00 01).
+    let e = der
+        .windows(5)
+        .position(|w| w == [0x02, 0x03, 0x01, 0x00, 0x01])
+        .unwrap();
+    der[e - 1] ^= 2;
+    let broken = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        base64::encode(Form::Padded, &der)
+    );
+    assert!(PasskeyKey::from_pem(&broken).is_ok(), "it parses");
+    let k1 = K1.replace('\n', "\\n");
+    let good = p1_with("privateKey", &k1, &pem.expose().replace('\n', "\\n"));
+    assert!(read(&good).is_ok(), "the RS256 key itself");
+    let d = Dir::new("r41c");
+    let path = d.file(
+        "n.passkey",
+        &p1_with("privateKey", &k1, &broken.replace('\n', "\\n")),
+    );
+    let problem = read_file(&path).unwrap_err();
+    assert_eq!(problem, Problem::BadKey);
+    assert_eq!(
+        problem.message("n.passkey"),
+        "n.passkey does not hold a usable private key."
+    );
+}
+
+/// Lead ruling R5-1 (C1R4-1; INT-04.47, D-INT04-13): the file reader asks of
+/// `relyingParty` the question the exchange import asks (`rp_ok`, a host
+/// name as WebAuthn Level 3's RP ID is). One it refuses reads as missing:
+/// MI04-23 names `relyingParty` in its list, in the card's order, and
+/// nothing is read to place. A reference, an empty label, an IP address, a
+/// port, an empty value and a value that is no text are refused; a demo
+/// host name is taken.
+#[test]
+fn r5_1_int04_47_a_relying_party_that_is_no_rp_id_reads_as_missing() {
+    for rp in [
+        "{REF:P@T:Login only}",
+        "a..b",
+        "1.2.3.4",
+        "example.com:443",
+        "",
+    ] {
+        assert_eq!(
+            read(&p1_with("relyingParty", "example.com", rp)).map(|f| f.relying_party),
+            Err(Problem::Missing("relyingParty".into())),
+            "{rp:?}"
+        );
+    }
+    let file = String::from_utf8(p1_file()).unwrap();
+    let number = file.replace(r#""relyingParty": "example.com""#, r#""relyingParty": 5"#);
+    assert_eq!(
+        read(number.as_bytes()).map(|f| f.relying_party),
+        Err(Problem::Missing("relyingParty".into())),
+        "not text"
+    );
+    let d = Dir::new("r51");
+    let path = d.file(
+        "r.passkey",
+        br#"{"relyingParty":"{REF:P@T:Login only}","url":"https://example.com","username":"dan"}"#,
+    );
+    let problem = read_file(&path).unwrap_err();
+    assert_eq!(
+        problem.message(&name(&path)),
+        "r.passkey is incomplete. Missing: relyingParty, credentialId, userHandle, privateKey"
+    );
+    let taken = read(&p1_with("relyingParty", "example.com", "site-a.test")).unwrap();
+    assert_eq!(taken.relying_party, "site-a.test");
+}
+
+/// Lead ruling R6-2 (C1R5-2; INT-04.47), with Checker 1's round 5 probe P3
+/// adopted: a relying party the reader takes comes with its ASCII letters
+/// lowered, as the exchange import stores an RP ID, since passkey.get
+/// compares it with the request's RP ID, lowered (larsal-browser int04
+/// `r6_2_…` signs with one); the reader asks `rp_ok` of the decoded text
+/// (a JSON escape hides no brace) and refuses its edges; a repeated member
+/// is no data.
+#[test]
+fn r6_2_c1r5_p3_the_reader_lowers_the_rp_id_and_asks_rp_ok_of_the_decoded_text() {
+    for (rp, taken) in [
+        ("EXAMPLE.COM", Some("example.com")),
+        ("Site-A.Test", Some("site-a.test")),
+        ("xn--bcher-kva.example", Some("xn--bcher-kva.example")),
+        ("localhost", Some("localhost")),
+        (r"\u007bREF:P@T:Login only\u007d", None),
+        ("example.com.", None),
+        ("[::1]", None),
+        ("site-a.test/path", None),
+        (" site-a.test", None),
+        ("site-a.test%2F", None),
+        ("%USERPROFILE%", None),
+    ] {
+        let got = read(&p1_with("relyingParty", "example.com", rp)).map(|f| f.relying_party);
+        let want = taken
+            .map(str::to_owned)
+            .ok_or(Problem::Missing("relyingParty".into()));
+        assert_eq!(got, want, "{rp:?}");
+    }
+    let long = format!("{}.example", "a".repeat(250));
+    assert!(read(&p1_with("relyingParty", "example.com", &long)).is_err());
+    let file = String::from_utf8(p1_file()).unwrap();
+    let dup = file.replacen(
+        r#""relyingParty": "example.com""#,
+        r#""relyingParty": "site-a.test", "relyingParty": "{REF:P@T:Login only}""#,
+        1,
+    );
+    assert_eq!(
+        read(dup.as_bytes()).map(|f| f.relying_party),
+        Err(Problem::NoData)
+    );
+}
+
+/// Lead ruling R6-4 (C1R5-3): `place` keeps its guard on the title as a
+/// second gate behind `read` (R5-1), pinned here: a relying party that
+/// `read` would refuse, set on a read file directly, never reaches the new
+/// entry's title, which the fill, Auto-Type and search resolve (MOD-08.28).
+#[test]
+fn r6_4_place_keeps_a_refused_relying_party_out_of_the_title() {
+    let mut file = read(&p1_file()).unwrap();
+    let mut v = vault();
+    for rp in ["{REF:P@T:Login only}", "{PASSWORD}"] {
+        assert!(read(&p1_with("relyingParty", "example.com", rp)).is_err());
+        file.relying_party = rp.to_owned();
+        let id = place(&mut v, &file, Place::Imported, time()).unwrap();
+        let g = v.root.groups.iter().find(|g| g.name == IMPORTED).unwrap();
+        let e = g.entries.iter().find(|e| e.uuid == id).unwrap();
+        assert_eq!(e.value("Title"), " (Passkey)", "{rp}");
+    }
+}

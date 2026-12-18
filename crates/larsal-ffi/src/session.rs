@@ -1277,6 +1277,8 @@ impl Session {
         self.ssh_locked(Some(vault));
         // D-02-5: the generator's value goes with any lock.
         self.drop_generated();
+        // INT-04.E24.21: a credential exchange of this vault ends and wipes.
+        crate::exchange::locked(self, Some(vault));
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
         // FIL-05.14: a folder this vault's password opened locks with it.
@@ -1305,6 +1307,7 @@ impl Session {
         // INT-06.E24.15, LD-387: every SSH key goes first.
         self.ssh_locked(None);
         self.drop_generated();
+        crate::exchange::locked(self, None);
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
         // FIL-05.14: every encrypted folder locks too.
@@ -1370,6 +1373,7 @@ impl Session {
         // INT-06.E24.15, LD-387: the vault's SSH keys go first.
         self.ssh_locked(Some(vault));
         self.drop_generated();
+        crate::exchange::locked(self, Some(vault));
         // FIL-02.14: a running file operation stops at its next safe point.
         crate::files::revoke_all(self);
         // FIL-05.14: a folder this vault's password opened locks with it.

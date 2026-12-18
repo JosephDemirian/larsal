@@ -179,8 +179,8 @@ final class MainWindowModel {
         files?.revoke()  // FIL-02.14
         lockFolders(of: id)  // FIL-05.14
         vaultMenu = false
-        // APP-02.15 step 7 (F-122): editor edits or a changed open copy ask
-        // MSG-LOCK-DISCARD-EDIT first.
+        PasskeyExchanges.closeSheets(of: id, in: session)  // R3-7: APP-02.15 step 5, before the questions
+        // APP-02.15 step 7 (F-122): editor edits or a changed open copy ask MSG-LOCK-DISCARD-EDIT first.
         if askEditor(id, then: { [weak self] in self?.lock(id) }) { return }
         // APP-02.15 step 8 (E5-S10): unsaved changes save or ask first, in
         // front (an Auto-Type relock runs behind another app, INT-05.32).

@@ -33,6 +33,14 @@ struct VaultMenuItems: View {
             state.list.map { PasskeyImports.start(session: $0.session, vault: $0.vault.id) }
         }
         .disabled(state.list == nil)
+        // E24-S5 (INT-04.E24.12 to .14): the selected passkey out, or passkeys in, by credential exchange.
+        Button("Move Passkeys…") {
+            guard let model = state.list else { return }
+            let selected = state.entry.flatMap { $0.passkey == nil ? nil : [$0.id] } ?? []
+            let vault = model.vault
+            PasskeyExchanges.start(session: model.session, vault: vault.id, name: vault.name, selected: selected)
+        }
+        .disabled(state.list == nil)
         Button("Merge Another Vault…") {}.disabled(true)
     }
 }

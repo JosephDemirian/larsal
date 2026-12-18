@@ -301,8 +301,9 @@ pub fn copy_context<'a>(
     }
 }
 
-/// LD-170 (4): the one-time password and passkey fields.
-fn copy_hidden(name: &str) -> bool {
+/// LD-170 (4): the one-time password and passkey fields. Show, Copy and
+/// Auto-Type (R4-1 (d)) give nothing for their `{S:…}`.
+pub fn copy_hidden(name: &str) -> bool {
     otp_field(name) || name.starts_with(crate::search::run::PASSKEY)
 }
 

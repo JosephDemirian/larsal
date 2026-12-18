@@ -49,4 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.open(paths)
         URLOpen.handle(links, front: front)
     }
+
+    /// E24-S5 (INT-04.E24.13): the OS's credential exchange activity; every other activity is not Larsal's.
+    func application(
+        _ application: NSApplication, continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        PasskeyExchanges.receive(userActivity)
+    }
 }

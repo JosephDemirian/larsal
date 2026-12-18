@@ -314,9 +314,12 @@ impl Session {
             key_pause_ms: number("autotype.key_delay_ms"),
         };
         let zone = Offset(offset);
+        // R4-1 (d), LD-170 (4): `{S:…}` of a one-time password or passkey
+        // field types nothing, as Show and Copy give nothing for it.
         let ctx = Context {
             vault_dir: open.dir,
             zone: &zone,
+            hidden: larsal_core::refs::copy_hidden,
             ..Context::new(Some(open.vault), views::now())
         };
         let plan = larsal_autotype::plan(sequence, entry, &ctx, &opts)?;
@@ -671,6 +674,52 @@ mod tests {
         assert_eq!(
             s.autotype_choose(0, AutoTypeAction::Login, 0),
             AutoTypeChosen::Gone
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Lead ruling R4-1 (d) (LD-170 (4)): a run's plan gives nothing for
+    /// `{S:…}` of a one-time password or a passkey field, as Show and Copy
+    /// give nothing (Checker 2 typed a 236-character private key from
+    /// `{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}`); the text around them is typed.
+    #[test]
+    fn r4_1_d_a_run_types_nothing_of_a_one_time_password_or_passkey_field() {
+        let (s, v, quiet, dir) = quiet("r4-1-d");
+        let id = crate::views::parse_id(&quiet, crate::session::LarsalError::UnknownEntry).unwrap();
+        s.with_edit(v, |vault, _, _, _| {
+            larsal_core::edit::change_entry(vault, id, crate::views::now(), |e| {
+                for (n, value) in [
+                    ("otp", "otpauth://totp/demo?secret=JBSWY3DPEHPK3PXP"),
+                    (
+                        "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+                        "-----BEGIN PRIVATE KEY-----demo",
+                    ),
+                ] {
+                    e.set_field(
+                        n.into(),
+                        larsal_model::Field {
+                            value: larsal_crypto::secret::SecretString::from(value),
+                            protected: true,
+                        },
+                    );
+                }
+                e.auto_type.associations[0].sequence =
+                    "x{S:otp}{S:KPEX_PASSKEY_PRIVATE_KEY_PEM}y".into();
+            })
+            .map_err(|e| crate::edit::refused(&e))
+        })
+        .unwrap();
+        let AutoTypeStart::Picker { list } = s.autotype_start("Quiet".into(), 0) else {
+            panic!("always ask is on: a picker")
+        };
+        assert_eq!(list.rows.len(), 1);
+        let AutoTypeChosen::Type { plan } = s.autotype_choose(0, AutoTypeAction::Login, 0) else {
+            panic!("the row is typed")
+        };
+        assert_eq!(
+            s.autotype_type(plan, Arc::new(Same)),
+            AutoTypeEnd::Finished { keys: 2 },
+            "x and y only"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

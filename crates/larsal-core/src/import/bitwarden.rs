@@ -349,7 +349,19 @@ fn passkey(d: &mut Draft, c: &Json) -> R<()> {
         Err(_) => d.remove("KPEX_PASSKEY_PRIVATE_KEY_PEM"),
     }
     d.set("KPEX_PASSKEY_USERNAME", c.get("userName").text(), false)?;
-    d.set("KPEX_PASSKEY_RELYING_PARTY", c.get("rpId").text(), false)?;
+    // LD-143 (4b), R5-2: an `rpId` that is no host name as a WebAuthn RP ID
+    // is (the exchange import's test) leaves no relying party field, also
+    // when an earlier credential set one, as (4) leaves no PEM: the login
+    // matcher resolves that field (INT-04.8). The login imports as before.
+    // R6-2: stored with its ASCII letters lowered, as the exchange import
+    // stores an RP ID: passkey.get compares it with the request's, lowered.
+    let rp = c.get("rpId").text();
+    if crate::exchange::rp_ok(rp.expose()) {
+        let rp = SecretString::new(crate::exchange::lowered(rp.expose()));
+        d.set("KPEX_PASSKEY_RELYING_PARTY", rp, false)?;
+    } else {
+        d.remove("KPEX_PASSKEY_RELYING_PARTY");
+    }
     d.set("KPEX_PASSKEY_USER_HANDLE", c.get("userHandle").text(), true)?;
     // D-INT04-19 (review R5-01): both backup flags set, as INT-04.48 writes
     // them; Bitwarden registers and signs every passkey with BE and BS set.

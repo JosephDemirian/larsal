@@ -278,35 +278,58 @@ pub fn new_entry(vault: &Vault, group: Uuid, group_icon: bool) -> Result<Entry, 
 /// # Errors
 /// `NoSuchGroup`; `InRecycleBin`; `FieldTooLarge` (MOD-01.9);
 /// `AttachmentName`; `RandomSource`.
-pub fn add_entry(vault: &mut Vault, group: Uuid, mut e: Entry, now: Time) -> Result<Uuid, Error> {
+pub fn add_entry(vault: &mut Vault, group: Uuid, e: Entry, now: Time) -> Result<Uuid, Error> {
+    add_entries(vault, group, vec![e], now)?
+        .first()
+        .copied()
+        .ok_or(Error::NoSuchGroup)
+}
+
+/// [`add_entry`] for each of `entries`, in order, all or none, against one
+/// set of the vault's ids (E24-S5 R4-9 (a): an import of 10,000 passkeys
+/// made that set 10,000 times).
+///
+/// # Errors
+/// As [`add_entry`]; the vault is then unchanged.
+pub fn add_entries(
+    vault: &mut Vault,
+    group: Uuid,
+    entries: Vec<Entry>,
+    now: Time,
+) -> Result<Vec<Uuid>, Error> {
     if tree::group(vault, group).is_none() {
         return Err(Error::NoSuchGroup);
     }
     if recycle::group_in_bin(vault, group) {
         return Err(Error::InRecycleBin);
     }
-    check_entry(&e)?;
-    let taken: HashSet<Uuid> = tree::all_entry_ids(vault).into_iter().collect();
-    if e.uuid.is_zero() || taken.contains(&e.uuid) {
-        e.uuid = tree::fresh_id(|u| taken.contains(&u))?;
+    let mut taken: HashSet<Uuid> = tree::all_entry_ids(vault).into_iter().collect();
+    let mut ready = Vec::with_capacity(entries.len());
+    for mut e in entries {
+        check_entry(&e)?;
+        if e.uuid.is_zero() || taken.contains(&e.uuid) {
+            e.uuid = tree::fresh_id(|u| taken.contains(&u))?;
+        }
+        taken.insert(e.uuid);
+        let t = &mut e.times;
+        (
+            t.creation,
+            t.last_modification,
+            t.last_access,
+            t.location_changed,
+            t.expiry,
+        ) = (now, now, now, now, now);
+        t.expires = false;
+        t.usage_count = 0;
+        e.history.clear();
+        ready.push(e);
     }
-    let t = &mut e.times;
-    (
-        t.creation,
-        t.last_modification,
-        t.last_access,
-        t.location_changed,
-        t.expiry,
-    ) = (now, now, now, now, now);
-    t.expires = false;
-    t.usage_count = 0;
-    e.history.clear();
-    let id = e.uuid;
+    let ids = ready.iter().map(|e| e.uuid).collect();
     tree::group_mut(vault, group)
         .ok_or(Error::NoSuchGroup)?
         .entries
-        .push(e);
-    Ok(id)
+        .extend(ready);
+    Ok(ids)
 }
 
 /// True when two versions hold the same stored values (MOD-01.26): every

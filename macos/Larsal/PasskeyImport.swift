@@ -48,11 +48,12 @@ final class PasskeyImport {
         }
     }
 
-    /// The vault list's choice: its groups, MI04-16 and MI04-17 again.
+    /// The vault list's choice: its groups, MI04-16 and MI04-17 again; the dialog now ends with that vault.
     func choose(vault: UInt64) {
         self.vault = vault
         group = ""
         refill()
+        if PasskeyImports.shown === self { PasskeyImports.watch(self) }
     }
 
     /// The group list's choice: the entry list is filled again.
@@ -77,11 +78,13 @@ final class PasskeyImport {
         return group.isEmpty ? .imported : .newIn(group: group)
     }
 
-    /// Import: Rust reads and checks the file again and stores the passkey.
+    /// Import: Rust reads and checks the file again and stores the passkey. R4-1 (c): when the file's account name
+    /// is a placeholder or a reference, the entry's user name stays empty and Rust's words name the entry.
     func importNow() {
         do {
-            _ = try session.importPasskey(vault: vault, path: path, place: place)
+            let made = try session.importPasskey(vault: vault, path: path, place: place)
             PasskeyImports.close()
+            if let held = made.held { PasskeyImports.alert(held) }
         } catch {
             problem = message(error)
         }
@@ -100,6 +103,8 @@ enum PasskeyImports {
     /// Shows the placement dialog, or hides it with `nil`.
     static var present: (PasskeyImport?) -> Void = { PasskeyImportPanel.present($0) }
     private(set) static var shown: PasskeyImport?
+    /// APP-02.15 step 5: Rust ends the dialog when its vault locks or closes, or on Lock Everything.
+    private static var watching: SheetWatch?
 
     /// Import Passkey… for vault `vault`; `entry`: the entry level's entry.
     static func start(session: Session, vault: UInt64, entry: String? = nil) {
@@ -107,15 +112,23 @@ enum PasskeyImports {
         do {
             let lines = try session.readPasskeyFile(path: path)
             close()
-            shown = PasskeyImport(session: session, vault: vault, path: path, lines: lines, entry: entry)
-            present(shown)
+            let model = PasskeyImport(session: session, vault: vault, path: path, lines: lines, entry: entry)
+            shown = model
+            watch(model)
+            present(model)
         } catch {
             alert(message(error))
         }
     }
 
-    /// Cancel, Escape, or after Import.
+    /// The dialog ends with the vault it shows.
+    static func watch(_ model: PasskeyImport) {
+        watching = model.session.watchSheet(vault: model.vault, sheet: SheetEnd { close() })
+    }
+
+    /// Cancel, Escape, after Import, or a lock or a close of its vault.
     static func close() {
+        watching = nil
         guard shown != nil else { return }
         shown = nil
         present(nil)
@@ -255,5 +268,33 @@ struct PasskeyPlacementView: View {
                     choose: { model.target = $0 })
             }
         }
+    }
+}
+
+/// APP-02.15 step 5 for a sheet that shows one vault's rows (the exchange sheet, the Import Passkey dialog): Rust
+/// calls it inside the lock or the close of that vault, or Lock Everything, and on the main thread the sheet is
+/// gone when the lock returns.
+nonisolated final class SheetEnd: VaultSheet {
+    private let end: @MainActor @Sendable () -> Void
+
+    init(_ end: @escaping @MainActor @Sendable () -> Void) {
+        self.end = end
+    }
+
+    func ended() {
+        onMain(end)
+    }
+}
+
+/// INT-04.E24.13's configuration check of the credential provider extension's Info.plist (E24-S4 builds and
+/// signs it): exchange on, and the version list exactly `["1.0"]` as strings (a number is refused).
+enum ExchangeConfig {
+    static func valid(_ info: [String: Any]) -> Bool {
+        guard let attributes = (info["NSExtension"] as? [String: Any])?["NSExtensionAttributes"] as? [String: Any],
+            let provider = attributes["ASCredentialProviderExtensionCapabilities"] as? [String: Any],
+            let versions = provider["SupportedCredentialExchangeVersions"] as? [Any]
+        else { return false }
+        return provider["SupportsCredentialExchange"] as? Bool == true && versions.count == 1
+            && versions.first as? String == "1.0"
     }
 }
