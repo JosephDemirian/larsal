@@ -36,6 +36,7 @@ pub mod breach;
 pub mod clone;
 pub mod edit;
 pub mod error;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod exchange;
 pub mod expiry;
 pub mod export;
