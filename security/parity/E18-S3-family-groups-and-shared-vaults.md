@@ -116,7 +116,7 @@ Power (pmset): 01:40, battery 85 %, discharging, powermode 2; 02:07, AC, chargin
 | C2R4-2 (Low): the web's served-code limit reaches the family's shared vaults through any one member's web unlock, and the words do not say so | Agreed. Words in m47 (L2): LD-872 and WEB-01.22 gain the sentence (the rows' LD-872 edit and card item F2); `MSG-WEB-SERVED-CODE`'s "what you open here" to W-21; the point to E18-S7's sharing words and LD-869's later larsal-web story |
 | E4-S14b's note C12 (Low, in its own block): `share::open` (share.rs:219 to :239), the path of a shared run's merge, does not call `protect_all_passwords` | Agreed and confirmed by reading: the shared unlock flags every Password through `run_open`, the run's merge-and-save path does not, so only the in-file flag differs; every value stays inside the encrypted file. The row is E4-S14b's, to the next story that edits share.rs |
 
-The Builder's rows of rounds 1 to 3 (proposed-findings.md) are judged in E18-S3-proposed-rows.md: each closed row's named test is at the top and ok in Verify's runs (H1, H2), and each open row names the story that takes it.
+The Builder's rows of rounds 1 to 3 (proposed-findings.md) are judged in the section "Reviewer rows, rounds 1 to 4" below: each closed row's named test is at the top and ok in Verify's runs (H1, H2), and each open row names the story that takes it.
 
 ## The open and carried rows
 
@@ -227,3 +227,104 @@ Paths under Verify's root /private/tmp/larsal-m47v-e18s3-QL4Aw112 unless they st
 - Proof: this page; commit `a112835defa7082e360aa365ab3dd9f30fdeb39b`; part 1 /private/tmp/larsal-gc-a112835-n2kH Overall PASS, static 19 of 19, 972.5 s; part 2 /private/tmp/larsal-gc-a112835-tPVW Overall PASS, Rust 7,045 passed and 0 failed in 213 of 213 programs, 1,993.8 s; part 3 /private/tmp/larsal-gc-a112835-jBFx Overall PASS, Swift 707 of 707, APP-09 19, docs 26, fuzz 47 routes with proto_share, 1,458.6 s; 0 names lost and 0 newly ignored in each; the story's 146 new tests ok in part 2; Verify's H1 (655 passed, 0 failed) and H2 (268 passed, 0 failed); 10 mutants KILLED and the conflict fix's undo red; Checker 2's probe and wipe probes ok at the top.
 - Open: C2R2-3 (High) and L1 (Low) to E18-S4, and the rows above; nothing Critical.
 - Next step: the lead puts this page at `security/parity/E18-S3-family-groups-and-shared-vaults.md` and, in m47's records commit, sets E18-S3's status line, writes the card words (A1 to F2), adds the LD rows (with the LD-872 edit) and the findings rows of E18-S3-proposed-rows.md, and runs the name guard.
+
+## Reviewer rows, rounds 1 to 4
+
+### The m42 lead rows carried to E18-S3
+
+| Row | State at E18-S3's head | Proof |
+|---|---|---|
+| m42 lead row 15 (D-SHR02-3 (a), R2-5's limits) | closed: `MAX_GROUP_ENTRIES` = 256 and `MAX_ACCOUNT_GROUPS` = 4 in larsal-proto limits.rs; an entry at `seq` 257 is refused (403; every Mac `MSG-GROUP-BAD-LIST`); an `add` or a `create` that would make an account a member of a fifth group gets 403; card words in proposed-cards.md A2 | proto `shr02_t15_row15_an_entry_at_seq_257_fails_step_7`; server `shr02_t15_row15_an_entry_at_seq_257_is_refused_with_403`, `shr02_t15_row15_a_fifth_group_is_refused_for_an_add_and_a_create`; sync `shr02_t15_row15_an_entry_at_seq_257_is_a_bad_list_on_a_mac`; M03 (seq 257 off by one), M04a (a create's fifth group), M04b (an add's fifth group): killed |
+| m42 lead row 13 (a), F-1319 (F-1, T-C2-1) | closed: Checker 1's `c1r2_gate_asked_again_after_a_412` and Checker 2's `c2_r2_2_a_412_then_a_refused_reply_ends_the_append` adopted as they are (crates/larsal-sync/src/group/tests/c1r2.rs, c2.rs) | X1 (Checker 1's CM4h, Checker 2's C2M1): killed |
+| m42 lead row 13 (b), F-1320 (F-2) | closed: `c1r2_a_read_neither_replays_nor_verifies` adopted (crates/larsal-server/src/groups/tests/c1r2.rs) | X2 (CM14): killed |
+| m42 lead row 13 (c), F-1321 (F-3, T-C2-5) | closed: `c1r2_the_index_equals_the_replayed_state_on_mixed_lists` (server), `c1r2_the_index_reads_agree_with_the_list` (sync), `c2_shr02_15_an_account_taken_out_twice_reads_up_to_its_latest_removal` (server) adopted | X3 (CM19, C2M31): killed |
+| m42 lead row 13 (d), F-1322 (F-4) | closed: `c1r2_a_groups_file_that_does_not_open_is_not_overwritten` adopted | X4 (CM21): killed |
+| m42 lead row 13 (e), F-1323 (F-5, F-C2-1, T-C2-2) | closed: an append answers membership and `If-Match` from one member index row and the groups row before the stored list is read and replayed, keeping 404 before 412 for a non-member; `c2_r2_5_random_runs_keep_the_index_equal_to_the_replay` adopted; card words A3 | M06 (C2M2: the `If-Match` compare moved before the caller's membership): killed |
+| m42 lead row 13 (f), F-1324 (F-C2-2, D-3) | closed: `Groups::save` checks the 4 MiB limit before it writes; the over-size state is not written and the old file stays; `c2_f2_a_groups_file_over_4_mib_is_never_written` is Checker 2's test turned into the proof of the fix; card words A4; no message of its own (no product caller writes the file yet) | M05 (the size check dropped): killed |
+| m42 lead row 13 (g), F-1325 (T-C2-3) | closed: `c2_shr02_9_a_head_at_the_last_entry_with_another_hash_is_a_bad_list` adopted | X5 (C2M6): killed |
+| m42 lead row 13 (h), F-1326 (T-C2-4) | closed: `c2_shr02_8_a_201_without_its_etag_is_not_taken` adopted | X6 (C2M9): killed |
+| m42 lead row 13 (j), F-1328 (N-C2-1) | closed: a group list naming one id twice is refused whole (`Fail::Protocol`); `c2_a_group_listed_twice_is_refused_whole`; card words A1 | M01 (the check dropped): killed |
+| m42 lead row 13 (k), F-1329 (N-C2-2) | closed: `group::sign` and `group::draft` are `pub(crate)` | by reading (crates/larsal-sync/src/group.rs) and the build (no caller outside the crate) |
+| m42 lead row 13 (l) (Checker 2's card notes; its client cap is F-1328's) | closed as card words (proposed-cards.md A2, A3, A5); the client cap is code: a group list of more than 4 ids is refused whole (`c2_a_group_list_over_four_groups_is_refused_whole`); the server's 403 for a fifth group covers a `create` | M02 (the cap dropped), M04a (the create's 403 dropped): killed |
+| m42 lead row 14 (b) (E18-S2's carried work) | closed: every wrap route refuses a record of another suite (400 on PUT) and relays only the hybrid suite (LD-674 (a)); SHR-01.17 (`shr01_17_a_wraps_reply_over_4_mib_is_refused`), SHR-01 T23 (`shr01_t23_ld674_a_classical_wrap_is_refused_and_deleted`), SHR-02 T09's wrap part (`shr02_t09_an_injected_groups_wrap_is_never_asked_for`), SHR-02 T12, T13, T15, T25, T29: each by its test in check_by_check | M07 (a PUT of another suite stored), M08 (a stored record of another suite relayed), M25 (the 4 MiB limit one byte off): killed |
+| m42 lead row 14 (c), F-1340 | closed by card words (proposed-cards.md A6): the class is the rule, as the server names no step | none needed |
+| m42 lead row 14 (d) | (1) closed: `row14_d1_a_blocked_group_uploads_nothing`; since round 2 one gate after every read of the list in a run (R2-4): `checks::shr02_11_a_group_blocked_inside_a_run_opens_and_sends_nothing`; (2) closed: `row14_d2_a_personal_put_cannot_take_a_group_vault_id`; (3) carried to the first story that loads or writes the groups file in product code (E18-S4's wipe or E18-S7's screens): none does at this head, and `Groups::load` fails closed already; (4) as row 15 | M20 (the gate dropped), R04 (not asked after the read inside the check), M21 (a PUT on a group vault id takes the personal path): killed |
+| E18-S2's Checker 1 table, SHR-02 T05 | closed: 'no upload to V' through the real upload path: after the rollback the run sends no PUT; an honest run after it sends one (200) | `shr02_t05_a_rollback_sends_no_upload` |
+| E18-S2's Checker 1 table, SHR-02 T06 | 'V still opens on B' closed as far as E18-S3's unlock reaches (`shr02_t12_t06_an_upload_from_another_branch_is_a_fork_and_v_still_opens`); 'still unlocks' through the sheet carried to E18-S8 | as named |
+| CRY-05 T18's shared part, LD-667 | closed: a shared upload's `Upload-Signature` is the composite signature, 4,498 characters; the head is under 32 KiB; the server and every Mac verify it | `shr01_t19_t01_t02_cry05_t18_a_new_shared_vault` |
+| SHR-03 T31 (LD-667) | its hybrid wraps part closed (LD-674 (a)'s tests); the join (reveal, relay, codes) carried to E18-S4 | as named |
+
+### Round 1's reviewers: every finding and its state at round 2's head
+
+B, M, L and N numbers are Checker 1's result (builds/e18s3/r1/results-r1213/c1.json), C2 numbers Sensitive Checker 2's (c2.json). "closed" means: the code is changed as the ruling says and the named test fails without the change (proof/mutants-r2.tsv).
+
+| Finding | State | Proof |
+|---|---|---|
+| B1, C2-4 (High, Medium): a stop or a lost reply after the `create` loses the new vault | closed (R2-3) | `making::shr01_t19_a_lost_reply_of_the_create_draws_no_second_key`, `stops::shr01_t19_a_stop_anywhere_in_making_a_vault_goes_on` and the rest of `making::`; R03a to R03l |
+| B2, C2-2 (High, Medium): a stop while V moves to a new epoch locks V on that Mac | closed (R2-2) | `stops::shr01_8_v_opens_after_a_stop_anywhere_in_a_merge_over_a_new_epoch`, `stops::shr01_8_v_opens_after_a_stop_anywhere_in_an_upload_over_a_new_epoch`, `stops::shr01_16_a_merge_keyed_past_its_version_moves_no_epoch`; R02a to R02d |
+| B3, C2-3 (High, Medium): a save made while a PUT is open is written over | closed (R2-1) | `stops::shr01_14_a_save_while_the_put_is_open_stays_and_goes_up_next`, `stops::syn03_5_step_3_a_save_just_before_the_merge_is_in_it`; R01a to R01f |
+| M1, C2-1 (Medium): a group blocked by the list read inside a run still takes the version | closed (R2-4) | `checks::shr02_11_a_group_blocked_inside_a_run_opens_and_sends_nothing`; R04, R04b, M20 |
+| L1, C2-12 (1) (Low): a Blocked group shows `MSG-GROUP-BAD-LIST`, not `MSG-GROUP-KEY-CHANGED` | carried to E18-S4, its launch line (h) (R2-7); the two message places stay as they are | none here |
+| L2 (Low): a Mac's first run heals no missing wrap | closed (R2-10) | `wraps::shr01_11_a_first_run_heals_too`; R10 |
+| L3, C2-10 (Low): a wrap that came with the list entries read inside the check is not used in that run | closed (R2-11) | `checks::shr01_13_a_wrap_that_came_with_the_new_entries_is_used`; R11 |
+| L4, C2-7 (Low): a server away in steps 2 or 5 of the check reads as a bad version | closed (R2-8) | `checks::syn03_10_a_server_away_during_the_check_is_offline`; R08a, R08b |
+| L5 (Low): a 429 ends the run with an error | closed (R2-5) | `checks::syn03_10_a_429_waits_and_tries_again`; R05, R05b, R05c |
+| L6 (Low): the link's kept values are never set | closed (R2-9) | `checks::syn03_7_the_links_kept_values_follow_each_version`, `checks::syn03_7_a_version_that_went_back_is_said_and_heals`; R09a to R09c |
+| L7 (Low): an old copy put back at V's path goes up as the newest version | closed (R2-25) | `stops::syn03_5_step_2_a_file_this_unlock_did_not_open_is_not_sent`; R25 to R25c |
+| L8, C2-5 (Low): a key that lost a race stays and is used | closed (R2-14) | `wraps::shr01_5_the_key_the_list_names_replaces_another`, `wraps::shr01_5_nothing_goes_up_under_a_key_the_list_does_not_name`; R14a, R14b |
+| L9, L10, C2-11 (Low): rules with no committed test | closed (R2-6, R2-12, R2-19, R2-21, R2-26): each rule has a test and a killed mutant | proof/mutants-r2.tsv: M31, M36, M37, M38, K02, K03, K07, K14, K15, K17, K18, K30, K32, K35, M20, M27b and K42h, `checks::syn03_5_step_4_a_put_answered_with_another_version_records_nothing` (c2_v) |
+| N1 (Note): the members-page half of SHR-02 T25 is not named with its story | closed (R2-27): check_by_check names E18-S7 | check_by_check |
+| C2-6 (Low): a drop of the server keeps a shared vault closed with the right password | closed in larsal-sync and larsal-ffi (R2-16); the sheet's kit field is carried to E18-S7, below | `unlock::syn04_9_a_dropped_server_signs_v_out_and_the_kit_still_opens_it`; R16a to R16d |
+| C2-8 (Low): a blob that does not open takes the place of the one that does | closed (R2-15) | `unlock::shr01_16_a_changed_blob_never_turns_the_right_password_into_a_wrong_one`; R15a to R15e |
+| C2-9 (Low): a reply that repeats items makes as many requests | closed (R2-17) | `wraps::shr01_13_a_junk_wraps_reply_costs_one_delete`, `wraps::shr01_11_heal_wraps_once_and_only_to_readers_of_this_macs_list`, `wraps::shr03_4_no_wraps_reply_asks_for_more_than_200`; R17a to R17c |
+| C2-12 (2), (3), (4), (6) (Nit): which calls want an unlocked vault; making and taking write over a file; `State::save` asks no size; a refused `create` leaves things behind | closed (R2-18, R2-3, R2-23) | larsal-sync `state::tests::shr01_16_a_state_over_1_mib_is_never_written`; `making::shr01_4_making_a_vault_writes_over_no_file`, `making::shr01_13_a_first_version_is_written_over_no_file`, `making::shr01_4_a_create_refused_for_good_leaves_nothing`; R18, R03e to R03j, R23a to R23f |
+| C2-12 (5) (Nit): `store::cas` compares the head's hash in SQL, after the constant-time compare of the check before the body | carried to E18-S4 (R2-13), which edits the group routes next; a head's hash is no secret | none here |
+| C2-13 (Low): after an honest change of Organizer every member gets a false key alarm | closed (R2-20) | `wraps::shr01_13_an_honest_change_of_organizer_raises_no_key_alarm`; R20a to R20c |
+| C2-14 (Low): `GET /v1/vaults` lists a group's vault to its maker after it left | carried to E18-S5 (R2-24), below | Sensitive Checker 2's test c2_g |
+
+### Round 2's reviewers: every finding and its state at round 3's head
+
+C2R2 numbers are Sensitive Checker 2's result on round 2 (builds/e18s3/r2/results-r1213/c2.json, c2-report.md), F numbers Checker 1's (c1.json, c1-report.md). "closed" means: the code is changed as the lead's round 3 ruling says and the named test fails without the change (proof/mutants-r3.tsv). Each Checker's probe is in the story under a card name; its old name is given.
+
+| Finding | State | Proof |
+|---|---|---|
+| C2R2-1 (High): an edited state file lets another person's password, or a kit they made up, open V | closed (R3-1): the device store label names the account by the SHA-256 of its identity key; an unlock reads only the labels of the account whose blob copy the password opened; a kit of another account is refused before any KDF | `owner::shr01_8_r3_1_another_persons_password_opens_nothing` (c2r2_p), `owner::shr01_8_r3_1_no_call_gives_the_key_without_the_account_password` (c2r2_k), `owner::shr01_7_r3_1_every_key_of_v_is_under_its_accounts_label`, `owner::shr01_4_r3_1_begin_keeps_no_key_for_another_accounts_link`; R31a to R31k |
+| C2R2-2 (Medium): a member's link with no version takes any list the server makes | closed (R3-2 (a)): with an empty copy of the group such a run ends with `MSG-GROUP-BAD-LIST` before any request | `lists::shr02_10_r3_2_a_link_with_no_version_takes_no_list_of_the_servers_own` (c2r2_n3), `lists::shr02_10_r3_2_a_run_never_takes_a_list_with_other_keys_for_this_account` (c2r2_n3a); R32a |
+| C2R2-3 (High): a replayed consent lets a new Mac accept the server's group | open, carried to E18-S4 (R3-3): the new row below | Checker 2's c2r2_q and fix3 are E18-S4's start |
+| C2R2-4 (Medium): a list the server makes while A makes a vault gets pinned, and honest groups stay blocked | closed (R3-2 (b)): while V is made the group and the pins go back unless the list holds this account's own `create` | `lists::shr02_10_r3_2_a_list_while_making_pins_nothing` (c2r2_n1), `lists::shr02_10_r3_2_a_list_while_making_leaves_the_other_family_alone` (n1a), `lists::shr02_10_r3_2_a_list_while_making_blocks_no_honest_family_later` (n1c), `lists::shr01_4_r3_2_a_list_while_making_does_not_end_making_for_good` (n1b); R32b |
+| C2R2-5 (Low): with a lost copy, a list from the server alone shows `MSG-GROUP-FORK` for good | closed (R3-2 (c)) | `lists::shr02_9_r3_2_a_server_alone_never_stops_a_group_for_good` (c2r2_n2); R32c |
+| C2R2-6 (Low): `F_1` is read twice while making, and one missed read deletes the new vault | closed (R3-2 (d)): one read per read of the list; a missed read ends with `MSG-SYNC-ERROR` and deletes nothing | `lists::shr01_4_r3_2_one_missed_read_of_the_key_takes_nothing_down` (c2r2_n4: the device store is asked once, for a lost reply and for a 403); R32d to R32f |
+| C2R2-7 (Low): a mistyped password shows "needs update" beside a blob copy of another version | closed (R3-4) | `owner::shr01_8_r3_4_a_mistyped_password_says_so_beside_a_blob_of_another_version` (c2r2_n6); R34a, R34b |
+| C2R2-8 (Nit): a local file saved at other KDF settings never goes up | open, carried to E18-S7 (R3-5): the new row below | none here |
+| C2R2-9 (Nit): three guards have no test | closed (R3-6) | `guards::syn06_6_r3_6_a_stopped_accounts_shared_run_sends_no_request` (Q21), `guards::shr01_4_r3_6_a_file_put_at_the_path_while_begin_writes_stays` (Q22), `guards::syn03_5_r3_6_a_file_put_at_the_path_before_a_first_version_stays` (Q23) |
+| F1 (Low): a 429 to a wrap's PUT or DELETE is not waited out | closed (R3-7), a 5xx with it | `checks::syn03_10_r3_7_a_429_or_a_5xx_to_a_wraps_delete_or_put_is_a_failed_try`; R37a to R37d |
+| F2 (Low): the server answers 500 to a member's DELETE of its own wrap at an epoch from 2^63 to 2^64 − 1 | closed (R3-8): 204 | larsal-server `groups::tests::shared::shr01_t10_the_wrap_routes_answer_from_the_stored_list`, larsal-sync `shr01_12_the_wrap_routes_at_the_http_layer`; R38 |
+| F3 (Low): the shared unlock keeps a state change in memory that did not reach the disk (F-325) | closed (R3-9) | larsal-ffi `sync::tests::f325_shr01_16_a_shared_unlock_not_written_keeps_memory_as_the_disk`; R15e, R39 |
+| F4 (Low): seven rules of round 2's code turn no committed test red | closed (R3-10): Checker 1's four tests and two asserts adopted, and the C47 assert | `unlock::shr01_8_a_file_no_key_opens_is_no_wrong_password` (C03), `making::shr01_13_a_first_version_is_written_over_no_file` (C05), `making::shr01_4_begin_makes_nothing_once_the_create_is_confirmed` (C08), `stops::syn03_5_a_save_that_fails_is_an_error_and_sends_nothing` (C10), `checks::syn03_10_a_vault_the_server_has_no_more_is_gone` (C16, C17), `unlock::shr01_16_a_changed_blob_never_turns_the_right_password_into_a_wrong_one` (C40), `making::shr01_4_a_key_the_device_store_does_not_give_takes_nothing_down` (C47) |
+| Checker 1's notes N1 to N5 | N2 (a member's link with no head takes the server's list into an empty copy) closed with C2R2-2; N3 (a caller that does not keep `saved_sha`) stays the callers' (E18-S4, E18-S7; the words of `run` and `begin` say it); N1, N4 and N5 ask nothing (round 2's open issues 3 and 4) | as named |
+
+### Round 3's reviewers: every finding and its state at round 4's head
+
+N numbers are Checker 1's result on round 3 (builds/e18s3/r3/c1-report.md), C2R3 numbers Sensitive Checker 2's (c2-report.md); both approved round 3's exact candidate. The lead's round 4 rulings say which are taken and which are carried.
+
+| Finding | State | Proof |
+|---|---|---|
+| N1 (Nit): no test pins the order of R3-8's check in larsal-server wraps.rs `delete_in` (Checker 1's K51 survives) | open, carried: the new row below, to the next story that edits crates/larsal-server/src/wraps.rs or crates/larsal-server/src/groups/tests/shared.rs, with Checker 1's three lines | none here; Checker 1's c1/proof/k51 |
+| N2 (Nit): proposed-LD.md named `stops::shr01_t19_a_stop_after_step_3_or_4_draws_no_second_key` | closed (round 4): the R3-7 row names `shr01_t19_a_stop_after_step_3_or_4_draws_no_second_key`, a test of `group::tests::shared` itself | proposed-LD.md |
+| N3 (Nit): the records said `wrap_status` gives `sync::other`; the code calls `client::other` | closed (round 4) in proposed-LD.md's R3-7 row and round 4's CANDIDATE-NOTES.md | as named |
+| N4 (Nit): T04's value was shortened as 63540c85...c5d5 in the check tables; it ends c0d5 | closed (round 4) in round 4's check-by-check table (CANDIDATE-NOTES.md, proof/check-by-check-r4.txt); rounds 1 to 3's tables stay as history | as named |
+| C2R3-1 (Nit): no test of the Builder pins that `begin` keeps nothing for a stopped account (Checker 2's X5 survives the Builder's tests) | open, carried: the new row below, to E18-S4, with Checker 2's c2r3_p4 | none here |
+| C2R3-2 (Low): AT-L22 while V is made: a fork the server makes ends with `MSG-GROUP-FORK`, not `MSG-GROUP-BAD-LIST`; nothing is kept | open as filed (round 3's AT-L22 row below), to E18-S8's AT-L22 run, with Checker 2's one-line fix | round 3's row |
+
+### Round 4's reviewers: every finding and its state at m47's top
+
+N and I numbers are Checker 1's result on round 4 (builds/e18s3/r4/results-r1218/c1.json, c1-report.md), C2R4 numbers Sensitive Checker 2's (c2.json, c2-report.md); both approved round 4's exact candidate. The lead's landing rulings L1 to L6 (builds/e18s3/r4-landing-rulings.md) say where each goes.
+
+| Finding | State | Proof |
+|---|---|---|
+| N1 (Nit/Info): a third silent place, four wrap rows in Main's every-route test (crates/larsal-server/tests/web03/join.rs:1217 to :1220, its four requests, `names.len()` 43) | closed, no row: test only and needed by the merged tree; the records name it (L4), and the merge round's LD row says so | `join::syn04_13_syn06_16_every_caller_meets_every_route`, ok at a112835 (Verify's H1, web03) |
+| N2 (Nit): vaults.rs's module doc has one uneven short line | open, carried: the new row below, to E18-S4 with L1's change (L5) | none here |
+| N3 (Nit): after A7, SYN-02.2's LD-870 sentence lists only the E20 stories | closed by card words in m47 (L3): card item F1 | the card |
+| N4 (Nit): CANDIDATE-NOTES.md says "47 pin rows move" | closed in m47's records: "47 pins in 44 rows" (L5) | Checker 1's count |
+| I1 (Info) with C2R4-1 (Info): a member account's browser session can read its family's shared vault and replace it with `If-Match` and the account's composite signature | open, Low, to E18-S4 (L1): the new row below, which takes the place of round 4's Info row | Checker 2's `c2r4_p1`, run again by Verify at a112835 |
+| C2R4-2 (Low): the web's served-code limit reaches the family's shared vaults through any one member's web unlock, and the words do not say so | closed as words in m47 (L2): LD-872 and WEB-01.22 gain the sentence (the LD rows' LD-872 edit; card item F2); `MSG-WEB-SERVED-CODE`'s "what you open here" and the sharing words are carried (the carried rows below) | the words |
