@@ -152,7 +152,7 @@ Seven of the eleven went red at the head on these same 33 files, run by the buil
 | The Mac lists the foreign passkey user name as a custom field (Info) | open | for the lead: leave it out of `view::fields`, and the two apps are one |
 | `MSG-OTP-UNSUPPORTED` missing from the page (Low) | open | E20-S8b part 2 |
 | C1-F6: `Instant::now` through Argon2's calibration (Info, lead row 17) | open | the next story that edits larsal-crypto's calibration |
-| MOD-12.17 not wired (Low, lead row 15) | open | E4-S14b |
+| MOD-12.17 not wired (Low, lead row 15) | closed by E4-S14b (m47), with F-1475's fix proof | E4-S14b |
 | C1R2-F7: the mask rule twice (Low, new) | open | the next story that changes larsal-core's view.rs or refs.rs |
 | C2 F1: a passkey placeholder read by search (Low, new) | open | the next story that changes larsal-core's search |
 | The Password shown as text (High), the missing zeroing allocator (High), `is:weak` without progress (Medium), `_name:` of a passkey field (Low), a long `is:weak` run (Info), the zxcvbn clock trap (Info) | closed by round 2 | the builder's rows, with their tests (all ok in part 2) and mutants |
