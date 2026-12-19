@@ -122,8 +122,8 @@ SHR-03.9 **The invitee adds the server** (SYN-01.2; SYN-06.12 pins by the kit's 
 SHR-03.10 **The upload of a shared vault** (P11: "signed … over vault id, version and SHA-256 of the bytes"; D-SHR02-1 (a)). Every PUT of a shared vault carries, in place of SYN-01.7's signature:
 - `Upload-Epoch: <epoch>` (decimal u64), the vault's current epoch at this Mac's head;
 - `Upload-List-Head: <seq>:<hash>` (decimal u64, a colon, 64 lowercase hex digits), this Mac's head;
-- `Upload-Signature: <base64url of 64 bytes>`, the identity key signing the field list (`sync-share-upload-v1`, `vault_id`, the new version as u64, the SHA-256 of the body, `group_id`, epoch as u64, head seq as u64, head hash).
-The server stores the three values and the signer's id with the version (SYN-02.3) and returns them on `GET /v1/vaults/{vault_id}` with `Upload-Signer`. A signature made with SYN-01.7's label `sync-upload-v1` is never accepted for a shared vault, nor this one for a personal vault. The new headers have fuzz targets (SYN-01.15).
+- `Upload-Signature: <base64url of 3,373 bytes>` (4,498 characters; LD-671, CRY-05.10), the composite identity key (CRY-05.5) signing the field list (`sync-share-upload-v1`, `vault_id`, the new version as u64, the SHA-256 of the body, `group_id`, epoch as u64, head seq as u64, head hash).
+The server stores the three values and the signer's id with the version (SYN-02.3) and returns them on `GET /v1/vaults/{vault_id}` with `Upload-Signer`. A signature made with SYN-01.7's label `sync-upload-v1` is never accepted for a shared vault, nor this one for a personal vault. The new headers have fuzz targets (SYN-01.15). (larsal-proto's `proto_share` target: the wrap routes, `Upload-Epoch`, `Upload-List-Head` and the wraps and missing replies.)
 
 SHR-03.11 **The server's write check** (P11: "the server refuses uploads (403)"; sync-server.md section 5: "The server will reject any attempt from a read-only user of a vault to upload data to that vault"). After SYN-01.6's precondition checks, for a vault of a group, in the state at the server's head:
 1. a caller who may not read the vault gets SYN-01.6's answer for a vault it may not read; a former member gets 403 (SHR-04.5);
@@ -142,7 +142,7 @@ SHR-03.12 **Every Mac's check of a version** (P11: "every client checks that eac
 5. in the state at the named head, the signer may edit the vault and `Upload-Epoch` is the vault's epoch;
 6. the epoch and the named head's `seq` are not below those of the last version this Mac accepted or uploaded for the vault (SHR-01.16): an honest server takes uploads only on its current head (SHR-03.11 step 4), so along the versions neither goes down;
 7. SYN-03.7's version and hash guard.
-Then SHR-01.3 and SHR-01.13. This is the check that counts: a server that accepts an upload it should have refused gains nothing.
+A server that does not answer the reads of steps 2 and 5 (no network, a timeout, a 5xx, a 429) is away, not wrong: the run goes on as SYN-03.10 says for that answer, and the version is neither taken nor called bad. Then SHR-01.3 and SHR-01.13. This is the check that counts: a server that accepts an upload it should have refused gains nothing.
 
 SHR-03.13 **Read-only, said plainly** (P11). For a member who may read but not edit a vault, Larsal opens that vault with editing turned off, and the members page and the vault's badge show `MSG-GROUP-READ-ONLY` (E18-S7). The screen never suggests that `view` hides anything.
 
