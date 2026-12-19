@@ -47,6 +47,8 @@ Design and sources: spec/research/sync-server.md P2, P3, P4, P7 (decided: spec/d
 | `MSG-SYNC-PART-OTHER` | This vault is on a server, so it opens with its key file kept for sync. This key file is another one. | OK |
 | `MSG-SYNC-PART-UNREAD` | This vault is on a server, and macOS did not give Larsal its key file kept for sync, so nothing was changed. To get it back, unlock the vault on a Mac that keeps that key file, or keep a copy of the vault file as it is now, put back the vault file as it was last synced, and unlock it with its password or hardware key and the key file you saved with Save as key file. | OK |
 | `MSG-SYNC-FILE-UNAVAILABLE` | macOS no longer gives Larsal the file of "<name>", so it was not synced. Nothing was uploaded. Choose the file again to sync it. | Choose File… (status line) |
+| `MSG-SYNC-PART-NOT-KEPT` | No key-file part is kept for this file. | OK |
+| `MSG-SYNC-PART-NOT-READ` | The key part could not be read. | OK |
 
 ## Rules
 
